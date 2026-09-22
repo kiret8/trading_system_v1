@@ -839,7 +839,7 @@ def generate_smc_setups(
         "m5_killzone_no_sweep", "mss_no_shift", "fvg_no_displacement",
         "entry_model_missing", "swing_range_invalid", "premium_discount_invalid",
         "premium_discount_rejected", "stop_invalid", "zero_risk", "target_rejections",
-        "final_setups"
+        "setup_id_collisions", "final_setups"
     )}
     diag["rr_rejections"] = []
     if pools.empty:
@@ -1216,7 +1216,16 @@ def generate_smc_setups(
                 level, sweep_extreme, tp1, tp2, tp3, tp1_r, tp2_r, tp3_r, meta
             ))
 
-    out = list({x.setup_id: x for x in out}.values())
+    # Keep the historical setup-id dedup behavior unchanged, but measure how
+    # many successful fills collapse into the same ID before the execution arbiter.
+    # This is diagnostic-only instrumentation; it does not change selection behavior.
+    unique_out = {}
+    for x in out:
+        if x.setup_id in unique_out:
+            diag["setup_id_collisions"] += 1
+        else:
+            unique_out[x.setup_id] = x
+    out = list(unique_out.values())
     diag["pre_arbiter_setups"] = len(out)
     out = _resolve_smc_execution_overlaps(out, diagnostics=diag)
     diag["final_setups"] = len(out)

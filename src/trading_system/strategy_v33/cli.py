@@ -46,7 +46,7 @@ def main()->None:
     if hasattr(orch, "_smc_diagnostics") and orch._smc_diagnostics:
         print("\nSMC_DIAGNOSTICS:")
         for k, v in orch._smc_diagnostics.items():
-            if k in {"rr_rejections", "arbiter_rejections"}:
+            if k in {"rr_rejections", "arbiter_rejections", "funnel_rejections"}:
                 continue
             print(f"{k}={v:,}")
         arbiter_rejections = orch._smc_diagnostics.get("arbiter_rejections", [])
@@ -54,6 +54,11 @@ def main()->None:
             arb_path = a.output_dir / "smc_arbiter_rejections.csv"
             pd.DataFrame(arbiter_rejections).to_csv(arb_path, index=False)
             print(f"arbiter_rejections_file={arb_path}")
+        funnel_rejections = orch._smc_diagnostics.get("funnel_rejections", [])
+        if funnel_rejections:
+            funnel_path = a.output_dir / "smc_funnel_rejections.csv"
+            pd.DataFrame(funnel_rejections).to_csv(funnel_path, index=False)
+            print(f"funnel_rejections_file={funnel_path}")
         for rejection in orch._smc_diagnostics.get("rr_rejections", []):
             print("RR_REJECTION=" + json.dumps(rejection, sort_keys=True))
     if not trades.empty:

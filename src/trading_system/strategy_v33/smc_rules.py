@@ -842,6 +842,7 @@ def generate_smc_setups(
         "setup_id_collisions", "final_setups"
     )}
     diag["rr_rejections"] = []
+    diag["funnel_rejections"] = []
     if pools.empty:
         if diagnostics is not None:
             diagnostics.update(diag)
@@ -992,6 +993,17 @@ def generate_smc_setups(
                                                                   max_m5_confirmation_bars)
             if shift_i is None:
                 diag["mss_no_shift"] += 1
+                diag["funnel_rejections"].append({
+                    "stage": "mss",
+                    "reason": "no_mss_shift",
+                    "setup_timestamp": pd.Timestamp(M15["timestamp"].iat[i]),
+                    "direction": direction,
+                    "liquidity_kind": kind,
+                    "liquidity_level": level,
+                    "liquidity_source": source,
+                    "sweep_time": sweep_ts,
+                    "sweep_extreme": sweep_extreme,
+                })
                 continue
             shift_ts = pd.Timestamp(M5["timestamp"].iat[shift_i])
             diag["mss_choch"] += 1
@@ -1000,6 +1012,7 @@ def generate_smc_setups(
 
             fvg_i = None
             fvg = None
+            displacement_found = False
             j_end = min(len(M5), shift_i + 3)
             for j in range(shift_i, j_end):
                 if j < 2 or not np.isfinite(range_median20[j]) or m5_range[j] <= 0:
@@ -1009,6 +1022,7 @@ def generate_smc_setups(
                 displacement = displacement and (m5_close[j] > m5_open[j] if direction == "bullish" else m5_close[j] < m5_open[j])
                 if not displacement:
                     continue
+                displacement_found = True
                 a = j - 2
                 if direction == "bullish" and m5_low[j] > m5_high[a]:
                     fvg = (float(m5_high[a]), float(m5_low[j]))
@@ -1021,6 +1035,22 @@ def generate_smc_setups(
                     break
             if fvg is None:
                 diag["fvg_no_displacement"] += 1
+                diag["funnel_rejections"].append({
+                    "stage": "fvg",
+                    "reason": "displacement_without_fvg" if displacement_found else "no_displacement",
+                    "setup_timestamp": pd.Timestamp(M15["timestamp"].iat[i]),
+                    "direction": direction,
+                    "liquidity_kind": kind,
+                    "liquidity_level": level,
+                    "liquidity_source": source,
+                    "sweep_time": sweep_ts,
+                    "sweep_extreme": sweep_extreme,
+                    "mss_time": shift_ts,
+                })
+                if displacement_found:
+                    diag["fvg_displacement_without_gap"] += 1
+                else:
+                    diag["fvg_no_displacement_bar"] += 1
                 continue
             diag["fvg_displacement"] += 1
 
@@ -1062,6 +1092,23 @@ def generate_smc_setups(
                 continue
             if (direction == "bullish" and pdv > 0.50) or (direction == "bearish" and pdv < 0.50):
                 diag["premium_discount_rejected"] += 1
+                diag["funnel_rejections"].append({
+                    "stage": "premium_discount",
+                    "reason": "wrong_half_of_h4_range",
+                    "setup_timestamp": pd.Timestamp(M15["timestamp"].iat[i]),
+                    "direction": direction,
+                    "liquidity_kind": kind,
+                    "liquidity_level": level,
+                    "liquidity_source": source,
+                    "sweep_time": sweep_ts,
+                    "sweep_extreme": sweep_extreme,
+                    "mss_time": shift_ts,
+                    "fvg_time": pd.Timestamp(M5["timestamp"].iat[fvg_i]),
+                    "entry": float(entry),
+                    "premium_discount": float(pdv),
+                    "swing_high": float(sh),
+                    "swing_low": float(slv),
+                })
                 continue
             diag["premium_discount"] += 1
 
@@ -1113,6 +1160,22 @@ def generate_smc_setups(
             stop = _sweep_stop(sweep_extreme, direction, stop_buffer_price)
             if (direction == "bullish" and stop >= entry) or (direction == "bearish" and stop <= entry):
                 diag["stop_invalid"] += 1
+                diag["funnel_rejections"].append({
+                    "stage": "stop",
+                    "reason": "stop_wrong_side_or_sweep_reclaimed_before_entry",
+                    "setup_timestamp": pd.Timestamp(M15["timestamp"].iat[i]),
+                    "direction": direction,
+                    "liquidity_kind": kind,
+                    "liquidity_level": level,
+                    "liquidity_source": source,
+                    "sweep_time": sweep_ts,
+                    "sweep_extreme": sweep_extreme,
+                    "mss_time": shift_ts,
+                    "fvg_time": pd.Timestamp(M5["timestamp"].iat[fvg_i]),
+                    "entry": float(entry),
+                    "stop": float(stop),
+                    "risk": float(abs(entry - stop)),
+                })
                 diag["rr_rejections"].append({
                     "direction": direction, "entry_model": entry_model, "entry": float(entry),
                     "SL": float(stop), "risk": float(abs(entry - stop)), "TP1": None, "TP1_R": None,
@@ -1172,6 +1235,21 @@ def generate_smc_setups(
             fill_ts = _m5_limit_fill(M5, pd.Timestamp(M5["timestamp"].iat[fvg_i]), entry, max_execution_m5_bars)
             if fill_ts is None:
                 diag["m5_fill_misses"] += 1
+                diag["funnel_rejections"].append({
+                    "stage": "m5_fill",
+                    "reason": "limit_not_filled_within_max_execution_window",
+                    "setup_timestamp": pd.Timestamp(M15["timestamp"].iat[i]),
+                    "direction": direction,
+                    "liquidity_kind": kind,
+                    "liquidity_level": level,
+                    "liquidity_source": source,
+                    "sweep_time": sweep_ts,
+                    "sweep_extreme": sweep_extreme,
+                    "mss_time": shift_ts,
+                    "fvg_time": pd.Timestamp(M5["timestamp"].iat[fvg_i]),
+                    "entry": float(entry),
+                    "risk": float(risk),
+                })
                 continue
             diag["m5_fill"] += 1
             seen_pools.add(level_key)
@@ -1223,6 +1301,18 @@ def generate_smc_setups(
     for x in out:
         if x.setup_id in unique_out:
             diag["setup_id_collisions"] += 1
+            diag["funnel_rejections"].append({
+                "stage": "pre_arbiter_dedup",
+                "reason": "duplicate_setup_id",
+                "setup_id": x.setup_id,
+                "direction": x.direction,
+                "sweep_time": x.sweep_time,
+                "m5_fill_time": x.metadata.get("m5_fill_time"),
+                "entry": float(x.entry_level),
+                "liquidity_kind": x.metadata.get("liquidity_kind"),
+                "liquidity_level": x.metadata.get("liquidity_level"),
+                "liquidity_source": x.metadata.get("liquidity_source"),
+            })
         else:
             unique_out[x.setup_id] = x
     out = list(unique_out.values())

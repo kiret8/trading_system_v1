@@ -837,6 +837,7 @@ def generate_smc_setups(
         "entry_valid", "tp1_valid", "tp2_available", "tp3_available", "tp3_ge_3r",
         "m5_fill", "m5_fill_misses", "seen_sweep_skips", "seen_pool_skips",
         "m5_killzone_no_sweep", "mss_no_shift", "fvg_no_displacement",
+        "fvg_no_displacement_bar", "fvg_displacement_without_gap",
         "entry_model_missing", "swing_range_invalid", "premium_discount_invalid",
         "premium_discount_rejected", "stop_invalid", "zero_risk", "target_rejections",
         "setup_id_collisions", "final_setups"

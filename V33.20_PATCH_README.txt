@@ -1,0 +1,14 @@
+V33.20 SMC patch
+
+Apply these files to the root of trading_system_v1, replacing the same relative paths.
+The patch does not include .venv or project data.
+
+Validated in this environment:
+- pytest: 179 passed
+- targeted V33.13/V33.15/V33.16/V33.17/V33.20 tests: 46 passed
+- compileall: OK
+
+Expected behavior change from the existing V33.19 SMC output:
+- TP3 is never materialized unless TP2 exists.
+- One SMC candidate is retained per (m5_fill_time, direction, entry_price).
+- Arbiter priority: TP1_R, liquidity priority, sweep depth, setup_id.

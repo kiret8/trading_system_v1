@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personal-algorithmic-trading-system"
+version = "0.1.2"
+description = "Research and paper-trading framework for a rule-based multi-timeframe trading strategy"
+requires-python = ">=3.11,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+research = ["numpy", "pandas", "scipy", "pyarrow"]
+news = []
+api = ["fastapi", "uvicorn"]
+mt5 = ["MetaTrader5"]
+dev = ["pytest", "ruff", "mypy"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

@@ -1,0 +1,20 @@
+Metadata-Version: 2.4
+Name: personal-algorithmic-trading-system
+Version: 0.1.2
+Summary: Research and paper-trading framework for a rule-based multi-timeframe trading strategy
+Requires-Python: <3.13,>=3.11
+Provides-Extra: research
+Requires-Dist: numpy; extra == "research"
+Requires-Dist: pandas; extra == "research"
+Requires-Dist: scipy; extra == "research"
+Requires-Dist: pyarrow; extra == "research"
+Provides-Extra: news
+Provides-Extra: api
+Requires-Dist: fastapi; extra == "api"
+Requires-Dist: uvicorn; extra == "api"
+Provides-Extra: mt5
+Requires-Dist: MetaTrader5; extra == "mt5"
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
+Requires-Dist: ruff; extra == "dev"
+Requires-Dist: mypy; extra == "dev"

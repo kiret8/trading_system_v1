@@ -1,0 +1,14 @@
+# V33.11
+- Replaced broad SMC origin detection with explicit liquidity -> sweep -> MSS/CHoCH -> FVG -> limit-entry chain.
+- Added causal PDH/PDL, PWH/PWL, H1 EQH/EQL liquidity pools.
+- Added Europe/Skopje killzones with DST-aware handling.
+- Added Premium/Discount gate from causal H4 swing range.
+- Added SMC-specific TP1/TP2 fields and baseline partial metadata.
+- Added SMC-specific stop behind sweep extreme.
+- Added M5 limit-touch execution model.
+- Added tests for killzones, FVG geometry, and premium/discount.
+- SMC setup time is the liquidity sweep; M15 confirmation is the subsequent MSS/CHoCH + FVG/OB formation; M5 is limit-fill execution.
+- Added H1 and M15 equal-high/equal-low liquidity candidates in the causal liquidity map.
+- Added FVG-first / OB-fallback limit entry.
+- Added explicit D1/H4 structure bias inference when feature-layer direction is unavailable.
+- Kept legacy V33 SMC functions/tests for backward compatibility; the new orchestrator path uses `generate_smc_setups`.

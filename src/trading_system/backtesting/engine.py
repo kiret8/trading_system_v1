@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+import numpy as np
+import pandas as pd
+
+SameBarPolicy = Literal['stop_first', 'target_first', 'ambiguous']
+
+
+@dataclass(frozen=True)
+class BacktestConfig:
+    point: float = 0.01
+    slippage_points_per_side: float = 0.0
+    same_bar_policy: SameBarPolicy = 'stop_first'
+    max_bars: int | None = None
+
+
+class _MinMaxTree:
+    def __init__(self, lows: np.ndarray, highs: np.ndarray):
+        n = len(lows)
+        self.n = n
+        size = 1
+        while size < n:
+            size <<= 1
+        self.size = size
+        self.min_low = np.full(2 * size, np.inf, dtype=float)
+        self.max_high = np.full(2 * size, -np.inf, dtype=float)
+        self.min_low[size:size+n] = lows
+        self.max_high[size:size+n] = highs
+        for i in range(size - 1, 0, -1):
+            self.min_low[i] = min(self.min_low[i*2], self.min_low[i*2+1])
+            self.max_high[i] = max(self.max_high[i*2], self.max_high[i*2+1])
+
+    def first_below(self, ql: int, threshold: float) -> int | None:
+        return self._first(1, 0, self.size - 1, ql, self.n - 1, threshold, below=True)
+
+    def first_above(self, ql: int, threshold: float) -> int | None:
+        return self._first(1, 0, self.size - 1, ql, self.n - 1, threshold, below=False)
+
+    def _first(self, node: int, lo: int, hi: int, ql: int, qr: int, threshold: float, *, below: bool) -> int | None:
+        if hi < ql or lo > qr or lo >= self.n:
+            return None
+        extreme = self.min_low[node] if below else self.max_high[node]
+        if below and extreme > threshold:
+            return None
+        if not below and extreme < threshold:
+            return None
+        if lo == hi:
+            return lo if lo < self.n else None
+        mid = (lo + hi) // 2
+        left = self._first(node*2, lo, mid, ql, qr, threshold, below=below)
+        if left is not None:
+            return left
+        return self._first(node*2+1, mid+1, hi, ql, qr, threshold, below=below)
+
+
+def _prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
+    x = bars.copy()
+    x['timestamp'] = pd.to_datetime(x['timestamp'], utc=True, errors='raise')
+    return x.sort_values('timestamp').drop_duplicates('timestamp', keep='last').reset_index(drop=True)
+
+
+def _prepare_plans(plans: pd.DataFrame) -> pd.DataFrame:
+    x = plans.copy()
+    x['event_timestamp'] = pd.to_datetime(x['event_timestamp'], utc=True, errors='raise')
+    return x.sort_values('event_timestamp').reset_index(drop=True)
+
+
+def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: BacktestConfig | None = None) -> pd.DataFrame:
+    cfg = config or BacktestConfig()
+    if cfg.point <= 0:
+        raise ValueError('point must be positive')
+    if cfg.slippage_points_per_side < 0:
+        raise ValueError('slippage_points_per_side must be non-negative')
+    if cfg.same_bar_policy not in {'stop_first', 'target_first', 'ambiguous'}:
+        raise ValueError('invalid same_bar_policy')
+    if bars.empty or plans.empty:
+        return pd.DataFrame()
+
+    b = _prepare_bars(bars)
+    p = _prepare_plans(plans)
+    highs = pd.to_numeric(b['high'], errors='coerce').to_numpy(float)
+    lows = pd.to_numeric(b['low'], errors='coerce').to_numpy(float)
+    closes = pd.to_numeric(b['close'], errors='coerce').to_numpy(float)
+    spreads = pd.to_numeric(b.get('spread', pd.Series(0.0, index=b.index)), errors='coerce').fillna(0.0).to_numpy(float)
+    ts = pd.DatetimeIndex(b['timestamp'])
+    rows: list[dict] = []
+
+    for r in p.itertuples(index=False):
+        event_ts = pd.Timestamp(r.event_timestamp)
+        idx = int(ts.searchsorted(event_ts, side='right')) - 1
+        future_start = idx + 1
+        if idx < 0 or future_start >= len(b):
+            rows.append(_timeout_row(r, np.nan, np.nan, 'NO_FUTURE_DATA'))
+            continue
+        future_end = len(b) - 1 if cfg.max_bars is None else min(len(b) - 1, future_start + cfg.max_bars - 1)
+
+        entry = float(r.entry_price)
+        stop = float(r.stop_price)
+        direction = str(r.direction)
+        risk_dist = abs(entry - stop)
+        if risk_dist <= 0:
+            rows.append(_timeout_row(r, entry, stop, 'INVALID_STOP_DISTANCE'))
+            continue
+
+        targets = []
+        for i in (1, 2, 3):
+            price = getattr(r, f'target{i}_price', None) if hasattr(r, f'target{i}_price') else None
+            frac = getattr(r, f'target{i}_fraction', None) if hasattr(r, f'target{i}_fraction') else None
+            tr = getattr(r, f'target{i}_r', None) if hasattr(r, f'target{i}_r') else None
+            if price is not None and not pd.isna(price) and frac is not None and float(frac) > 0:
+                targets.append((i, float(price), float(frac), None if tr is None or pd.isna(tr) else float(tr)))
+        # Fallback to legacy single-target plans.
+        if not targets:
+            target = float(r.target_price)
+            targets = [(1, target, 1.0, float(r.target_r))]
+
+        remaining = 1.0
+        realized_r = 0.0
+        tp_hits = {1: False, 2: False, 3: False}
+        stop_moved_to_be = False
+        current_stop = stop
+        last_exit_idx = None
+        resolution = 'end_of_data'
+        result = 'TIMEOUT'
+
+        def stop_hit(high, low, level):
+            return low <= level if direction == 'long' else high >= level
+
+        def target_hit(high, low, level):
+            return high >= level if direction == 'long' else low <= level
+
+        def target_priority(hit_targets):
+            return sorted(hit_targets, key=lambda x: x[0])
+
+        for bi in range(future_start, future_end + 1):
+            high = float(highs[bi]); low = float(lows[bi])
+            stop_hit_now = stop_hit(high, low, current_stop)
+            hit_targets = [t for t in targets if not tp_hits[t[0]] and target_hit(high, low, t[1])]
+
+            if stop_hit_now and hit_targets:
+                if cfg.same_bar_policy == 'ambiguous':
+                    resolution = 'same_bar_both'; result = 'AMBIGUOUS'; last_exit_idx = bi; break
+                if cfg.same_bar_policy == 'stop_first':
+                    # Stop liquidates the remaining position before target assumptions.
+                    realized_r += remaining * ((-1.0) if current_stop != entry or not stop_moved_to_be else 0.0)
+                    remaining = 0.0
+                    result = 'LOSS' if realized_r < 0 else 'WIN'
+                    resolution = 'stop'; last_exit_idx = bi; break
+                # target_first: continue processing targets before checking the stop.
+
+            for target_idx, price, frac, tr in target_priority(hit_targets):
+                if remaining <= 0:
+                    break
+                close_frac = min(float(frac), remaining)
+                rr = tr if tr is not None else ((price-entry)/risk_dist if direction == 'long' else (entry-price)/risk_dist)
+                realized_r += close_frac * rr
+                remaining -= close_frac
+                tp_hits[target_idx] = True
+                last_exit_idx = bi
+                if target_idx == 1 and remaining > 0:
+                    current_stop = entry
+                    stop_moved_to_be = True
+
+            if remaining <= 1e-12:
+                result = 'WIN'; resolution = 'targets'; break
+
+            # Under target-first, if the stop was also touched and TP1 moved the stop
+            # to BE, the remaining position is exposed to that new stop only from the
+            # next bar; same-bar sequencing stays deterministic.
+            if stop_hit_now and (not hit_targets or cfg.same_bar_policy == 'target_first'):
+                if not (cfg.same_bar_policy == 'target_first' and stop_moved_to_be and any(t[0] == 1 for t in hit_targets)):
+                    stop_r = -1.0 if not stop_moved_to_be else 0.0
+                    realized_r += remaining * stop_r
+                    remaining = 0.0
+                    result = 'LOSS' if realized_r < 0 else 'WIN'
+                    resolution = 'stop'; last_exit_idx = bi; break
+
+        if result == 'TIMEOUT' and remaining > 0:
+            last_idx = future_end
+            mark_r = _mark_to_market_r(direction, entry, closes[last_idx], risk_dist)
+            realized_r += remaining * mark_r
+            last_exit_idx = last_idx
+            resolution = 'end_of_data'
+            result = 'WIN' if realized_r > 0 else 'LOSS' if realized_r < 0 else 'TIMEOUT'
+
+        if result == 'AMBIGUOUS':
+            cost_r = np.nan
+            raw_r = np.nan
+        else:
+            exit_idx = future_end if last_exit_idx is None else last_exit_idx
+            cost_r = _round_trip_cost_r(float(spreads[idx]), float(spreads[exit_idx]), cfg.point, cfg.slippage_points_per_side, risk_dist)
+            raw_r = float(realized_r)
+
+        exit_idx = future_end if last_exit_idx is None else last_exit_idx
+        row = {**_base_row(r), 'result': result, 'exit_timestamp': b.iloc[exit_idx]['timestamp'],
+               'exit_price': float(closes[exit_idx]) if resolution == 'end_of_data' else (float(entry) if resolution == 'stop' and stop_moved_to_be and current_stop == entry else (float(current_stop) if resolution == 'stop' else np.nan)),
+               'raw_r': raw_r, 'cost_r': cost_r, 'net_r': raw_r - cost_r if np.isfinite(raw_r) and np.isfinite(cost_r) else raw_r,
+               'bars_held': int(exit_idx - idx), 'resolution': resolution,
+               'tp1_hit': bool(tp_hits[1]), 'tp2_hit': bool(tp_hits[2]), 'tp3_hit': bool(tp_hits[3]),
+               'stop_moved_to_be': bool(stop_moved_to_be)}
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+def _base_row(r) -> dict:
+    return {k: getattr(r, k) for k in ['trade_event_id','setup_instance_id','strategy_id','direction','timeframe','event_timestamp','entry_price','stop_price','target_price','target_r','risk_fraction'] if hasattr(r, k)}
+
+
+def _timeout_row(r, entry: float, stop: float, reason: str) -> dict:
+    return {**_base_row(r), 'result': reason, 'exit_timestamp': pd.NaT, 'exit_price': np.nan, 'raw_r': np.nan, 'cost_r': np.nan, 'net_r': np.nan, 'bars_held': 0, 'resolution': reason}
+
+
+def _mark_to_market_r(direction: str, entry: float, exit_price: float, risk_dist: float) -> float:
+    return ((exit_price - entry) if direction == 'long' else (entry - exit_price)) / risk_dist
+
+
+def _round_trip_cost_r(entry_spread_points: float, exit_spread_points: float, point: float, slippage_points_per_side: float, risk_dist: float) -> float:
+    if risk_dist <= 0:
+        return np.nan
+    price_cost = ((entry_spread_points + exit_spread_points) * 0.5 * point) + (2.0 * slippage_points_per_side * point)
+    return float(price_cost / risk_dist)
+
+
+def summarize_backtest(trades: pd.DataFrame) -> pd.DataFrame:
+    if trades.empty:
+        return pd.DataFrame()
+    rows = []
+    group_cols = ['strategy_id', 'timeframe']
+    for (strategy_id, timeframe), g in trades.groupby(group_cols, dropna=False):
+        net = pd.to_numeric(g['net_r'], errors='coerce')
+        valid = net.dropna()
+        wins = int((valid > 0).sum())
+        losses = int((valid < 0).sum())
+        gross_profit = float(valid[valid > 0].sum())
+        gross_loss = float(-valid[valid < 0].sum())
+        equity = valid.cumsum()
+        drawdown = equity - equity.cummax()
+        rows.append({
+            'strategy_id': strategy_id,
+            'timeframe': timeframe,
+            'trades': int(len(g)),
+            'resolved_trades': int(len(valid)),
+            'wins': wins,
+            'losses': losses,
+            'ambiguous': int((g['result'] == 'AMBIGUOUS').sum()),
+            'timeouts': int((g['result'] == 'TIMEOUT').sum()),
+            'win_rate': float(wins / len(valid)) if len(valid) else np.nan,
+            'avg_net_r': float(valid.mean()) if len(valid) else np.nan,
+            'expectancy_r': float(valid.mean()) if len(valid) else np.nan,
+            'profit_factor': float(gross_profit / gross_loss) if gross_loss > 0 else np.inf,
+            'total_net_r': float(valid.sum()) if len(valid) else np.nan,
+            'max_drawdown_r': float(drawdown.min()) if len(valid) else np.nan,
+            'avg_win_r': float(valid[valid > 0].mean()) if wins else np.nan,
+            'avg_loss_r': float(valid[valid < 0].mean()) if losses else np.nan,
+        })
+    return pd.DataFrame(rows).sort_values(['timeframe','strategy_id']).reset_index(drop=True)

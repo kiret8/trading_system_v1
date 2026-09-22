@@ -1,0 +1,94 @@
+project:
+  name: "Personal Algorithmic Trading System"
+  version: "1.1.0"
+  mode: "research"
+
+market:
+  instruments: []
+  timeframes:
+    - D1
+    - H4
+    - H1
+    - M15
+    - M5
+  analysis_roles:
+    D1: "macro_context"
+    H4: "directional_bias"
+    H1: "setup_formation"
+    M15: "confirmation"
+    M5: "execution"
+
+fundamental:
+  enabled: true
+  sources: []
+  major_news_filter:
+    enabled: true
+    pre_minutes: 30
+    post_minutes: 30
+    require_normal_spread_after_event: true
+    require_valid_setup_after_event: true
+
+technical:
+  trendlines:
+    min_touches: 3
+  components:
+    - market_structure
+    - price_action
+    - supply_demand
+    - volume
+    - market_profile
+    - smc
+    - trendlines
+
+divergence:
+  enabled: true
+  timeframes:
+    - M15
+    - M5
+  reverse:
+    enabled: true
+    require_location_confirmation: true
+    require_structure_confirmation: true
+    standalone_divergence_entry: false
+  max_target_note: "For instruments such as XAUUSD, use symbol-specific price/tick conversion rather than a universal pip assumption."
+
+scoring:
+  initial_threshold: 75
+  strong_threshold: 85
+  a_plus_threshold: 90
+  weights:
+    context: 15
+    market_structure: 15
+    smc: 15
+    supply_demand: 15
+    volume: 10
+    market_profile: 10
+    price_action: 10
+    fundamental: 10
+
+risk:
+  max_risk_per_trade: 0.01
+  max_total_open_risk: 0.04
+  max_daily_loss: null
+  max_weekly_loss: null
+  max_concurrent_positions: null
+  max_correlated_exposure: null
+  position_sizing_basis: "current_equity"
+  hard_block_if_risk_limit_exceeded: true
+
+execution:
+  enabled: false
+  broker: "paper"
+  order_types:
+    - market
+    - limit
+    - stop
+  max_spread: null
+  max_slippage: null
+
+validation:
+  backtest_required: true
+  out_of_sample_required: true
+  walk_forward_required: true
+  monte_carlo_required: true
+  paper_trading_required: true

@@ -1,0 +1,52 @@
+from datetime import datetime, timezone, timedelta
+
+import pandas as pd
+
+from trading_system.fundamental.classifier import classify_text
+from trading_system.fundamental.macro_state import build_macro_state
+from trading_system.fundamental.rules import evaluate_news_lock
+
+UTC = timezone.utc
+
+
+def test_three_star_calendar_lock_15_minutes_before_and_after():
+    event = datetime(2026, 9, 16, 18, 0, tzinfo=UTC)
+    assert evaluate_news_lock(event - timedelta(minutes=15), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
+    assert evaluate_news_lock(event + timedelta(minutes=15), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
+    assert not evaluate_news_lock(event - timedelta(minutes=15, seconds=1), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
+
+
+def test_one_and_two_star_calendar_events_do_not_lock():
+    event = datetime(2026, 9, 16, 18, 0, tzinfo=UTC)
+    for stars in (1, 2):
+        assert not evaluate_news_lock(event, event_time=event, impact="high", scheduled=True, importance_stars=stars, relevance=1).blocked
+
+
+def test_breaking_high_relevance_event_can_lock():
+    event = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
+    result = evaluate_news_lock(event + timedelta(minutes=5), event_time=event, impact="high", scheduled=False, importance_stars=None, relevance=0.9)
+    assert result.blocked
+
+
+def test_classifier_detects_geopolitical_gold_relevance():
+    c = classify_text("Unexpected escalation near Strait of Hormuz", "Oil shipping disruption raises geopolitical risk and safe-haven demand for gold.")
+    assert c.event_type == "geopolitical"
+    assert "geopolitics" in c.topics
+    assert c.gold_relevance > 0.5
+    assert c.gold_bias == "bullish"
+
+
+def test_classifier_can_mark_conflicting_forces():
+    c = classify_text("War raises safe-haven demand while Fed signals rate hike", "Higher yields and geopolitical uncertainty pull gold in opposite directions.")
+    assert c.gold_bias == "conflicted"
+
+
+def test_macro_state_conflict_is_explicit():
+    now = pd.Timestamp("2026-09-13T12:00:00Z")
+    events = pd.DataFrame([
+        {"published_at": "2026-09-13T09:00:00Z", "impact": "high", "gold_bias": "bullish", "usd_relevance": 0.9, "topics": ["geopolitics"], "usd_bias": "bullish"},
+        {"published_at": "2026-09-13T10:00:00Z", "impact": "high", "gold_bias": "bearish", "usd_relevance": 0.9, "topics": ["monetary_policy", "yields"], "usd_bias": "bullish"},
+    ])
+    state = build_macro_state(events, now)
+    assert state.conflict
+    assert state.active_high_impact_events == 2

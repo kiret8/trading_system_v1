@@ -1,0 +1,434 @@
+from __future__ import annotations
+
+import pandas as pd
+import numpy as np
+import re
+from .schema import SetupLifecycle, TradePlanV33, STAGES
+from .smc_full import build_smc_setup_events
+from .utils import make_setup_id, prep, as_bool
+from .feature_fusion import normalize_zone_table
+from .trendline_strategy import build_trendline_origins
+from .price_action_strategy import build_pa_origins
+from .david_paul_reverse import build_reverse_divergence_setups, find_confirmation, find_execution_trigger
+from .smc_rules import generate_smc_setups
+from .context import context_snapshot, context_compatibility
+
+
+class _BarIndex:
+    """Cached timestamp index for O(log N) causal windows."""
+    def __init__(self, df):
+        self.df = prep(df) if df is not None and not df.empty else pd.DataFrame()
+        if self.df.empty or "timestamp" not in self.df.columns:
+            self.ts = np.array([], dtype="datetime64[ns]")
+        else:
+            self.ts = self.df["timestamp"].astype("datetime64[ns, UTC]").array.asi8
+
+    def window(self, start, max_bars=None, *, inclusive=True):
+        if self.df.empty:
+            return self.df
+        t = pd.Timestamp(start).value
+        side = "left" if inclusive else "right"
+        lo = int(np.searchsorted(self.ts, t, side=side))
+        hi = len(self.df) if max_bars is None else min(len(self.df), lo + int(max_bars))
+        return self.df.iloc[lo:hi]
+
+    def history(self, end, max_bars=None):
+        if self.df.empty:
+            return self.df
+        t = pd.Timestamp(end).value
+        hi = int(np.searchsorted(self.ts, t, side="right"))
+        lo = 0 if max_bars is None else max(0, hi - int(max_bars))
+        return self.df.iloc[lo:hi]
+
+
+class _SignalIndex:
+    """Cached sparse/dense event evidence by exact timestamp."""
+    def __init__(self, df):
+        self.by_ts = {}
+        if df is None or df.empty or "timestamp" not in df.columns:
+            return
+        x = df.copy()
+        x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
+        x = x.sort_values("timestamp")
+        for r in x.to_dict("records"):
+            ts = r.get("timestamp")
+            rec = self.by_ts.setdefault(ts, {"directions": set(), "tokens": set(), "bullish": False, "bearish": False})
+            d = str(r.get("direction", "")).strip().lower()
+            if d in {"bullish", "bearish"}:
+                rec["directions"].add(d)
+                rec[d] = True
+            ev = str(r.get("event", "")).upper()
+            if ev:
+                rec["tokens"].update(tok for tok in re.split(r"[^A-Z0-9]+", ev) if tok)
+            for c, v in r.items():
+                cs = str(c).upper()
+                if not as_bool(v, False):
+                    continue
+                if "BULLISH" in cs:
+                    rec["bullish"] = True
+                    rec["directions"].add("bullish")
+                if "BEARISH" in cs:
+                    rec["bearish"] = True
+                    rec["directions"].add("bearish")
+                for tok in ("ENGULF", "REJECTION", "PINBAR", "OUTSIDE", "LIQUIDITY_SWEEP", "DISPLACEMENT", "FVG", "ORDER_BLOCK_CANDIDATE", "BOS", "CHOCH", "BREAK", "BREAKOUT"):
+                    if tok in cs:
+                        rec["tokens"].add(tok)
+
+    def matches(self, ts, direction, tokens):
+        rec = self.by_ts.get(ts)
+        if not rec:
+            return False
+        dirs = rec["directions"]
+        if dirs and direction not in dirs:
+            return False
+        wanted = set(tokens)
+        return any(any(tok in existing for tok in wanted) for existing in rec["tokens"])
+
+
+class StrategyOrchestratorV33:
+    """True D1->H4->H1->M15->M5 lifecycle engine.
+
+    D1/H4/H1 are evaluated as context for every strategy. Strategy-specific
+    setup origins remain independent, while M15 confirmation and M5 execution
+    are shared lifecycle roles. One setup_id produces at most one trade plan.
+    """
+
+    def __init__(self, *, risk_fraction: float = 0.01, default_reward_r: float = 2.0):
+        if not 0 < risk_fraction <= 0.01:
+            raise ValueError("risk_fraction must be > 0 and <= 0.01")
+        self.risk_fraction = risk_fraction
+        self.default_reward_r = default_reward_r
+        self._bar_cache = {}
+        self._signal_cache = {}
+
+    def _bar_index(self, df):
+        if df is None:
+            return _BarIndex(pd.DataFrame())
+        key=id(df)
+        item=self._bar_cache.get(key)
+        if item is None:
+            item=_BarIndex(df); self._bar_cache[key]=item
+        return item
+
+    def _signal_index(self, df):
+        if df is None:
+            return _SignalIndex(pd.DataFrame())
+        key=id(df)
+        item=self._signal_cache.get(key)
+        if item is None:
+            item=_SignalIndex(df); self._signal_cache[key]=item
+        return item
+
+    @staticmethod
+    def _event_frame(df):
+        if df is None or df.empty or "timestamp" not in df.columns:
+            return pd.DataFrame()
+        x = df.copy()
+        x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
+        return x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+
+    @staticmethod
+    def _event_trigger(row_df: pd.DataFrame, direction: str, allowed_events: set[str]) -> bool:
+        if row_df is None or row_df.empty:
+            return False
+        for _, r in row_df.iterrows():
+            rd = str(r.get("direction", "")).lower()
+            if rd and rd != direction:
+                continue
+            ev = str(r.get("event", "")).upper().strip()
+            if ev and any(tok in ev for tok in allowed_events):
+                return True
+            for c, v in r.items():
+                cs = str(c).lower()
+                if direction == "bullish" and ("bullish" in cs or "bearish" not in cs) and any(tok in cs for tok in ("engulf", "rejection", "pinbar", "outside")) and as_bool(v):
+                    return True
+                if direction == "bearish" and "bearish" in cs and any(tok in cs for tok in ("engulf", "rejection", "pinbar", "outside")) and as_bool(v):
+                    return True
+        return False
+
+    @staticmethod
+    def _row_at(df, ts):
+        if df is None or df.empty or "timestamp" not in df.columns:
+            return pd.DataFrame()
+        return df[df.timestamp == ts]
+
+    def _first_event_confirmation(self, frame, start_ts, direction, *, max_bars, signal_maps, inclusive=False):
+        idx = self._bar_index(frame)
+        for b in idx.window(start_ts, max_bars, inclusive=inclusive).itertuples(index=False):
+            ts = b.timestamp
+            for sig, tokens, reason in signal_maps:
+                if sig.matches(ts, direction, tokens):
+                    return pd.Series(b._asdict()), reason
+        return None, "no_m15_confirmation"
+
+    def _context(self, *, ts, direction, d1, h4, h1, d1_feature=None, h4_feature=None, h1_feature=None):
+        snap = context_snapshot(
+            ts,
+            d1=d1,
+            h4=h4,
+            h1=h1,
+            d1_feature=d1_feature,
+            h4_feature=h4_feature,
+            h1_feature=h1_feature,
+        )
+        return {
+            "context": snap,
+            "context_compatibility": context_compatibility(snap, direction),
+            "context_roles": "D1=macro_context;H4=directional_bias;H1=setup_context",
+        }
+
+    def _context_row(self, sid, strategy, direction, setup_tf, origin, d1, h4, h1, d1_feature, h4_feature, h1_feature, *, enabled=True, **extra):
+        if not enabled:
+            return None
+        meta = self._context(ts=origin, direction=direction, d1=d1, h4=h4, h1=h1, d1_feature=d1_feature, h4_feature=h4_feature, h1_feature=h1_feature)
+        meta.update(extra)
+        return SetupLifecycle(sid, strategy, direction, setup_tf, "context", origin, None, None, "ready", "d1_h4_h1_context", meta)
+
+    def _m5_trigger(self, ts0, direction, m5, pa_m5=None, smc_m5=None, structure_m5=None, max_bars=24):
+        idx = self._bar_index(m5)
+        pa = self._signal_index(pa_m5); smc = self._signal_index(smc_m5); st = self._signal_index(structure_m5)
+        for b in idx.window(ts0, max_bars, inclusive=True).itertuples(index=False):
+            ts = b.timestamp
+            if pa.matches(ts, direction, {"ENGULF", "REJECTION", "PINBAR", "OUTSIDE"}):
+                return pd.Series(b._asdict()), "m5_price_action"
+            if smc.matches(ts, direction, {"LIQUIDITY_SWEEP", "DISPLACEMENT", "FVG", "ORDER_BLOCK_CANDIDATE"}):
+                return pd.Series(b._asdict()), "m5_smc_event"
+            if st.matches(ts, direction, {"BOS", "CHOCH"}):
+                return pd.Series(b._asdict()), "m5_structure_event"
+        return None, "no_m5_trigger"
+
+    def supply_demand(self, h1, m15, m5, zones_h1, *, d1=None, h4=None, d1_feature=None, h4_feature=None, h1_feature=None,
+                      pa_m15=None, pa_m5=None, smc_m15=None, smc_m5=None, structure_m15=None, structure_m5=None,
+                      max_m15_bars=96, max_m5_bars=24):
+        context_enabled = d1 is not None or h4 is not None or h1 is not None
+        h1,m15,m5 = map(prep, (h1,m15,m5)); d1 = prep(d1) if d1 is not None else h1.copy(); h4 = prep(h4) if h4 is not None else h1.copy(); z = normalize_zone_table(zones_h1); lifecycles=[]; plans=[]
+        if z.empty: return lifecycles, plans
+        for i,row in z.iterrows():
+            ztype = str(row.get("zone_type", "")).lower()
+            if ztype not in {"demand", "supply"}: continue
+            proximal, distal = row.get("proximal"), row.get("distal")
+            if pd.isna(proximal) or pd.isna(distal): continue
+            direction = "bullish" if ztype == "demand" else "bearish"; origin = pd.Timestamp(row["timestamp"])
+            sid = make_setup_id("supply_demand", direction, origin, f"zone-{i}")
+            ctx=self._context_row(sid,"supply_demand",direction,"H1",origin,d1,h4,h1,d1_feature,h4_feature,h1_feature,enabled=context_enabled,zone_index=int(i));
+            if ctx is not None: lifecycles.append(ctx)
+            lifecycles.append(SetupLifecycle(sid,"supply_demand",direction,"H1","setup",origin,None,None,"ready","h1_zone_origin",{"zone_index":int(i)}))
+            retest=None
+            for b in self._bar_index(m15).window(origin,max_m15_bars,inclusive=True).itertuples(index=False):
+                if float(b.low)<=float(proximal) and float(b.high)>=float(distal):
+                    retest=pd.Series(b._asdict()); break
+            if retest is None:
+                lifecycles[-1]=SetupLifecycle(sid,"supply_demand",direction,"H1","setup",origin,None,None,"waiting","no_m15_retest",{"zone_index":int(i)}); continue
+            lifecycles.append(SetupLifecycle(sid,"supply_demand",direction,"H1","confirmation",origin,retest.timestamp,None,"confirmed","m15_zone_retest",{"zone_index":int(i)}))
+            trigger,reason=self._m5_trigger(retest.timestamp,direction,m5,pa_m5,smc_m5,structure_m5,max_m5_bars)
+            if trigger is None:
+                lifecycles[-1]=SetupLifecycle(sid,"supply_demand",direction,"H1","confirmation",origin,retest.timestamp,None,"waiting",reason,{"zone_index":int(i)}); continue
+            entry=float(trigger.close); stop=float(distal); risk=abs(entry-stop)
+            if risk<=0:
+                lifecycles.append(SetupLifecycle(sid,"supply_demand",direction,"H1","invalidated",origin,retest.timestamp,None,"invalid","zero_or_negative_risk",{"trigger_reason":reason})); continue
+            target=entry+self.default_reward_r*risk if direction=="bullish" else entry-self.default_reward_r*risk
+            lifecycles.append(SetupLifecycle(sid,"supply_demand",direction,"H1","execution",origin,retest.timestamp,trigger.timestamp,"ready",reason,{"stop_basis":"zone_distal"}))
+            plans.append(TradePlanV33(sid,"supply_demand",direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="zone_distal",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5"}))
+        return lifecycles, plans
+
+    def divergence(self, m15,m5,divergence_events,*,d1=None,h4=None,h1=None,d1_feature=None,h4_feature=None,h1_feature=None,pa_m5=None,smc_m5=None,structure_m5=None,strategy="regular_divergence_reversal"):
+        context_enabled = d1 is not None or h4 is not None or h1 is not None
+        m15,m5=map(prep,(m15,m5)); d1 = prep(d1) if d1 is not None else m15.copy(); h4 = prep(h4) if h4 is not None else m15.copy(); h1 = prep(h1) if h1 is not None else m15.copy(); d=self._event_frame(divergence_events); lifecycles=[]; plans=[]
+        if d.empty or "timestamp" not in d.columns: return lifecycles, plans
+        for i,row in d.sort_values("timestamp").iterrows():
+            kind=str(row.get("kind","")).lower(); direction="bullish" if kind=="regular_bullish" else "bearish" if kind=="regular_bearish" else ""
+            if strategy=="regular_divergence_reversal" and not kind.startswith("regular_"): continue
+            if not direction: continue
+            sid=make_setup_id(strategy,direction,row.timestamp,str(i))
+            ctx=self._context_row(sid,strategy,direction,"M15",row.timestamp,d1,h4,h1,d1_feature,h4_feature,h1_feature,enabled=context_enabled,divergence_type=kind);
+            if ctx is not None: lifecycles.append(ctx)
+            lifecycles.append(SetupLifecycle(sid,strategy,direction,"M15","setup",row.timestamp,None,None,"ready","m15_regular_divergence"))
+            trigger,reason=self._m5_trigger(row.timestamp,direction,m5,pa_m5,smc_m5,structure_m5,36)
+            if trigger is None:
+                lifecycles.append(SetupLifecycle(sid,strategy,direction,"M15","confirmation",row.timestamp,None,None,"waiting",reason)); continue
+            lifecycles.append(SetupLifecycle(sid,strategy,direction,"M15","confirmation",row.timestamp,trigger.timestamp,trigger.timestamp,"confirmed",reason,{"entry_on_confirmation":True}))
+            recent=self._bar_index(m5).history(trigger.timestamp,12); entry=float(trigger.close); stop=float(recent.low.min()) if direction=="bullish" else float(recent.high.max()); risk=abs(entry-stop)
+            if risk<=0: continue
+            target=entry+self.default_reward_r*risk if direction=="bullish" else entry-self.default_reward_r*risk
+            lifecycles.append(SetupLifecycle(sid,strategy,direction,"M15","execution",row.timestamp,trigger.timestamp,trigger.timestamp,"ready","m5_confirmation_entry"))
+            plans.append(TradePlanV33(sid,strategy,direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5"}))
+        return lifecycles, plans
+
+    def smc(self, h4,h1,m15,m5,*,d1=None,d1_feature=None,h4_feature=None,h1_feature=None,smc_h4=None,smc_h1=None,smc_m15=None,smc_m5=None,structure_h4=None,structure_h1=None,structure_m15=None,structure_m5=None,pa_m15=None,pa_m5=None,entry_model="fvg_origin",stop_buffer_price=0.25,min_tp1_r=1.0,tp1_fraction=0.60,tp2_fraction=0.25,tp3_fraction=0.15):
+        context_enabled = d1 is not None or h4 is not None or h1 is not None
+        h4,h1,m15,m5=map(prep,(h4,h1,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy()
+        if not 0.50 <= float(tp1_fraction) <= 0.70:
+            raise ValueError("tp1_fraction must be between 0.50 and 0.70")
+        if not 0.20 <= float(tp2_fraction) <= 0.30:
+            raise ValueError("tp2_fraction must be between 0.20 and 0.30")
+        if not 0.10 <= float(tp3_fraction) <= 0.20:
+            raise ValueError("tp3_fraction must be between 0.10 and 0.20")
+        if round(float(tp1_fraction + tp2_fraction + tp3_fraction), 10) != 1.0:
+            raise ValueError("SMC target fractions must sum to 1.0")
+        if stop_buffer_price < 0:
+            raise ValueError("stop_buffer_price must be non-negative")
+        if min_tp1_r < 0:
+            raise ValueError("min_tp1_r must be non-negative")
+        self._smc_diagnostics = {}
+        setups=generate_smc_setups(
+            d1=d1,h4=h4,h1=h1,m15=m15,m5=m5,
+            d1_feature=d1_feature,h4_feature=h4_feature,h1_feature=h1_feature,
+            smc_h4=smc_h4,smc_h1=smc_h1,smc_m15=smc_m15,smc_m5=smc_m5,
+            structure_h4=structure_h4,structure_h1=structure_h1,structure_m15=structure_m15,structure_m5=structure_m5,
+            entry_model=entry_model,
+            stop_buffer_price=stop_buffer_price,
+            min_tp1_r=min_tp1_r,
+            diagnostics=self._smc_diagnostics,
+        )
+        lifecycles=[]; plans=[]
+        for o in setups:
+            ctx=self._context_row(o.setup_id,"smc",o.direction,"M15",o.setup_time,d1,h4,h1,d1_feature,h4_feature,h1_feature,enabled=context_enabled,smc_spec=o.metadata.get("smc_spec"),liquidity_kind=o.metadata.get("liquidity_kind"),premium_discount=o.metadata.get("premium_discount"),D1_bias=o.metadata.get("D1_bias"),H4_bias=o.metadata.get("H4_bias"),H1_bias=o.metadata.get("H1_bias"));
+            if ctx is not None: lifecycles.append(ctx)
+            lifecycles.append(SetupLifecycle(o.setup_id,"smc",o.direction,"M15","setup",o.setup_time,None,None,"ready","smc_liquidity_sweep_mss_fvg",o.metadata.copy()))
+            lifecycles.append(SetupLifecycle(o.setup_id,"smc",o.direction,"M15","confirmation",o.setup_time,o.shift_time,None,"confirmed","liquidity_sweep_then_mss_choch_fvg_or_ob",o.metadata.copy()))
+            lifecycles.append(SetupLifecycle(o.setup_id,"smc",o.direction,"M15","execution",o.setup_time,o.shift_time,o.metadata.get("m5_fill_time"),"ready","m5_limit_touch_entry_model",{"stop_basis":"liquidity_sweep_extreme","target_basis":"nearest_M5_M15_internal_swing_TP1_required|H1_structure_TP2_optional|HTF_liquidity_TP3_optional_requires_TP2","tp1_r":o.tp1_r,**o.metadata}))
+            tp2_fraction_value = float(tp2_fraction) if o.tp2 is not None else None
+            tp3_fraction_value = (
+                float(tp3_fraction) if o.tp3 is not None else None
+            )
+            plans.append(TradePlanV33(
+                o.setup_id,"smc",o.direction,o.metadata.get("m5_fill_time"),o.entry_level,float(o.metadata["stop"]),float(o.tp1),
+                reward_r=float(o.tp1_r),stop_basis="liquidity_sweep_extreme_plus_buffer",target_basis="tp1_required_minR|tp2_optional|tp3_optional_requires_tp2",
+                metadata={
+                    "risk_fraction":self.risk_fraction,
+                    "mtf":"D1|H4|H1->M15->M5",
+                    "target_allocation":{
+                        "tp1": float(tp1_fraction), "tp2": tp2_fraction_value, "tp3": tp3_fraction_value,
+                        "remaining_at_be_if_no_later_target": True,
+                    },
+                    "stop_buffer_price": float(stop_buffer_price),
+                    "tp1_min_r": float(min_tp1_r),
+                    "move_stop_to_break_even_at_target1": True,
+                    **o.metadata,
+                },
+                target1_price=None if o.tp1 is None else float(o.tp1),
+                target2_price=None if o.tp2 is None else float(o.tp2),
+                target3_price=None if o.tp3 is None else float(o.tp3),
+                target1_r=None if o.tp1_r is None else float(o.tp1_r),
+                target2_r=None if o.tp2_r is None else float(o.tp2_r),
+                target3_r=None if o.tp3_r is None else float(o.tp3_r),
+                target1_fraction=float(tp1_fraction),
+                target2_fraction=tp2_fraction_value,
+                target3_fraction=tp3_fraction_value,
+                move_stop_to_break_even_at_target1=True,
+            ))
+        return lifecycles, plans
+
+    def trendline_break(self, h1,m15,m5,*,d1=None,h4=None,d1_feature=None,h4_feature=None,h1_feature=None,trend_h1=None,trend_m15=None,pa_m15=None,pa_m5=None,smc_m15=None,smc_m5=None,structure_m15=None,structure_m5=None):
+        context_enabled = d1 is not None or h4 is not None or h1 is not None
+        h4,h1,m15,m5=map(prep,(h4,h1,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins=build_trendline_origins(trend_h1,trend_m15,base_h1=h1,base_m15=m15); lifecycles=[]; plans=[]
+        if origins.empty: return lifecycles, plans
+        pa15=self._event_frame(pa_m15); smc15=self._event_frame(smc_m15); st15=self._event_frame(structure_m15)
+        for _,o in origins.iterrows():
+            sid=make_setup_id("trendline_break",o.direction,o.timestamp,o.reference)
+            ctx=self._context_row(sid,"trendline_break",o.direction,o.timeframe,o.timestamp,d1,h4,h1,d1_feature,h4_feature,h1_feature,enabled=context_enabled,touches=int(o.touches));
+            if ctx is not None: lifecycles.append(ctx)
+            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"setup",o.timestamp,None,None,"ready","trendline_break",{"touches":int(o.touches)}))
+            confirm,reason=self._first_event_confirmation(m15,o.timestamp,o.direction,max_bars=16,signal_maps=[
+                (self._signal_index(pa_m15), {"ENGULF","REJECTION","PINBAR","OUTSIDE"}, "m15_price_action"),
+                (self._signal_index(smc_m15), {"DISPLACEMENT","FVG","ORDER_BLOCK_CANDIDATE","LIQUIDITY_SWEEP"}, "m15_smc_event"),
+                (self._signal_index(structure_m15), {"BOS","CHOCH"}, "m15_structure_event"),
+            ])
+            if confirm is None:
+                lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,None,None,"waiting",reason)); continue
+            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"confirmed",reason))
+            trigger,treason=self._m5_trigger(confirm.timestamp,o.direction,m5,pa_m5,smc_m5,structure_m5,16)
+            if trigger is None:
+                lifecycles[-1]=SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"waiting",treason); continue
+            recent=self._bar_index(m5).history(trigger.timestamp,12); entry=float(trigger.close); stop=float(recent.low.min()) if o.direction=="bullish" else float(recent.high.max()); risk=abs(entry-stop)
+            if risk<=0: continue
+            target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
+            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"execution",o.timestamp,confirm.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"m5_recent_extreme"}))
+            plans.append(TradePlanV33(sid,"trendline_break",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5","touches":int(o.touches)}))
+        return lifecycles, plans
+
+    def price_action(self, h1,m15,m5,*,d1=None,h4=None,d1_feature=None,h4_feature=None,h1_feature=None,pa_h1=None,pa_m15=None,pa_m5=None,smc_m15=None,smc_m5=None,structure_m15=None,structure_m5=None,trend_h1=None,zones_h1=None):
+        context_enabled = d1 is not None or h4 is not None or h1 is not None
+        h4,h1,m15,m5=map(prep,(h4,h1,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins=build_pa_origins(pa_h1,pa_m15,d1=d1,h4=h4,h1=h1,trend_h1=trend_h1,zones_h1=zones_h1); lifecycles=[]; plans=[]
+        if origins.empty: return lifecycles, plans
+        pa15=self._event_frame(pa_m15); smc15=self._event_frame(smc_m15); st15=self._event_frame(structure_m15)
+        for _,o in origins.iterrows():
+            sid=make_setup_id("price_action",o.direction,o.timestamp,o.reference)
+            ctx=self._context_row(sid,"price_action",o.direction,o.timeframe,o.timestamp,d1,h4,h1,d1_feature,h4_feature,h1_feature,enabled=context_enabled,origin_event=o.event);
+            if ctx is not None: lifecycles.append(ctx)
+            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"setup",o.timestamp,None,None,"ready",str(o.event)))
+            confirm,reason=self._first_event_confirmation(m15,o.timestamp,o.direction,max_bars=32,signal_maps=[
+                (self._signal_index(pa_m15), {"ENGULF","REJECTION","PINBAR","OUTSIDE","INSIDE_BREAK","BREAK_RETEST"}, "m15_price_action"),
+            ])
+            if confirm is None:
+                lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,None,None,"waiting",reason)); continue
+            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"confirmed",reason))
+            trigger,treason=self._m5_trigger(confirm.timestamp,o.direction,m5,pa_m5,smc_m5,structure_m5,16)
+            if trigger is None:
+                lifecycles[-1]=SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"waiting",treason); continue
+            entry=float(trigger.close)
+            # Stop behind the M15 confirmation structure, with M5 only providing execution.
+            cb_low=float(confirm.low) if hasattr(confirm,"low") else entry
+            cb_high=float(confirm.high) if hasattr(confirm,"high") else entry
+            stop=cb_low if o.direction=="bullish" else cb_high
+            risk=abs(entry-stop)
+            if risk<=0: continue
+            target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
+            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"execution",o.timestamp,confirm.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"m5_recent_extreme"}))
+            plans.append(TradePlanV33(sid,"price_action",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5"}))
+        return lifecycles, plans
+
+    def david_paul(self, m15,m5,*,d1=None,h4=None,h1=None,d1_feature=None,h4_feature=None,h1_feature=None):
+        context_enabled = d1 is not None or h4 is not None or h1 is not None
+        m15,m5=map(prep,(m15,m5)); d1 = prep(d1) if d1 is not None else m15.copy(); h4 = prep(h4) if h4 is not None else m15.copy(); h1 = prep(h1) if h1 is not None else m15.copy(); lifecycles=[]; plans=[]
+        dp_m15 = __import__("trading_system.strategy_v33.david_paul_reverse", fromlist=["stochastic_1433"]).stochastic_1433(m15)
+        # David Paul reverse divergence is formed on H4/H1, then confirmed on M15 and executed on M5.
+        origins=[]
+        for tf,frame in (("H4",h4),("H1",h1)):
+            s=build_reverse_divergence_setups(frame,timeframe=tf,max_gap=24)
+            if not s.empty: origins.append(s)
+        if not origins: return lifecycles, plans
+        setups=pd.concat(origins,ignore_index=True).sort_values(["timestamp","setup_tf"]).drop_duplicates(["timestamp","direction","setup_tf"]).reset_index(drop=True)
+        for i,o in setups.iterrows():
+            sid=make_setup_id("david_paul_reverse_divergence",o.direction,o.timestamp,o.reference)
+            meta=self._context(ts=o.timestamp,direction=o.direction,d1=d1,h4=h4,h1=h1,d1_feature=d1_feature,h4_feature=h4_feature,h1_feature=h1_feature)
+            meta.update({"method":"user_specified_david_paul_baseline","trend_filter":"89EMA","oscillator":"stochastic_14_3_3","reverse_divergence":"price_HL_vs_oscillator_LL" if o.direction=="bullish" else "price_LH_vs_oscillator_HH","ma_value":float(o.ma_value),"setup_tf":str(o.setup_tf),"price_extreme":float(o.price_extreme)})
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"context",o.timestamp,None,None,"ready","d1_h4_h1_context",meta))
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"setup",o.timestamp,None,None,"ready",str(o.event),meta.copy()))
+            conf,creason=find_confirmation(m15,o.timestamp,o.direction,max_bars=16,allow_next_candle=False,prepared=dp_m15)
+            if conf is None:
+                lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting",creason)); continue
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf.timestamp,None,"confirmed",creason,{"confirmation_modes":"stochastic|short_term_swing_break|four_bar_fractal_reversal"}))
+            trigger,treason=find_execution_trigger(m5,conf.timestamp,o.direction,max_bars=24,allow_next_candle=False,prepared=m5)
+            if trigger is None:
+                lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf.timestamp,None,"waiting",treason); continue
+            entry=float(trigger.close); stop=float(o.price_extreme); risk=abs(entry-stop)
+            if risk<=0: continue
+            target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"execution",o.timestamp,conf.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"divergence_pivot_extreme"}))
+            plans.append(TradePlanV33(sid,"david_paul_reverse_divergence",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="divergence_pivot_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":f"D1|H4|H1->{str(o.setup_tf)}->M15->M5","entry_confirmation":"short_term_swing_or_4bar_fractal"}))
+        return lifecycles, plans
+
+    def run(self, *, frames, features=None, smc_entry_model="fvg_origin", smc_stop_buffer_price=0.25, smc_min_tp1_r=1.0, smc_tp1_fraction=0.60, smc_tp2_fraction=0.25, smc_tp3_fraction=0.15):
+        features=features or {}
+        self._bar_cache.clear(); self._signal_cache.clear()
+        required={"D1","H4","H1","M15","M5"}
+        if not required.issubset(frames):
+            missing=sorted(required-set(frames)); raise ValueError(f"Missing required MTF frames: {missing}")
+        d1,h4,h1,m15,m5=[prep(frames[k]) for k in ("D1","H4","H1","M15","M5")]
+        get=lambda k: features.get(k)
+        lifecycles=[]; plans=[]
+        l,p=self.smc(h4,h1,m15,m5,d1=d1,d1_feature=get("mtf_context_D1"),h4_feature=get("mtf_context_H4"),h1_feature=get("mtf_context_H1"),smc_h4=get("smc_H4"),smc_h1=get("smc_H1"),smc_m15=get("smc_M15"),smc_m5=get("smc_M5"),structure_h4=get("structure_H4"),structure_h1=get("structure_H1"),structure_m15=get("structure_M15"),structure_m5=get("structure_M5"),pa_m15=get("price_action_M15"),pa_m5=get("price_action_M5"),entry_model=smc_entry_model,stop_buffer_price=smc_stop_buffer_price,min_tp1_r=smc_min_tp1_r,tp1_fraction=smc_tp1_fraction,tp2_fraction=smc_tp2_fraction,tp3_fraction=smc_tp3_fraction); lifecycles+=l; plans+=p
+        if "supply_demand_H1" in features:
+            l,p=self.supply_demand(h1,m15,m5,features["supply_demand_H1"],d1=d1,h4=h4,d1_feature=get("mtf_context_D1"),h4_feature=get("mtf_context_H4"),h1_feature=get("mtf_context_H1"),pa_m15=get("price_action_M15"),pa_m5=get("price_action_M5"),smc_m15=get("smc_M15"),smc_m5=get("smc_M5"),structure_m15=get("structure_M15"),structure_m5=get("structure_M5")); lifecycles+=l; plans+=p
+        if "divergence_M15" in features:
+            l,p=self.divergence(m15,m5,features["divergence_M15"],d1=d1,h4=h4,h1=h1,d1_feature=get("mtf_context_D1"),h4_feature=get("mtf_context_H4"),h1_feature=get("mtf_context_H1"),pa_m5=get("price_action_M5"),smc_m5=get("smc_M5"),structure_m5=get("structure_M5")); lifecycles+=l; plans+=p
+        l,p=self.trendline_break(h1,m15,m5,d1=d1,h4=h4,d1_feature=get("mtf_context_D1"),h4_feature=get("mtf_context_H4"),h1_feature=get("mtf_context_H1"),trend_h1=get("trendlines_H1"),trend_m15=get("trendlines_M15"),pa_m15=get("price_action_M15"),pa_m5=get("price_action_M5"),smc_m15=get("smc_M15"),smc_m5=get("smc_M5"),structure_m15=get("structure_M15"),structure_m5=get("structure_M5")); lifecycles+=l; plans+=p
+        l,p=self.price_action(h1,m15,m5,d1=d1,h4=h4,d1_feature=get("mtf_context_D1"),h4_feature=get("mtf_context_H4"),h1_feature=get("mtf_context_H1"),pa_h1=get("price_action_H1"),pa_m15=get("price_action_M15"),pa_m5=get("price_action_M5"),smc_m15=get("smc_M15"),smc_m5=get("smc_M5"),structure_m15=get("structure_M15"),structure_m5=get("structure_M5"),trend_h1=get("trendlines_H1"),zones_h1=get("supply_demand_H1")); lifecycles+=l; plans+=p
+        l,p=self.david_paul(m15,m5,d1=d1,h4=h4,h1=h1,d1_feature=get("mtf_context_D1"),h4_feature=get("mtf_context_H4"),h1_feature=get("mtf_context_H1")); lifecycles+=l; plans+=p
+        lf=pd.DataFrame([x.__dict__ for x in lifecycles]); tp=pd.DataFrame([x.__dict__ for x in plans])
+        if not lf.empty:
+            rank={stage:i for i,stage in enumerate(STAGES)}
+            lf=lf.drop_duplicates(["setup_id","stage"],keep="last").assign(_stage_rank=lambda z:z["stage"].map(rank).fillna(-1)).sort_values(["origin_time","setup_id","_stage_rank"]).drop(columns="_stage_rank").reset_index(drop=True)
+        if not tp.empty: tp=tp.drop_duplicates("setup_id",keep="last").sort_values("entry_time").reset_index(drop=True)
+        return lf,tp

@@ -835,7 +835,11 @@ def generate_smc_setups(
         "htf_alignment", "htf_retracement", "htf_liquidity_sweep", "m15_location",
         "m5_killzone", "m5_sweep", "mss_choch", "fvg_displacement", "premium_discount",
         "entry_valid", "tp1_valid", "tp2_available", "tp3_available", "tp3_ge_3r",
-        "m5_fill", "seen_sweep_skips", "seen_pool_skips", "final_setups"
+        "m5_fill", "m5_fill_misses", "seen_sweep_skips", "seen_pool_skips",
+        "m5_killzone_no_sweep", "mss_no_shift", "fvg_no_displacement",
+        "entry_model_missing", "swing_range_invalid", "premium_discount_invalid",
+        "premium_discount_rejected", "stop_invalid", "zero_risk", "target_rejections",
+        "final_setups"
     )}
     diag["rr_rejections"] = []
     if pools.empty:
@@ -970,6 +974,7 @@ def generate_smc_setups(
                 mask = m5_kz[start:end] & (highs > level) & (closes < level) & (wick >= bodies)
             hits = np.flatnonzero(mask)
             if len(hits) == 0:
+                diag["m5_killzone_no_sweep"] += 1
                 continue
             diag["m5_killzone"] += 1
             sweep_i = start + int(hits[0])
@@ -986,6 +991,7 @@ def generate_smc_setups(
                                                                   m5_high_cache if direction == "bullish" else m5_low_cache,
                                                                   max_m5_confirmation_bars)
             if shift_i is None:
+                diag["mss_no_shift"] += 1
                 continue
             shift_ts = pd.Timestamp(M5["timestamp"].iat[shift_i])
             diag["mss_choch"] += 1
@@ -1014,6 +1020,7 @@ def generate_smc_setups(
                     fvg_i = j
                     break
             if fvg is None:
+                diag["fvg_no_displacement"] += 1
                 continue
             diag["fvg_displacement"] += 1
 
@@ -1027,6 +1034,7 @@ def generate_smc_setups(
                 )
             entry = entry_candidates.get(entry_model)
             if entry is None:
+                diag["entry_model_missing"] += 1
                 continue
             diag["entry_valid"] += 1
 
@@ -1046,11 +1054,14 @@ def generate_smc_setups(
                 if len(prior) >= 20:
                     sh = float(prior.high.tail(20).max()); slv = float(prior.low.tail(20).min()); range_source = "D1_20bar_fallback"
                 else:
+                    diag["swing_range_invalid"] += 1
                     continue
             pdv = _premium_discount(entry, sh, slv)
             if pdv is None:
+                diag["premium_discount_invalid"] += 1
                 continue
             if (direction == "bullish" and pdv > 0.50) or (direction == "bearish" and pdv < 0.50):
+                diag["premium_discount_rejected"] += 1
                 continue
             diag["premium_discount"] += 1
 
@@ -1101,6 +1112,7 @@ def generate_smc_setups(
 
             stop = _sweep_stop(sweep_extreme, direction, stop_buffer_price)
             if (direction == "bullish" and stop >= entry) or (direction == "bearish" and stop <= entry):
+                diag["stop_invalid"] += 1
                 diag["rr_rejections"].append({
                     "direction": direction, "entry_model": entry_model, "entry": float(entry),
                     "SL": float(stop), "risk": float(abs(entry - stop)), "TP1": None, "TP1_R": None,
@@ -1110,6 +1122,7 @@ def generate_smc_setups(
                 continue
             risk = abs(entry - stop)
             if risk <= 0:
+                diag["zero_risk"] += 1
                 diag["rr_rejections"].append({
                     "direction": direction, "entry_model": entry_model, "entry": float(entry),
                     "SL": float(stop), "risk": float(risk), "TP1": None, "TP1_R": None,
@@ -1137,6 +1150,7 @@ def generate_smc_setups(
             if evaluation["tp3_ge_3r"]:
                 diag["tp3_ge_3r"] += 1
             if evaluation["rejection_reason"] is not None:
+                diag["target_rejections"] += 1
                 def _raw_r(target):
                     if target is None:
                         return None
@@ -1157,6 +1171,7 @@ def generate_smc_setups(
 
             fill_ts = _m5_limit_fill(M5, pd.Timestamp(M5["timestamp"].iat[fvg_i]), entry, max_execution_m5_bars)
             if fill_ts is None:
+                diag["m5_fill_misses"] += 1
                 continue
             diag["m5_fill"] += 1
             seen_pools.add(level_key)

@@ -23,8 +23,8 @@ fundamental:
   sources: []
   major_news_filter:
     enabled: true
-    pre_minutes: 30
-    post_minutes: 30
+    pre_minutes: 15
+    post_minutes: 15
     require_normal_spread_after_event: true
     require_valid_setup_after_event: true
 

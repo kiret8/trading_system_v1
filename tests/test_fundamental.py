@@ -29,7 +29,7 @@ def test_only_normalized_high_impact_calendar_event_locks():
     ).blocked
 
 
-def test_breaking_high_relevance_event_can_lock(self):
+def test_breaking_high_relevance_event_can_lock():
     event = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
     result = evaluate_news_lock(event + timedelta(minutes=5), event_time=event, impact="high", scheduled=False, importance_stars=None, relevance=0.9)
     assert result.blocked

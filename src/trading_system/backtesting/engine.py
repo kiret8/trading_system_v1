@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 import numpy as np
 import pandas as pd
+from zoneinfo import ZoneInfo
 
 from trading_system.fundamental.replay import high_impact_exit_cutoffs, prepare_news_events
 
@@ -93,7 +94,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
     rows: list[dict] = []
     news_events = prepare_news_events(cfg.news_events)
     news_cutoffs = high_impact_exit_cutoffs(news_events, pre_exit_minutes=3)
-    skopje = __import__("zoneinfo").zoneinfo.ZoneInfo("Europe/Skopje")
+    skopje = ZoneInfo("Europe/Skopje")
 
     for r in p.itertuples(index=False):
         event_ts = pd.Timestamp(r.event_timestamp)

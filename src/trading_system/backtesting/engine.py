@@ -5,6 +5,8 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from trading_system.fundamental.replay import high_impact_exit_cutoffs, prepare_news_events
+
 SameBarPolicy = Literal['stop_first', 'target_first', 'ambiguous']
 
 
@@ -14,6 +16,9 @@ class BacktestConfig:
     slippage_points_per_side: float = 0.0
     same_bar_policy: SameBarPolicy = 'stop_first'
     max_bars: int | None = None
+    news_events: pd.DataFrame | None = None
+    rollover_start_minute_sk: int = 22 * 60 + 45
+    rollover_restore_minute_sk: int = 15
 
 
 class _MinMaxTree:
@@ -86,6 +91,9 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
     spreads = pd.to_numeric(b.get('spread', pd.Series(0.0, index=b.index)), errors='coerce').fillna(0.0).to_numpy(float)
     ts = pd.DatetimeIndex(b['timestamp'])
     rows: list[dict] = []
+    news_events = prepare_news_events(cfg.news_events)
+    news_cutoffs = high_impact_exit_cutoffs(news_events, pre_exit_minutes=3)
+    skopje = __import__("zoneinfo").zoneinfo.ZoneInfo("Europe/Skopje")
 
     for r in p.itertuples(index=False):
         event_ts = pd.Timestamp(r.event_timestamp)
@@ -124,6 +132,8 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
         last_exit_idx = None
         resolution = 'end_of_data'
         result = 'TIMEOUT'
+        original_stop = stop
+        stop_removed_for_rollover = False
 
         def stop_hit(high, low, level):
             return low <= level if direction == 'long' else high >= level
@@ -135,8 +145,47 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             return sorted(hit_targets, key=lambda x: x[0])
 
         for bi in range(future_start, future_end + 1):
+            bar_ts = pd.Timestamp(ts[bi])
+            local = bar_ts.tz_convert(skopje)
+            local_minute = local.hour * 60 + local.minute
+
+            # An already-open trade survives the daily rollover, but its SL is
+            # removed from 22:45 until 00:15 Skopje time, then restored.
+            rollover_removed = (
+                local_minute >= cfg.rollover_start_minute_sk
+                or local_minute < cfg.rollover_restore_minute_sk
+            )
+            if rollover_removed:
+                current_stop = None
+                stop_removed_for_rollover = True
+            elif stop_removed_for_rollover:
+                current_stop = entry if stop_moved_to_be else original_stop
+                stop_removed_for_rollover = False
+
+            # Scheduled high-impact news forces a close at T-3. Breaking
+            # high-impact news is closed at publication because no earlier
+            # timestamp is causally knowable.
+            forced = None
+            for cutoff_ts, reason in news_cutoffs:
+                if cutoff_ts <= bar_ts:
+                    forced = reason
+                else:
+                    break
+            if forced is not None:
+                exit_price = float(closes[bi])
+                realized_r += remaining * (
+                    (exit_price - entry) / risk_dist
+                    if direction == 'long'
+                    else (entry - exit_price) / risk_dist
+                )
+                remaining = 0.0
+                result = 'WIN' if realized_r > 0 else 'LOSS' if realized_r < 0 else 'TIMEOUT'
+                resolution = forced
+                last_exit_idx = bi
+                break
+
             high = float(highs[bi]); low = float(lows[bi])
-            stop_hit_now = stop_hit(high, low, current_stop)
+            stop_hit_now = False if current_stop is None else stop_hit(high, low, current_stop)
             hit_targets = [t for t in targets if not tp_hits[t[0]] and target_hit(high, low, t[1])]
 
             if stop_hit_now and hit_targets:

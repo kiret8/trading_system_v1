@@ -98,6 +98,7 @@ def run_v33_backtest(
     bars: pd.DataFrame,
     trade_plans: pd.DataFrame,
     news_events: pd.DataFrame | None = None,
+    news_bars: pd.DataFrame | None = None,
     config: BacktestConfig | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run the V33 plans through the common causal bar-by-bar engine."""
@@ -105,14 +106,15 @@ def run_v33_backtest(
     if adapted.empty or bars is None or bars.empty:
         return pd.DataFrame(), pd.DataFrame()
 
-    cfg = config or BacktestConfig(news_events=news_events)
-    if config is not None and news_events is not None and cfg.news_events is None:
+    cfg = config or BacktestConfig(news_events=news_events, news_bars=news_bars)
+    if config is not None and (news_events is not None and cfg.news_events is None or news_bars is not None and cfg.news_bars is None):
         cfg = BacktestConfig(
             point=cfg.point,
             slippage_points_per_side=cfg.slippage_points_per_side,
             same_bar_policy=cfg.same_bar_policy,
             max_bars=cfg.max_bars,
             news_events=news_events,
+            news_bars=news_bars,
             rollover_start_minute_sk=cfg.rollover_start_minute_sk,
             rollover_restore_minute_sk=cfg.rollover_restore_minute_sk,
         )
@@ -139,6 +141,7 @@ def main() -> None:
         description="V33.20 causal research backtest using M5 market bars, historical news, rollover SL handling, and multi-target execution."
     )
     p.add_argument("--m5", type=Path, required=True, help="XAUUSD M5 parquet")
+    p.add_argument("--m1", type=Path, default=None, help="Optional XAUUSD M1 parquet for causal sub-M5 news exits")
     p.add_argument("--trade-plans", type=Path, required=True, help="V33 trade_plans.parquet")
     p.add_argument("--news-events", type=Path, default=Path("data/processed/fundamental/news_events.parquet"))
     p.add_argument("--output-dir", type=Path, default=Path("data/processed/v33_20_backtest"))
@@ -149,6 +152,7 @@ def main() -> None:
     args = p.parse_args()
 
     bars = pd.read_parquet(args.m5)
+    precision_bars = pd.read_parquet(args.m1) if args.m1 and args.m1.exists() else pd.DataFrame()
     plans = pd.read_parquet(args.trade_plans)
     news = pd.read_parquet(args.news_events) if args.news_events.exists() else pd.DataFrame()
 
@@ -158,6 +162,7 @@ def main() -> None:
         print(f"NEWS_EVENTS=0 (missing or empty: {args.news_events})")
     else:
         print(f"NEWS_EVENTS={len(news):,}")
+    print(f"NEWS_PRECISION_BARS={len(precision_bars):,}")
 
     cfg = BacktestConfig(
         point=args.point,
@@ -165,6 +170,7 @@ def main() -> None:
         same_bar_policy=args.same_bar_policy,
         max_bars=args.max_bars,
         news_events=news,
+        news_bars=precision_bars,
     )
     trades, summary = run_v33_backtest(bars=bars, trade_plans=plans, config=cfg)
 

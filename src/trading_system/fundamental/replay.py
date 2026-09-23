@@ -7,6 +7,10 @@ from zoneinfo import ZoneInfo
 from .macro_state import build_macro_state
 from .rules import evaluate_news_lock
 
+SKOPJE = ZoneInfo("Europe/Skopje")
+SESSION_START_MINUTE = 45
+SESSION_END_MINUTE = 22 * 60 + 45
+
 
 @dataclass(frozen=True)
 class FundamentalSnapshot:
@@ -14,6 +18,10 @@ class FundamentalSnapshot:
     available: bool
     gold_bias: str
     usd_bias: str
+    geopolitical_risk: str
+    inflation_pressure: str
+    monetary_policy_bias: str
+    energy_pressure: str
     macro_confidence: float
     macro_conflict: bool
     gold_score: float
@@ -116,61 +124,83 @@ def snapshot_at(
         now = now.tz_convert("UTC")
     if x.empty:
         return FundamentalSnapshot(
-            now, False, "neutral", "neutral", 0.0, False, 0.0, 0, False, "no_news_data", lookback_hours
+            timestamp=now,
+            available=False,
+            gold_bias="neutral",
+            usd_bias="neutral",
+            geopolitical_risk="low",
+            inflation_pressure="low",
+            monetary_policy_bias="neutral",
+            energy_pressure="low",
+            macro_confidence=0.0,
+            macro_conflict=False,
+            gold_score=0.0,
+            active_high_impact_events=0,
+            news_lock_active=False,
+            news_lock_reason="no_news_data",
+            lookback_hours=lookback_hours,
         )
 
     available = x[x["published_at"] <= now].copy()
     if available.empty:
         return FundamentalSnapshot(
-            now, False, "neutral", "neutral", 0.0, False, 0.0, 0, False, "no_events_known_at_timestamp", lookback_hours
+            timestamp=now,
+            available=False,
+            gold_bias="neutral",
+            usd_bias="neutral",
+            geopolitical_risk="low",
+            inflation_pressure="low",
+            monetary_policy_bias="neutral",
+            energy_pressure="low",
+            macro_confidence=0.0,
+            macro_conflict=False,
+            gold_score=0.0,
+            active_high_impact_events=0,
+            news_lock_active=False,
+            news_lock_reason="no_events_known_at_timestamp",
+            lookback_hours=lookback_hours,
         )
 
     state = build_macro_state(available, now, lookback_hours=lookback_hours)
-
-    start = now - pd.Timedelta(minutes=post_minutes)
-    end = now + pd.Timedelta(minutes=pre_minutes)
+    blocked, lock_reason = news_lock_at(x, now, pre_minutes=pre_minutes, post_minutes=post_minutes)
     active = 0
-    lock_reason = "outside_news_window"
     for row in x.itertuples(index=False):
         event_time = getattr(row, "event_at", pd.NaT)
         scheduled = bool(getattr(row, "scheduled", False))
         ref_time = event_time if scheduled and pd.notna(event_time) else getattr(row, "published_at")
         if pd.isna(ref_time):
             continue
-        # The helper below applies the exact causal rule. This quick count is only
-        # for reporting currently relevant high-impact events.
-        if abs((pd.Timestamp(ref_time) - now).total_seconds()) <= pre_minutes * 60:
-            if str(getattr(row, "impact", "low")).lower() == "high":
-                active += 1
-    blocked, lock_reason = news_lock_at(x, now, pre_minutes=pre_minutes, post_minutes=post_minutes)
+        delta = (pd.Timestamp(ref_time) - now).total_seconds()
+        if -post_minutes * 60 <= delta <= pre_minutes * 60 and str(getattr(row, "impact", "low")).lower() == "high":
+            active += 1
+
     return FundamentalSnapshot(
         timestamp=now,
         available=True,
         gold_bias=state.gold_bias,
         usd_bias=state.usd_bias,
+        geopolitical_risk=state.geopolitical_risk,
+        inflation_pressure=state.inflation_pressure,
+        monetary_policy_bias=state.monetary_policy_bias,
+        energy_pressure=state.energy_pressure,
         macro_confidence=float(state.macro_confidence),
         macro_conflict=bool(state.conflict),
         gold_score=float(state.gold_bias == "bullish") - float(state.gold_bias == "bearish"),
         active_high_impact_events=int(active),
-        news_lock_active=blocked,
+        news_lock_active=bool(blocked),
         news_lock_reason=lock_reason,
         lookback_hours=lookback_hours,
     )
 
 
 def directional_alignment(snapshot: FundamentalSnapshot, direction: str) -> str:
-    if not snapshot.available or snapshot.macro_conflict or snapshot.gold_bias == "neutral":
+    if not snapshot.available or snapshot.gold_bias == "neutral":
         return "neutral"
     if snapshot.gold_bias == "bullish":
         return "supportive" if direction == "long" else "conflicting"
     if snapshot.gold_bias == "bearish":
         return "supportive" if direction == "short" else "conflicting"
     return "neutral"
-
-
-SKOPJE = ZoneInfo("Europe/Skopje")
-SESSION_START_MINUTE = 45
-SESSION_END_MINUTE = 22 * 60 + 45
 
 
 def day_session_open(ts: pd.Timestamp) -> bool:

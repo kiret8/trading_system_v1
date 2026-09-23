@@ -103,6 +103,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             rows.append(_timeout_row(r, np.nan, np.nan, 'NO_FUTURE_DATA'))
             continue
         future_end = len(b) - 1 if cfg.max_bars is None else min(len(b) - 1, future_start + cfg.max_bars - 1)
+        trade_news_cutoffs = [(cutoff, reason) for cutoff, reason in news_cutoffs if cutoff > event_ts]
 
         entry = float(r.entry_price)
         stop = float(r.stop_price)
@@ -166,7 +167,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             # high-impact news is closed at publication because no earlier
             # timestamp is causally knowable.
             forced = None
-            for cutoff_ts, reason in news_cutoffs:
+            for cutoff_ts, reason in trade_news_cutoffs:
                 if cutoff_ts <= bar_ts:
                     forced = reason
                 else:

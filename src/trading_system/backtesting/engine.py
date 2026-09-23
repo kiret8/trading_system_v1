@@ -134,6 +134,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
         last_exit_idx = None
         resolution = 'end_of_data'
         result = 'TIMEOUT'
+        exit_price_value = np.nan
         original_stop = stop
         stop_removed_for_rollover = False
 
@@ -171,10 +172,11 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             for cutoff_ts, reason in trade_news_cutoffs:
                 if cutoff_ts <= bar_ts:
                     forced = reason
-                else:
                     break
+                break
             if forced is not None:
                 exit_price = float(closes[bi])
+                exit_price_value = exit_price
                 realized_r += remaining * (
                     (exit_price - entry) / risk_dist
                     if direction == 'long'
@@ -198,7 +200,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                     realized_r += remaining * ((-1.0) if current_stop != entry or not stop_moved_to_be else 0.0)
                     remaining = 0.0
                     result = 'LOSS' if realized_r < 0 else 'WIN'
-                    resolution = 'stop'; last_exit_idx = bi; break
+                    resolution = 'stop'; exit_price_value = float(current_stop); last_exit_idx = bi; break
                 # target_first: continue processing targets before checking the stop.
 
             for target_idx, price, frac, tr in target_priority(hit_targets):
@@ -210,6 +212,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                 remaining -= close_frac
                 tp_hits[target_idx] = True
                 last_exit_idx = bi
+                exit_price_value = float(price)
                 if target_idx == 1 and remaining > 0:
                     current_stop = entry
                     stop_moved_to_be = True
@@ -226,13 +229,14 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                     realized_r += remaining * stop_r
                     remaining = 0.0
                     result = 'LOSS' if realized_r < 0 else 'WIN'
-                    resolution = 'stop'; last_exit_idx = bi; break
+                    resolution = 'stop'; exit_price_value = float(current_stop); last_exit_idx = bi; break
 
         if result == 'TIMEOUT' and remaining > 0:
             last_idx = future_end
             mark_r = _mark_to_market_r(direction, entry, closes[last_idx], risk_dist)
             realized_r += remaining * mark_r
             last_exit_idx = last_idx
+            exit_price_value = float(closes[last_idx])
             resolution = 'end_of_data'
             result = 'WIN' if realized_r > 0 else 'LOSS' if realized_r < 0 else 'TIMEOUT'
 
@@ -246,7 +250,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
 
         exit_idx = future_end if last_exit_idx is None else last_exit_idx
         row = {**_base_row(r), 'result': result, 'exit_timestamp': b.iloc[exit_idx]['timestamp'],
-               'exit_price': float(closes[exit_idx]) if resolution == 'end_of_data' else (float(entry) if resolution == 'stop' and stop_moved_to_be and current_stop == entry else (float(current_stop) if resolution == 'stop' else np.nan)),
+               'exit_price': float(exit_price_value) if np.isfinite(exit_price_value) else np.nan,
                'raw_r': raw_r, 'cost_r': cost_r, 'net_r': raw_r - cost_r if np.isfinite(raw_r) and np.isfinite(cost_r) else raw_r,
                'bars_held': int(exit_idx - idx), 'resolution': resolution,
                'tp1_hit': bool(tp_hits[1]), 'tp2_hit': bool(tp_hits[2]), 'tp3_hit': bool(tp_hits[3]),

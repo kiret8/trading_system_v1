@@ -169,11 +169,18 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             # high-impact news is closed at publication because no earlier
             # timestamp is causally knowable.
             forced = None
+            # M5 is bar-open timestamped, so a scheduled cutoff inside a bar is
+            # resolved using the close of the bar that contains the cutoff.
+            next_bar_ts = pd.Timestamp(ts[bi + 1]) if bi + 1 < len(ts) else pd.NaT
             for cutoff_ts, reason in trade_news_cutoffs:
-                if cutoff_ts <= bar_ts:
+                cutoff_ts = pd.Timestamp(cutoff_ts)
+                in_bar = bar_ts <= cutoff_ts < next_bar_ts if pd.notna(next_bar_ts) else cutoff_ts >= bar_ts
+                if in_bar:
                     forced = reason
                     break
-                break
+                if cutoff_ts < bar_ts:
+                    forced = reason
+                    break
             if forced is not None:
                 exit_price = float(closes[bi])
                 exit_price_value = exit_price

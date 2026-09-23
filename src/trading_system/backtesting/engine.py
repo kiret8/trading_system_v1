@@ -139,6 +139,8 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
         resolution = 'end_of_data'
         result = 'TIMEOUT'
         exit_price_value = np.nan
+        exit_timestamp_value = pd.NaT
+        exit_spread_value = np.nan
         original_stop = stop
         stop_removed_for_rollover = False
 
@@ -195,12 +197,18 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                     if 0 <= pi < len(nb):
                         forced_precision_idx = pi
                         exit_price_value = float(nb_open[pi])
+                        exit_timestamp_value = nb.iloc[pi]["timestamp"]
+                        if "spread" in nb.columns:
+                            exit_spread_value = float(pd.to_numeric(nb.iloc[pi]["spread"], errors="coerce"))
+
                 if not np.isfinite(exit_price_value):
                     # Fallback without precision data: execute at the next
                     # available M5 bar OPEN after the cutoff, never the
                     # containing bar CLOSE.
                     next_idx = bi + 1 if bi + 1 < len(b) else bi
-                    exit_price_value = float(b.iloc[next_idx]['open'])
+                    exit_price_value = float(b.iloc[next_idx]["open"])
+                    exit_timestamp_value = b.iloc[next_idx]["timestamp"]
+                    exit_spread_value = float(spreads[next_idx])
                 exit_price = exit_price_value
                 realized_r += remaining * (
                     (exit_price - entry) / risk_dist
@@ -210,7 +218,9 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                 remaining = 0.0
                 result = 'WIN' if realized_r > 0 else 'LOSS' if realized_r < 0 else 'TIMEOUT'
                 resolution = forced
-                last_exit_idx = forced_precision_idx if forced_precision_idx is not None else bi
+                # Keep last_exit_idx in M5 space for holding-period accounting;
+                # precision-bar timestamp/cost are tracked separately.
+                last_exit_idx = bi
                 break
 
             high = float(highs[bi]); low = float(lows[bi])
@@ -225,7 +235,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                     realized_r += remaining * ((-1.0) if current_stop != entry or not stop_moved_to_be else 0.0)
                     remaining = 0.0
                     result = 'LOSS' if realized_r < 0 else 'WIN'
-                    resolution = 'stop'; exit_price_value = float(current_stop); last_exit_idx = bi; break
+                    resolution = 'stop'; exit_price_value = float(current_stop); exit_timestamp_value = b.iloc[bi]['timestamp']; exit_spread_value = float(spreads[bi]); last_exit_idx = bi; break
                 # target_first: continue processing targets before checking the stop.
 
             for target_idx, price, frac, tr in target_priority(hit_targets):
@@ -238,6 +248,8 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                 tp_hits[target_idx] = True
                 last_exit_idx = bi
                 exit_price_value = float(price)
+                exit_timestamp_value = b.iloc[bi]["timestamp"]
+                exit_spread_value = float(spreads[bi])
                 if target_idx == 1 and remaining > 0:
                     current_stop = entry
                     stop_moved_to_be = True
@@ -254,7 +266,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                     realized_r += remaining * stop_r
                     remaining = 0.0
                     result = 'LOSS' if realized_r < 0 else 'WIN'
-                    resolution = 'stop'; exit_price_value = float(current_stop); last_exit_idx = bi; break
+                    resolution = 'stop'; exit_price_value = float(current_stop); exit_timestamp_value = b.iloc[bi]['timestamp']; exit_spread_value = float(spreads[bi]); last_exit_idx = bi; break
 
         if result == 'TIMEOUT' and remaining > 0:
             last_idx = future_end
@@ -262,6 +274,8 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             realized_r += remaining * mark_r
             last_exit_idx = last_idx
             exit_price_value = float(closes[last_idx])
+            exit_timestamp_value = b.iloc[last_idx]["timestamp"]
+            exit_spread_value = float(spreads[last_idx])
             resolution = 'end_of_data'
             result = 'WIN' if realized_r > 0 else 'LOSS' if realized_r < 0 else 'TIMEOUT'
 
@@ -270,11 +284,13 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             raw_r = np.nan
         else:
             exit_idx = future_end if last_exit_idx is None else last_exit_idx
-            cost_r = _round_trip_cost_r(float(spreads[idx]), float(spreads[exit_idx]), cfg.point, cfg.slippage_points_per_side, risk_dist)
+            exit_spread = float(exit_spread_value) if np.isfinite(exit_spread_value) else float(spreads[exit_idx])
+            cost_r = _round_trip_cost_r(float(spreads[idx]), exit_spread, cfg.point, cfg.slippage_points_per_side, risk_dist)
             raw_r = float(realized_r)
 
         exit_idx = future_end if last_exit_idx is None else last_exit_idx
-        row = {**_base_row(r), 'result': result, 'exit_timestamp': b.iloc[exit_idx]['timestamp'],
+        row = {**_base_row(r), 'result': result,
+               'exit_timestamp': exit_timestamp_value if pd.notna(exit_timestamp_value) else b.iloc[exit_idx]['timestamp'],
                'exit_price': float(exit_price_value) if np.isfinite(exit_price_value) else np.nan,
                'raw_r': raw_r, 'cost_r': cost_r, 'net_r': raw_r - cost_r if np.isfinite(raw_r) and np.isfinite(cost_r) else raw_r,
                'bars_held': int(exit_idx - idx), 'resolution': resolution,

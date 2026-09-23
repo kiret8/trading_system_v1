@@ -18,6 +18,7 @@ class BacktestConfig:
     same_bar_policy: SameBarPolicy = 'stop_first'
     max_bars: int | None = None
     news_events: pd.DataFrame | None = None
+    news_bars: pd.DataFrame | None = None
     rollover_start_minute_sk: int = 22 * 60 + 45
     rollover_restore_minute_sk: int = 15
 
@@ -94,6 +95,9 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
     rows: list[dict] = []
     news_events = prepare_news_events(cfg.news_events)
     news_cutoffs = high_impact_exit_cutoffs(news_events, pre_exit_minutes=3)
+    nb = _prepare_bars(cfg.news_bars) if cfg.news_bars is not None and not cfg.news_bars.empty else pd.DataFrame()
+    nb_ts = pd.DatetimeIndex(nb['timestamp']) if not nb.empty else pd.DatetimeIndex([])
+    nb_open = pd.to_numeric(nb['open'], errors='coerce').to_numpy(float) if not nb.empty else np.array([], dtype=float)
     skopje = ZoneInfo("Europe/Skopje")
 
     for r in p.itertuples(index=False):
@@ -169,21 +173,35 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
             # high-impact news is closed at publication because no earlier
             # timestamp is causally knowable.
             forced = None
-            # M5 is bar-open timestamped, so a scheduled cutoff inside a bar is
-            # resolved using the close of the bar that contains the cutoff.
-            next_bar_ts = pd.Timestamp(ts[bi + 1]) if bi + 1 < len(ts) else pd.NaT
+            forced_cutoff_ts = None
+            forced_precision_idx = None
             for cutoff_ts, reason in trade_news_cutoffs:
                 cutoff_ts = pd.Timestamp(cutoff_ts)
-                in_bar = bar_ts <= cutoff_ts < next_bar_ts if pd.notna(next_bar_ts) else cutoff_ts >= bar_ts
-                if in_bar:
+                if cutoff_ts <= bar_ts:
                     forced = reason
+                    forced_cutoff_ts = cutoff_ts
                     break
-                if cutoff_ts < bar_ts:
+                next_bar_ts = pd.Timestamp(ts[bi + 1]) if bi + 1 < len(ts) else pd.NaT
+                if pd.notna(next_bar_ts) and cutoff_ts < next_bar_ts:
                     forced = reason
+                    forced_cutoff_ts = cutoff_ts
                     break
             if forced is not None:
-                exit_price = float(closes[bi])
-                exit_price_value = exit_price
+                # A cutoff can occur inside an M5 candle. Using that candle's
+                # close would leak post-cutoff information. Prefer an M1 (or
+                # finer) precision bar and use the bar OPEN at/before cutoff.
+                if forced_cutoff_ts is not None and not nb.empty:
+                    pi = int(nb_ts.searchsorted(forced_cutoff_ts, side='right')) - 1
+                    if 0 <= pi < len(nb):
+                        forced_precision_idx = pi
+                        exit_price_value = float(nb_open[pi])
+                if not np.isfinite(exit_price_value):
+                    # Fallback without precision data: execute at the next
+                    # available M5 bar OPEN after the cutoff, never the
+                    # containing bar CLOSE.
+                    next_idx = bi + 1 if bi + 1 < len(b) else bi
+                    exit_price_value = float(b.iloc[next_idx]['open'])
+                exit_price = exit_price_value
                 realized_r += remaining * (
                     (exit_price - entry) / risk_dist
                     if direction == 'long'
@@ -192,7 +210,7 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                 remaining = 0.0
                 result = 'WIN' if realized_r > 0 else 'LOSS' if realized_r < 0 else 'TIMEOUT'
                 resolution = forced
-                last_exit_idx = bi
+                last_exit_idx = forced_precision_idx if forced_precision_idx is not None else bi
                 break
 
             high = float(highs[bi]); low = float(lows[bi])

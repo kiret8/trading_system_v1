@@ -12,6 +12,7 @@ from .price_action_strategy import build_pa_origins
 from .david_paul_reverse import build_reverse_divergence_setups, find_confirmation, find_execution_trigger
 from .smc_rules import generate_smc_setups
 from .context import context_snapshot, context_compatibility
+from ..fundamental.replay import prepare_news_events, setup_reading_allowed, snapshot_at
 
 
 class _BarIndex:
@@ -409,7 +410,7 @@ class StrategyOrchestratorV33:
             plans.append(TradePlanV33(sid,"david_paul_reverse_divergence",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="divergence_pivot_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":f"D1|H4|H1->{str(o.setup_tf)}->M15->M5","entry_confirmation":"short_term_swing_or_4bar_fractal"}))
         return lifecycles, plans
 
-    def run(self, *, frames, features=None, smc_entry_model="fvg_origin", smc_stop_buffer_price=0.25, smc_min_tp1_r=1.0, smc_tp1_fraction=0.60, smc_tp2_fraction=0.25, smc_tp3_fraction=0.15):
+    def run(self, *, frames, features=None, fundamental_events=None, smc_entry_model="fvg_origin", smc_stop_buffer_price=0.25, smc_min_tp1_r=1.0, smc_tp1_fraction=0.60, smc_tp2_fraction=0.25, smc_tp3_fraction=0.15):
         features=features or {}
         self._bar_cache.clear(); self._signal_cache.clear()
         required={"D1","H4","H1","M15","M5"}
@@ -431,4 +432,41 @@ class StrategyOrchestratorV33:
             rank={stage:i for i,stage in enumerate(STAGES)}
             lf=lf.drop_duplicates(["setup_id","stage"],keep="last").assign(_stage_rank=lambda z:z["stage"].map(rank).fillna(-1)).sort_values(["origin_time","setup_id","_stage_rank"]).drop(columns="_stage_rank").reset_index(drop=True)
         if not tp.empty: tp=tp.drop_duplicates("setup_id",keep="last").sort_values("entry_time").reset_index(drop=True)
+
+        # Universal V33.20+ session/news gate. Strategy-specific setup logic stays
+        # unchanged, but no new setup or entry is allowed during the daily rollover,
+        # weekend, or the configured high-impact news window.
+        news_events = prepare_news_events(fundamental_events)
+        if not lf.empty:
+            allowed_origin = lf["origin_time"].map(
+                lambda x: setup_reading_allowed(pd.Timestamp(x), news_events)[0]
+            )
+            lf = lf.loc[allowed_origin].reset_index(drop=True)
+        if not tp.empty:
+            allowed_entry = tp["entry_time"].map(
+                lambda x: setup_reading_allowed(pd.Timestamp(x), news_events)[0]
+            )
+            tp = tp.loc[allowed_entry].reset_index(drop=True)
+
+            # Attach the causal fundamental snapshot as descriptive evidence.
+            # The high-impact news gate is the hard execution gate; macro bias/conflict
+            # is retained for later analysis rather than silently becoming a new blocker.
+            snapshots = []
+            for ts0 in tp["entry_time"]:
+                snap = snapshot_at(news_events, pd.Timestamp(ts0))
+                snapshots.append({
+                    "fundamental_available": snap.available,
+                    "gold_bias": snap.gold_bias,
+                    "usd_bias": snap.usd_bias,
+                    "macro_confidence": snap.macro_confidence,
+                    "macro_conflict": snap.macro_conflict,
+                    "active_high_impact_events": snap.active_high_impact_events,
+                    "news_lock_active": snap.news_lock_active,
+                    "news_lock_reason": snap.news_lock_reason,
+                })
+            if snapshots:
+                sf = pd.DataFrame(snapshots, index=tp.index)
+                for col in sf.columns:
+                    tp[col] = sf[col]
+
         return lf,tp

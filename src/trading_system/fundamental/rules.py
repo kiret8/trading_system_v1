@@ -26,15 +26,16 @@ def evaluate_news_lock(
     breaking_post_minutes: int = 15,
     min_breaking_relevance: float = 0.60,
 ) -> NewsLock:
-    """Apply the universal high-impact news entry lock.
+    """Apply the news entry lock used by the strategy/backtest.
 
-    Scheduled high-impact events use a 15-minute pre/post window by default.
+    Scheduled calendar events block only when they are classified as high
+    impact *and* carry the 3-star importance level. The 15-minute pre/post
+    window is applied around the scheduled event time.
+
     Unscheduled breaking high-impact news is causal: the system cannot know it
     before publication, so its lock starts at publication and lasts for the
-    configured post window.
-
-    ``importance_stars`` remains descriptive metadata. The actual gate is the
-    normalized high-impact classification.
+    configured post window. Breaking news has no calendar star rating, so the
+    high-impact classification itself is the gate in that case.
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     if event_time is None:
@@ -47,6 +48,10 @@ def evaluate_news_lock(
         return NewsLock(False, "non_high_impact", event_time + timedelta(minutes=post_minutes), delta)
 
     if scheduled:
+        # For scheduled calendar events, only 3-star high-impact events are
+        # trading locks. 1- and 2-star calendar items remain informational.
+        if importance_stars != 3:
+            return NewsLock(False, "scheduled_high_impact_below_3_stars", event_time + timedelta(minutes=post_minutes), delta)
         start = event_time - timedelta(minutes=pre_minutes)
         end = event_time + timedelta(minutes=post_minutes)
     else:

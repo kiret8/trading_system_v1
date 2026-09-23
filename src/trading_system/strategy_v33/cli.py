@@ -26,9 +26,9 @@ def main()->None:
         for folder,name in (("smc","smc"),("structure","structure"),("price_action","price_action"),("volume","volume"),("market_profile","market_profile"),("flow","flow_context"),("mtf_context","mtf_context"),("trendlines","trendlines")):
             path=a.data_dir/folder/f"XAUUSD_{tf}_{name}.parquet"
             if path.exists(): features[f"{name}_{tf}"]=read_p(path)
-    if a.supply_demand_h1 and a.supply_demand_h1.exists(): features["supply_demand_H1"]=read_p(a.supply_demand_h1)
+    fundamental_events = read_p(a.news_events) if a.news_events and a.news_events.exists() else pd.DataFrame()\n    if a.supply_demand_h1 and a.supply_demand_h1.exists(): features["supply_demand_H1"]=read_p(a.supply_demand_h1)
     if a.divergence_m15 and a.divergence_m15.exists(): features["divergence_M15"]=read_p(a.divergence_m15)
-    orch=StrategyOrchestratorV33(); lifecycle,trades=orch.run(frames=frames,features=features,smc_entry_model=a.smc_entry_model,smc_stop_buffer_price=a.smc_stop_buffer_price,smc_min_tp1_r=a.smc_min_tp1_r,smc_tp1_fraction=a.smc_tp1_fraction,smc_tp2_fraction=a.smc_tp2_fraction,smc_tp3_fraction=a.smc_tp3_fraction); a.output_dir.mkdir(parents=True,exist_ok=True)
+    orch=StrategyOrchestratorV33(); lifecycle,trades=orch.run(frames=frames,features=features,fundamental_events=fundamental_events,smc_entry_model=a.smc_entry_model,smc_stop_buffer_price=a.smc_stop_buffer_price,smc_min_tp1_r=a.smc_min_tp1_r,smc_tp1_fraction=a.smc_tp1_fraction,smc_tp2_fraction=a.smc_tp2_fraction,smc_tp3_fraction=a.smc_tp3_fraction); a.output_dir.mkdir(parents=True,exist_ok=True)
     parquet_safe(lifecycle).to_parquet(a.output_dir/"setup_lifecycle.parquet",index=False); parquet_safe(trades).to_parquet(a.output_dir/"trade_plans.parquet",index=False)
     unique=0 if lifecycle.empty else int(lifecycle.setup_id.nunique()); print(f"FEATURE_LAYERS={len(features):,}"); print(f"UNIQUE_SETUPS={unique:,}"); print(f"LIFECYCLE_ROWS={len(lifecycle):,}"); print(f"TRADE_PLANS={len(trades):,}")
     if not lifecycle.empty:

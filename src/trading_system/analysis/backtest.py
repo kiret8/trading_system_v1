@@ -60,8 +60,14 @@ def main() -> None:
     p.add_argument('--point', type=float, default=0.01)
     p.add_argument('--same-bar-policy', choices=['stop_first','target_first','ambiguous'], default='stop_first')
     p.add_argument('--max-bars', type=int, default=None)
+    p.add_argument('--news-events', type=Path, default=Path('data/processed/fundamental/news_events.parquet'))
     args = p.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    news_events = pd.read_parquet(args.news_events) if args.news_events.exists() else pd.DataFrame()
+    if news_events.empty:
+        print(f'NEWS_EVENTS=0 (missing or empty: {args.news_events})')
+    else:
+        print(f'NEWS_EVENTS={len(news_events):,} -> {args.news_events.resolve()}')
     all_summaries=[]
     for tf in ('M15','M5'):
         bars_p = args.processed_dir / f'XAUUSD_{tf}.parquet'
@@ -86,7 +92,7 @@ def main() -> None:
                     plans.at[idx,'stop_distance']=abs(entry-distal)
                     plans.at[idx,'target_price']=entry-float(row['target_r'])*abs(entry-distal)
                     plans.at[idx,'stop_basis']='zone_distal'
-        trades = backtest_trade_plans(bars, plans, BacktestConfig(point=args.point, slippage_points_per_side=args.slippage_points, same_bar_policy=args.same_bar_policy, max_bars=args.max_bars))
+        trades = backtest_trade_plans(bars, plans, BacktestConfig(point=args.point, slippage_points_per_side=args.slippage_points, same_bar_policy=args.same_bar_policy, max_bars=args.max_bars, news_events=news_events))
         trades_path=args.output_dir/f'XAUUSD_{tf}_backtest_trades.parquet'
         summary=summarize_backtest(trades)
         summary_path=args.output_dir/f'XAUUSD_{tf}_backtest_summary.parquet'

@@ -16,13 +16,20 @@ def test_three_star_calendar_lock_15_minutes_before_and_after():
     assert not evaluate_news_lock(event - timedelta(minutes=15, seconds=1), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
 
 
-def test_all_high_impact_calendar_events_lock_independent_of_star_count():
+def test_only_normalized_high_impact_calendar_event_locks():
     event = datetime(2026, 9, 16, 18, 0, tzinfo=UTC)
-    for stars in (1, 2, 3):
-        assert evaluate_news_lock(event, event_time=event, impact="high", scheduled=True, importance_stars=stars, relevance=1).blocked
+    assert not evaluate_news_lock(
+        event, event_time=event, impact="low", scheduled=True, importance_stars=1, relevance=1
+    ).blocked
+    assert not evaluate_news_lock(
+        event, event_time=event, impact="medium", scheduled=True, importance_stars=2, relevance=1
+    ).blocked
+    assert evaluate_news_lock(
+        event, event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1
+    ).blocked
 
 
-def test_breaking_high_relevance_event_can_lock():
+def test_breaking_high_relevance_event_can_lock(self):
     event = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
     result = evaluate_news_lock(event + timedelta(minutes=5), event_time=event, impact="high", scheduled=False, importance_stars=None, relevance=0.9)
     assert result.blocked

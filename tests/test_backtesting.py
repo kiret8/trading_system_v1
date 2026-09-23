@@ -76,3 +76,66 @@ def test_multi_target_tp1_partial_and_break_even():
     assert bool(row.tp3_hit) is True
     assert bool(row.stop_moved_to_be) is True
     assert row.raw_r == pytest.approx(1.55)
+
+
+def test_v33_adapter_maps_trade_plan_schema():
+    from trading_system.backtesting.v33 import adapt_v33_trade_plans
+
+    plans = pd.DataFrame({
+        "setup_id": ["s1"],
+        "strategy": ["smc"],
+        "direction": ["bullish"],
+        "entry_time": pd.to_datetime(["2025-01-01T00:00:00Z"]),
+        "entry_price": [100.0],
+        "stop_price": [99.0],
+        "target_price": [102.0],
+        "reward_r": [2.0],
+        "metadata": [{"risk_fraction": 0.01}],
+        "target1_price": [101.0],
+        "target2_price": [102.0],
+        "target3_price": [None],
+        "target1_r": [1.0],
+        "target2_r": [2.0],
+        "target3_r": [None],
+        "target1_fraction": [0.60],
+        "target2_fraction": [0.25],
+        "target3_fraction": [None],
+    })
+    out = adapt_v33_trade_plans(plans)
+
+    assert out.iloc[0].trade_event_id == "s1"
+    assert out.iloc[0].direction == "long"
+    assert out.iloc[0].timeframe == "M5"
+    assert out.iloc[0].risk_fraction == pytest.approx(0.01)
+
+
+def test_news_force_close_uses_first_future_cutoff():
+    from trading_system.backtesting.engine import BacktestConfig, backtest_trade_plans
+
+    bars = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2025-01-01T00:00:00Z",
+            "2025-01-01T00:05:00Z",
+            "2025-01-01T00:10:00Z",
+            "2025-01-01T00:15:00Z",
+        ]),
+        "open": [100, 100, 100, 100],
+        "high": [100.5, 100.5, 100.5, 100.5],
+        "low": [99.5, 99.5, 99.5, 99.5],
+        "close": [100.0, 100.2, 100.4, 100.6],
+    })
+    plans = pd.DataFrame({
+        "trade_event_id": ["e1"], "setup_instance_id": ["s1"],
+        "strategy_id": ["smc"], "direction": ["long"], "timeframe": ["M5"],
+        "event_timestamp": pd.to_datetime(["2025-01-01T00:00:00Z"]),
+        "entry_price": [100.0], "stop_price": [99.0], "target_price": [105.0],
+        "target_r": [5.0], "risk_fraction": [0.01],
+    })
+    news = pd.DataFrame({
+        "published_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
+        "event_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
+        "impact": ["high"], "scheduled": [True], "importance_stars": [3],
+    })
+    out = backtest_trade_plans(bars, plans, BacktestConfig(news_events=news))
+    assert out.iloc[0].resolution == "high_impact_news_force_close_scheduled"
+    assert out.iloc[0].exit_price == pytest.approx(100.2)

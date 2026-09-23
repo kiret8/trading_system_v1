@@ -165,3 +165,71 @@ def directional_alignment(snapshot: FundamentalSnapshot, direction: str) -> str:
     if snapshot.gold_bias == "bearish":
         return "supportive" if direction == "short" else "conflicting"
     return "neutral"
+
+
+SKOPJE = __import__("zoneinfo").zoneinfo.ZoneInfo("Europe/Skopje")
+SESSION_START_MINUTE = 45
+SESSION_END_MINUTE = 22 * 60 + 45
+
+
+def day_session_open(ts: pd.Timestamp) -> bool:
+    """True when new setup reading is allowed by weekday/day rollover rules."""
+    local = pd.Timestamp(ts)
+    if local.tzinfo is None:
+        local = local.tz_localize("UTC")
+    local = local.tz_convert(SKOPJE)
+    if local.weekday() >= 5:
+        return False
+    minutes = local.hour * 60 + local.minute
+    return SESSION_START_MINUTE <= minutes < SESSION_END_MINUTE
+
+
+def setup_reading_allowed(
+    ts: pd.Timestamp,
+    events: pd.DataFrame | None = None,
+    *,
+    pre_news_minutes: int = 15,
+    post_news_minutes: int = 15,
+) -> tuple[bool, str]:
+    """Universal setup-reading gate: day/weekend + high-impact news only."""
+    if not day_session_open(ts):
+        return False, "outside_daily_session_or_weekend"
+    x = prepare_news_events(events)
+    blocked, reason = news_lock_at(
+        x,
+        pd.Timestamp(ts),
+        pre_minutes=pre_news_minutes,
+        post_minutes=post_news_minutes,
+    )
+    if blocked:
+        return False, reason
+    return True, "active"
+
+
+def high_impact_exit_cutoffs(
+    events: pd.DataFrame | None,
+    *,
+    pre_exit_minutes: int = 3,
+) -> list[tuple[pd.Timestamp, str]]:
+    """Return causal forced-close timestamps for high-impact news.
+
+    Scheduled events force an exit at T-3 minutes. Breaking high-impact events
+    force an exit at publication because no earlier warning is causally known.
+    """
+    x = prepare_news_events(events)
+    if x.empty:
+        return []
+    out: list[tuple[pd.Timestamp, str]] = []
+    for row in x.itertuples(index=False):
+        impact = str(getattr(row, "impact", "low")).lower()
+        if impact != "high":
+            continue
+        scheduled = bool(getattr(row, "scheduled", False))
+        event_at = getattr(row, "event_at", pd.NaT)
+        published = getattr(row, "published_at", pd.NaT)
+        event_time = event_at if scheduled and pd.notna(event_at) else published
+        if pd.isna(event_time):
+            continue
+        cutoff = pd.Timestamp(event_time) - pd.Timedelta(minutes=pre_exit_minutes) if scheduled else pd.Timestamp(event_time)
+        out.append((cutoff, "high_impact_news_force_close_scheduled" if scheduled else "high_impact_breaking_news_force_close"))
+    return sorted(out, key=lambda x: x[0])

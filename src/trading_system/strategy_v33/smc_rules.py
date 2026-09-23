@@ -802,7 +802,7 @@ def generate_smc_setups(
     max_setup_m15_bars: int = 8,
     max_m5_confirmation_bars: int = 24,
     max_execution_m5_bars: int = 36,
-    killzones_only: bool = True,
+    killzones_only: bool = False,
     diagnostics: dict | None = None,
     pre_entry_candidates: list[dict] | None = None,
     stop_after_pre_entry: bool = False,

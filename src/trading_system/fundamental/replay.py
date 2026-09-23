@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import pandas as pd
+from zoneinfo import ZoneInfo
 
 from .macro_state import build_macro_state
 from .rules import evaluate_news_lock
@@ -167,7 +168,7 @@ def directional_alignment(snapshot: FundamentalSnapshot, direction: str) -> str:
     return "neutral"
 
 
-SKOPJE = __import__("zoneinfo").zoneinfo.ZoneInfo("Europe/Skopje")
+SKOPJE = ZoneInfo("Europe/Skopje")
 SESSION_START_MINUTE = 45
 SESSION_END_MINUTE = 22 * 60 + 45
 

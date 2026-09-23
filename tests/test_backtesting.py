@@ -138,4 +138,53 @@ def test_news_force_close_uses_first_future_cutoff():
     })
     out = backtest_trade_plans(bars, plans, BacktestConfig(news_events=news))
     assert out.iloc[0].resolution == "high_impact_news_force_close_scheduled"
+    assert out.iloc[0].exit_price == pytest.approx(100.0)
+
+
+def test_news_force_close_uses_m1_precision_bar_when_available():
+    from trading_system.backtesting.engine import BacktestConfig, backtest_trade_plans
+
+    bars = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2025-01-01T00:00:00Z",
+            "2025-01-01T00:05:00Z",
+            "2025-01-01T00:10:00Z",
+            "2025-01-01T00:15:00Z",
+        ]),
+        "open": [100, 100, 100, 100],
+        "high": [100.5, 100.5, 100.5, 100.5],
+        "low": [99.5, 99.5, 99.5, 99.5],
+        "close": [100.0, 100.2, 100.4, 100.6],
+    })
+    m1 = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2025-01-01T00:06:00Z",
+            "2025-01-01T00:07:00Z",
+            "2025-01-01T00:08:00Z",
+        ]),
+        "open": [100.1, 100.2, 100.3],
+        "high": [100.2, 100.3, 100.4],
+        "low": [100.0, 100.1, 100.2],
+        "close": [100.2, 100.3, 100.4],
+        "spread": [2, 2, 2],
+    })
+    plans = pd.DataFrame({
+        "trade_event_id": ["e1"], "setup_instance_id": ["s1"],
+        "strategy_id": ["smc"], "direction": ["long"], "timeframe": ["M5"],
+        "event_timestamp": pd.to_datetime(["2025-01-01T00:00:00Z"]),
+        "entry_price": [100.0], "stop_price": [99.0], "target_price": [105.0],
+        "target_r": [5.0], "risk_fraction": [0.01],
+    })
+    news = pd.DataFrame({
+        "published_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
+        "event_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
+        "impact": ["high"], "scheduled": [True], "importance_stars": [3],
+    })
+    out = backtest_trade_plans(
+        bars,
+        plans,
+        BacktestConfig(news_events=news, news_bars=m1),
+    )
+    assert out.iloc[0].resolution == "high_impact_news_force_close_scheduled"
     assert out.iloc[0].exit_price == pytest.approx(100.2)
+    assert out.iloc[0].exit_timestamp == pd.Timestamp("2025-01-01T00:07:00Z")

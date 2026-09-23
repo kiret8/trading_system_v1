@@ -1014,17 +1014,37 @@ def generate_smc_setups(
             fvg_i = None
             fvg = None
             displacement_found = False
+            fvg_probe = []
             j_end = min(len(M5), shift_i + 3)
             for j in range(shift_i, j_end):
+                probe = {
+                    "bar_time": pd.Timestamp(M5["timestamp"].iat[j]),
+                    "body_ratio": None,
+                    "range_ratio": None,
+                    "directional": False,
+                    "displacement": False,
+                    "gap_overlap": None,
+                }
                 if j < 2 or not np.isfinite(range_median20[j]) or m5_range[j] <= 0:
+                    fvg_probe.append(probe)
                     continue
-                body_ratio = m5_body[j] / m5_range[j]
-                displacement = body_ratio >= 0.60 and m5_range[j] >= range_median20[j] * 1.20
-                displacement = displacement and (m5_close[j] > m5_open[j] if direction == "bullish" else m5_close[j] < m5_open[j])
+                body_ratio = float(m5_body[j] / m5_range[j])
+                range_ratio = float(m5_range[j] / range_median20[j])
+                directional = bool(m5_close[j] > m5_open[j] if direction == "bullish" else m5_close[j] < m5_open[j])
+                displacement = bool(body_ratio >= 0.60 and range_ratio >= 1.20 and directional)
+                probe["body_ratio"] = body_ratio
+                probe["range_ratio"] = range_ratio
+                probe["directional"] = directional
+                probe["displacement"] = displacement
+                a = j - 2
+                if direction == "bullish":
+                    probe["gap_overlap"] = float(max(0.0, m5_high[a] - m5_low[j]))
+                else:
+                    probe["gap_overlap"] = float(max(0.0, m5_high[j] - m5_low[a]))
+                fvg_probe.append(probe)
                 if not displacement:
                     continue
                 displacement_found = True
-                a = j - 2
                 if direction == "bullish" and m5_low[j] > m5_high[a]:
                     fvg = (float(m5_high[a]), float(m5_low[j]))
                 elif direction == "bearish" and m5_high[j] < m5_low[a]:
@@ -1036,6 +1056,19 @@ def generate_smc_setups(
                     break
             if fvg is None:
                 diag["fvg_no_displacement"] += 1
+                directional_probes = [p for p in fvg_probe if p["directional"] and p["body_ratio"] is not None and p["range_ratio"] is not None]
+                displacement_probes = [p for p in fvg_probe if p["displacement"]]
+                best_near_displacement = None
+                best_displacement_score = None
+                if directional_probes:
+                    best_near_displacement = max(
+                        directional_probes,
+                        key=lambda p: min(p["body_ratio"] / 0.60, p["range_ratio"] / 1.20)
+                    )
+                    best_displacement_score = float(
+                        min(best_near_displacement["body_ratio"] / 0.60, best_near_displacement["range_ratio"] / 1.20)
+                    )
+                best_gap_probe = min(displacement_probes, key=lambda p: p["gap_overlap"]) if displacement_probes else None
                 diag["funnel_rejections"].append({
                     "stage": "fvg",
                     "reason": "displacement_without_fvg" if displacement_found else "no_displacement",
@@ -1047,6 +1080,15 @@ def generate_smc_setups(
                     "sweep_time": sweep_ts,
                     "sweep_extreme": sweep_extreme,
                     "mss_time": shift_ts,
+                    "fvg_probe_bars": len(fvg_probe),
+                    "best_near_displacement_time": None if best_near_displacement is None else best_near_displacement["bar_time"],
+                    "best_near_displacement_body_ratio": None if best_near_displacement is None else best_near_displacement["body_ratio"],
+                    "best_near_displacement_range_ratio": None if best_near_displacement is None else best_near_displacement["range_ratio"],
+                    "best_near_displacement_score": best_displacement_score,
+                    "displacement_bar_time": None if best_gap_probe is None else best_gap_probe["bar_time"],
+                    "displacement_body_ratio": None if best_gap_probe is None else best_gap_probe["body_ratio"],
+                    "displacement_range_ratio": None if best_gap_probe is None else best_gap_probe["range_ratio"],
+                    "fvg_gap_overlap": None if best_gap_probe is None else best_gap_probe["gap_overlap"],
                 })
                 if displacement_found:
                     diag["fvg_displacement_without_gap"] += 1
@@ -1109,6 +1151,10 @@ def generate_smc_setups(
                     "premium_discount": float(pdv),
                     "swing_high": float(sh),
                     "swing_low": float(slv),
+                    "swing_range_width": float(sh - slv),
+                    "entry_outside_swing_range": bool(float(entry) < float(slv) or float(entry) > float(sh)),
+                    "h4_swing_high_pivot_time": None if range_source != "H4_confirmed_pivots" or h4_hi_i < 0 else pd.Timestamp(h4_high_cache.pivot_ns[h4_hi_i], tz="UTC"),
+                    "h4_swing_low_pivot_time": None if range_source != "H4_confirmed_pivots" or h4_lo_i < 0 else pd.Timestamp(h4_low_cache.pivot_ns[h4_lo_i], tz="UTC"),
                 })
                 continue
             diag["premium_discount"] += 1

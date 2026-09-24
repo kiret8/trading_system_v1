@@ -536,9 +536,7 @@ def fetch_gdelt_breaking_events_day(
     with urlopen(req, timeout=timeout) as response:
         payload = response.read()
 
-    # The /events/YYYYMMDD.export.CSV.zip endpoint is the GDELT 1.0 daily
-    # event export. Its official April-2013-present header has 58 fields.
-    columns = [
+    GDELT_58_COLUMNS = [
         "GlobalEventID", "SQLDATE", "MonthYear", "Year", "FractionDate",
         "Actor1Code", "Actor1Name", "Actor1CountryCode", "Actor1KnownGroupCode",
         "Actor1EthnicCode", "Actor1Religion1Code", "Actor1Religion2Code",
@@ -557,17 +555,50 @@ def fetch_gdelt_breaking_events_day(
         "ActionGeo_ADM1Code", "ActionGeo_Lat", "ActionGeo_Long", "ActionGeo_FeatureID",
         "DATEADDED", "SOURCEURL",
     ]
+    GDELT_61_COLUMNS = [
+        "GlobalEventID", "SQLDATE", "MonthYear", "Year", "FractionDate",
+        "Actor1Code", "Actor1Name", "Actor1CountryCode", "Actor1KnownGroupCode",
+        "Actor1EthnicCode", "Actor1Religion1Code", "Actor1Religion2Code",
+        "Actor1Type1Code", "Actor1Type2Code", "Actor1Type3Code",
+        "Actor2Code", "Actor2Name", "Actor2CountryCode", "Actor2KnownGroupCode",
+        "Actor2EthnicCode", "Actor2Religion1Code", "Actor2Religion2Code",
+        "Actor2Type1Code", "Actor2Type2Code", "Actor2Type3Code",
+        "IsRootEvent", "EventCode", "EventBaseCode", "EventRootCode",
+        "QuadClass", "GoldsteinScale", "NumMentions", "NumSources", "NumArticles",
+        "AvgTone", "Actor1Geo_Type", "Actor1Geo_FullName",
+        "Actor1Geo_CountryCode", "Actor1Geo_ADM1Code", "Actor1Geo_ADM2Code",
+        "Actor1Geo_Lat", "Actor1Geo_Long", "Actor1Geo_FeatureID",
+        "Actor2Geo_Type", "Actor2Geo_FullName", "Actor2Geo_CountryCode",
+        "Actor2Geo_ADM1Code", "Actor2Geo_ADM2Code",
+        "Actor2Geo_Lat", "Actor2Geo_Long", "Actor2Geo_FeatureID",
+        "ActionGeo_Type", "ActionGeo_FullName", "ActionGeo_CountryCode",
+        "ActionGeo_ADM1Code", "ActionGeo_ADM2Code",
+        "ActionGeo_Lat", "ActionGeo_Long", "ActionGeo_FeatureID",
+        "DATEADDED", "SOURCEURL",
+    ]
+
     with zipfile.ZipFile(io.BytesIO(payload)) as zf:
-        name = zf.namelist()[0]
-        with zf.open(name) as fh:
+        names = zf.namelist()
+        if not names:
+            raise RuntimeError("GDELT daily export ZIP contains no files")
+        with zf.open(names[0]) as fh:
             frame = pd.read_csv(
                 fh,
-                sep="\t",
+                sep="\\t",
                 header=None,
-                names=columns,
-                dtype={"EventRootCode": "string"},
                 low_memory=False,
             )
+
+    field_count = int(frame.shape[1])
+    if field_count == len(GDELT_58_COLUMNS):
+        frame.columns = GDELT_58_COLUMNS
+    elif field_count == len(GDELT_61_COLUMNS):
+        frame.columns = GDELT_61_COLUMNS
+    else:
+        raise RuntimeError(
+            f"Unsupported GDELT event export schema: {field_count} fields; "
+            f"expected {len(GDELT_58_COLUMNS)} or {len(GDELT_61_COLUMNS)}"
+        )
 
     root_numeric = pd.to_numeric(frame["EventRootCode"], errors="coerce")
     frame["EventRootCode"] = (

@@ -584,7 +584,7 @@ def fetch_gdelt_breaking_events_day(
         with zf.open(names[0]) as fh:
             frame = pd.read_csv(
                 fh,
-                sep="\\t",
+                sep="\t",
                 header=None,
                 low_memory=False,
             )

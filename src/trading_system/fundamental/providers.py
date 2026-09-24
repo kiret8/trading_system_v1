@@ -92,7 +92,143 @@ def fetch_alpha_vantage_news(*, api_key: str, limit: int = 100, time_from: str |
     return out
 
 
-def fetch_financecalendar_events(start: date, end: date, *, timeout: int = 30) -> list[NewsEvent]:\n    """Fetch scheduled economic/central-bank events from the no-key FinanceCalendar API."""\n    if end < start:\n        return []\n    if (end - start).days > 92:\n        raise ValueError("FinanceCalendar API supports at most 92 days per request")\n\n    params = urlencode({"from": start.isoformat(), "to": end.isoformat(), "limit": 500})\n    url = "https://www.financecalendar.com/wp-json/fc/v1/calendar?" + params\n    req = Request(url, headers={"User-Agent": "trading-system/0.1 historical-research"})\n    with urlopen(req, timeout=timeout) as response:\n        data = json.loads(response.read().decode("utf-8"))\n\n    items = data.get("data", data) if isinstance(data, dict) else data\n    if not isinstance(items, list):\n        raise RuntimeError("FinanceCalendar returned an unexpected response shape")\n\n    out: list[NewsEvent] = []\n    for item in items:\n        if not isinstance(item, dict):\n            continue\n        raw_ts = item.get("time_utc") or item.get("datetime_utc") or item.get("date")\n        event_at = _parse_dt(str(raw_ts) if raw_ts is not None else None)\n        if event_at is None:\n            continue\n        currency = str(item.get("currency") or item.get("cur") or "USD").upper()\n        title = str(item.get("title") or item.get("name") or item.get("event") or "").strip()\n        if not title:\n            continue\n        impact = str(item.get("impact") or "medium").strip().lower()\n        if impact not in {"high", "medium", "low"}:\n            impact = "medium"\n        stars = {"high": 3, "medium": 2, "low": 1}[impact]\n        cls = classify_text(f"{title} {currency}", "")\n        usd_rel = max(cls.usd_relevance, 0.90 if currency == "USD" else 0.20)\n        gold_rel = max(cls.gold_relevance, 0.50 if currency in {"USD", "EUR", "CNY", "JPY"} else 0.10)\n        category = str(item.get("category") or "").lower()\n        event_type = cls.event_type\n        if "central" in category or "monetary" in category or "fomc" in title.lower() or "ecb" in title.lower() or "boe" in title.lower():\n            event_type = "central_bank"\n        elif event_type == "other":\n            event_type = "economic_calendar"\n        out.append(NewsEvent(\n            event_id=_event_id("financecalendar", f"{currency}|{title}", event_at),\n            published_at=event_at, event_at=event_at, source="FinanceCalendar",\n            title=title, event_type=event_type, impact=impact, scheduled=True,\n            importance_stars=stars, usd_relevance=float(min(1.0, usd_rel)),\n            gold_relevance=float(min(1.0, gold_rel)), gold_bias=cls.gold_bias,\n            confidence=float(max(cls.confidence, 0.80 if stars == 3 else 0.55)),\n            topics=tuple(sorted(set(cls.topics) | {f"currency_{currency.lower()}"})),\n            summary=str(item.get("description") or item.get("summary") or ""),\n            source_url=str(item.get("url") or "https://www.financecalendar.com/"),\n        ))\n    return out\n\ndef fetch_trading_economics_calendar(*, api_key: str, country: str = "United States", start: str | None = None, end: str | None = None) -> list[NewsEvent]:
+def fetch_financecalendar_events(
+    start: date,
+    end: date,
+    *,
+    timeout: int = 30,
+) -> list[NewsEvent]:
+    """Fetch scheduled economic and central-bank events from FinanceCalendar."""
+    if end < start:
+        return []
+    if (end - start).days > 92:
+        raise ValueError("FinanceCalendar API supports at most 92 days per request")
+
+    params = urlencode(
+        {
+            "from": start.isoformat(),
+            "to": end.isoformat(),
+            "limit": 500,
+        }
+    )
+    url = "https://www.financecalendar.com/wp-json/fc/v1/calendar?" + params
+    req = Request(
+        url,
+        headers={"User-Agent": "trading-system/0.1 historical-research"},
+    )
+    with urlopen(req, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = (
+            payload.get("events")
+            or payload.get("data")
+            or payload.get("calendar")
+            or []
+        )
+    else:
+        items = []
+
+    if not isinstance(items, list):
+        raise RuntimeError("FinanceCalendar returned an unexpected response shape")
+
+    events: list[NewsEvent] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+
+        raw_ts = (
+            item.get("time_utc")
+            or item.get("datetime_utc")
+            or item.get("date")
+            or item.get("datetime")
+        )
+        event_at = _parse_dt(str(raw_ts) if raw_ts is not None else None)
+        if event_at is None:
+            continue
+
+        title = str(
+            item.get("title")
+            or item.get("name")
+            or item.get("event")
+            or ""
+        ).strip()
+        if not title:
+            continue
+
+        impact = str(item.get("impact") or "medium").strip().lower()
+        if impact not in {"high", "medium", "low"}:
+            impact = "medium"
+        stars = {"high": 3, "medium": 2, "low": 1}[impact]
+
+        category = str(item.get("category") or "").lower()
+        currency = str(
+            item.get("currency")
+            or item.get("country")
+            or "USD"
+        ).upper().strip()
+
+        cls = classify_text(f"{title} {category} {currency}", "")
+
+        # FinanceCalendar is primarily a macro/calendar layer. Events without
+        # an explicit currency are treated as USD-relevant by default because
+        # the V33.20 backtest is for XAUUSD; central-bank categories can still
+        # be classified by the title/category keywords.
+        usd_floor = 0.90 if currency in {"USD", "US", "USA"} else 0.20
+        gold_floor = 0.55 if currency in {"USD", "US", "USA", "CNY", "EUR", "JPY"} else 0.10
+
+        event_type = cls.event_type
+        if (
+            "central" in category
+            or "monetary" in category
+            or any(k in title.lower() for k in ("fomc", "fed ", "ecb", "boe", "boj", "boc", "rba", "snb"))
+        ):
+            event_type = "central_bank"
+        elif event_type == "other":
+            event_type = "economic_calendar"
+
+        events.append(
+            NewsEvent(
+                event_id=_event_id("financecalendar", title, event_at),
+                published_at=event_at,
+                event_at=event_at,
+                source="FinanceCalendar",
+                title=title,
+                event_type=event_type,
+                impact=impact,
+                scheduled=True,
+                importance_stars=stars,
+                usd_relevance=float(min(1.0, max(cls.usd_relevance, usd_floor))),
+                gold_relevance=float(min(1.0, max(cls.gold_relevance, gold_floor))),
+                gold_bias=cls.gold_bias,
+                confidence=float(
+                    max(cls.confidence, 0.80 if stars == 3 else 0.55)
+                ),
+                topics=tuple(
+                    sorted(
+                        set(cls.topics)
+                        | {"calendar", f"currency_{currency.lower()}"}
+                    )
+                ),
+                summary=str(
+                    item.get("description")
+                    or item.get("summary")
+                    or item.get("category")
+                    or ""
+                ),
+                source_url=str(
+                    item.get("url")
+                    or "https://www.financecalendar.com/"
+                ),
+            )
+        )
+
+    return events
+
+
+def fetch_trading_economics_calendar(*, api_key: str, country: str = "United States", start: str | None = None, end: str | None = None) -> list[NewsEvent]:
     path = f"https://api.tradingeconomics.com/calendar/country/{country}"
     if start and end:
         path += f"/{start}/{end}"

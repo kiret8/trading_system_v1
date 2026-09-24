@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
-from datetime import datetime, timezone
+import zipfile
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -138,3 +141,246 @@ def env_api_keys() -> dict[str, str]:
         "alpha_vantage": os.getenv("ALPHAVANTAGE_API_KEY", ""),
         "trading_economics": os.getenv("TRADINGECONOMICS_API_KEY", ""),
     }
+
+
+FOREX_FACTORY_IMPACT = {
+    "high": ("high", 3),
+    "medium": ("medium", 2),
+    "low": ("low", 1),
+    "holiday": ("low", None),
+}
+
+GDELT_HIGH_ROOTS = {"13", "14", "15", "16", "17", "18", "19", "20"}
+
+
+def fetch_forexfactory_calendar_week(
+    week_start: date,
+    *,
+    timeout: int = 30,
+) -> list[NewsEvent]:
+    """Fetch one historical ForexFactory calendar week and normalize to UTC."""
+    from bs4 import BeautifulSoup
+
+    url = (
+        "https://www.forexfactory.com/calendar?week="
+        f"{week_start.strftime('%b').lower()}{week_start.day}.{week_start.year}"
+    )
+    req = Request(url, headers={"User-Agent": "trading-system/0.1 historical-research"})
+    with urlopen(req, timeout=timeout) as response:
+        html = response.read()
+
+    soup = BeautifulSoup(html, "html.parser")
+    page_text = soup.get_text(" ", strip=True)
+    display_tz = ZoneInfo("UTC")
+    marker = "Calendar Time Zone:"
+    if marker in page_text:
+        tail = page_text.split(marker, 1)[1]
+        tz_name = tail.split("(", 1)[0].strip().split()[0]
+        try:
+            display_tz = ZoneInfo(tz_name)
+        except Exception:
+            pass
+
+    table = soup.find("table", class_="calendar__table")
+    if table is None:
+        return []
+
+    events: list[NewsEvent] = []
+    current_date: date | None = None
+
+    for row in table.select("tr.calendar__row.calendar_row"):
+        date_cell = row.select_one("td.calendar__cell.calendar__date")
+        time_cell = row.select_one("td.calendar__cell.calendar__time")
+        currency_cell = row.select_one("td.calendar__cell.calendar__currency")
+        event_cell = row.select_one("td.calendar__cell.calendar__event")
+        impact_cell = row.select_one("td.calendar__cell.calendar__impact")
+
+        if date_cell:
+            raw_date = date_cell.get_text(" ", strip=True)
+            if raw_date:
+                parsed = None
+                for fmt in ("%a %b %d", "%b %d"):
+                    try:
+                        parsed = datetime.strptime(raw_date, fmt)
+                        break
+                    except ValueError:
+                        pass
+                if parsed is not None:
+                    current_date = date(
+                        week_start.year if parsed.year == 1900 else parsed.year,
+                        parsed.month,
+                        parsed.day,
+                    )
+
+        if current_date is None or time_cell is None or currency_cell is None or event_cell is None:
+            continue
+
+        raw_time = time_cell.get_text(" ", strip=True).replace("\u00a0", " ").strip()
+        title = event_cell.get_text(" ", strip=True)
+        currency = currency_cell.get_text(" ", strip=True).upper()
+        if not title or raw_time.lower() in {"all day", "day x"}:
+            continue
+
+        event_time = None
+        for fmt in ("%I:%M%p", "%I:%M %p", "%I%p", "%I %p"):
+            try:
+                event_time = datetime.strptime(raw_time.lower(), fmt).time()
+                break
+            except ValueError:
+                pass
+        if event_time is None:
+            continue
+
+        local_dt = datetime.combine(current_date, event_time, tzinfo=display_tz)
+        event_at = local_dt.astimezone(timezone.utc)
+
+        impact = "low"
+        stars = 1
+        if impact_cell:
+            span = impact_cell.find("span")
+            markers = " ".join([
+                str(span.get("title", "")) if span else "",
+                " ".join(span.get("class", [])) if span else "",
+                impact_cell.get_text(" ", strip=True),
+            ]).lower()
+            if "red" in markers or "high" in markers:
+                impact, stars = "high", 3
+            elif "orange" in markers or "medium" in markers:
+                impact, stars = "medium", 2
+            elif "yellow" in markers or "low" in markers:
+                impact, stars = "low", 1
+
+        cls = classify_text(f"{title} {currency}", "")
+        usd_rel = max(cls.usd_relevance, 0.85 if currency == "USD" else 0.20)
+        gold_rel = max(
+            cls.gold_relevance,
+            0.45 if currency in {"USD", "CNY", "EUR", "JPY"} else 0.05,
+        )
+
+        events.append(
+            NewsEvent(
+                event_id=_event_id("forexfactory", f"{currency}|{title}", event_at),
+                published_at=event_at,
+                event_at=event_at,
+                source="ForexFactory",
+                title=title,
+                event_type=cls.event_type if cls.event_type != "other" else "economic_calendar",
+                impact=impact,
+                scheduled=True,
+                importance_stars=stars,
+                usd_relevance=float(min(1.0, usd_rel)),
+                gold_relevance=float(min(1.0, gold_rel)),
+                gold_bias=cls.gold_bias,
+                confidence=float(max(cls.confidence, 0.75 if stars == 3 else 0.55)),
+                topics=tuple(sorted(set(cls.topics) | {f"currency_{currency.lower()}"})),
+                summary=f"{currency} scheduled calendar event.",
+                source_url=url,
+            )
+        )
+
+    return events
+
+
+def _gdelt_event_label(root_code: str) -> str:
+    return {
+        "13": "threaten",
+        "14": "protest",
+        "15": "exhibit force posture",
+        "16": "reduce relations",
+        "17": "coerce",
+        "18": "assault",
+        "19": "fight",
+        "20": "use unconventional mass violence",
+    }.get(root_code, f"event root {root_code}")
+
+
+def fetch_gdelt_breaking_events_day(
+    day: date,
+    *,
+    timeout: int = 60,
+    min_sources: int = 2,
+    min_articles: int = 2,
+) -> list[NewsEvent]:
+    """Extract high-severity unscheduled geopolitical events from GDELT."""
+    url = f"https://data.gdeltproject.org/events/{day:%Y%m%d}.export.CSV.zip"
+    req = Request(url, headers={"User-Agent": "trading-system/0.1 historical-research"})
+    with urlopen(req, timeout=timeout) as response:
+        payload = response.read()
+
+    columns = [
+        "GlobalEventID", "SQLDATE", "MonthYear", "Year", "FractionDate",
+        "Actor1Code", "Actor1Name", "Actor1CountryCode", "Actor1KnownGroupCode",
+        "Actor1EthnicCode", "Actor1Religion1Code", "Actor1Religion2Code",
+        "Actor1Type1Code", "Actor1Type2Code", "Actor1Type3Code",
+        "Actor2Code", "Actor2Name", "Actor2CountryCode", "Actor2KnownGroupCode",
+        "Actor2EthnicCode", "Actor2Religion1Code", "Actor2Religion2Code",
+        "Actor2Type1Code", "Actor2Type2Code", "Actor2Type3Code",
+        "IsRootEvent", "EventCode", "EventBaseCode", "EventRootCode",
+        "QuadClass", "GoldsteinScale", "NumMentions", "NumSources", "NumArticles",
+        "AvgTone", "Actor1Geo_Type", "Actor1Geo_FullName",
+        "Actor1Geo_CountryCode", "Actor1Geo_ADM1Code", "Actor1Geo_ADM2Code",
+        "Actor1Geo_Lat", "Actor1Geo_Long", "Actor1Geo_FeatureID",
+        "Actor2Geo_Type", "Actor2Geo_FullName", "Actor2Geo_CountryCode",
+        "Actor2Geo_ADM1Code", "Actor2Geo_ADM2Code", "Actor2Geo_Lat",
+        "Actor2Geo_Long", "Actor2Geo_FeatureID", "ActionGeo_Type",
+        "ActionGeo_FullName", "ActionGeo_CountryCode", "ActionGeo_ADM1Code",
+        "ActionGeo_ADM2Code", "ActionGeo_Lat", "ActionGeo_Long",
+        "ActionGeo_FeatureID", "DATEADDED", "SOURCEURL",
+    ]
+
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        name = zf.namelist()[0]
+        with zf.open(name) as fh:
+            frame = pd.read_csv(
+                fh,
+                sep="\t",
+                header=None,
+                names=columns,
+                dtype={"EventRootCode": "string"},
+                low_memory=False,
+            )
+
+    frame["EventRootCode"] = frame["EventRootCode"].fillna("").astype(str).str.strip()
+    frame = frame[
+        frame["EventRootCode"].isin(GDELT_HIGH_ROOTS)
+        & (pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0) >= min_sources)
+        & (pd.to_numeric(frame["NumArticles"], errors="coerce").fillna(0) >= min_articles)
+    ].copy()
+    frame["DATEADDED"] = pd.to_datetime(
+        frame["DATEADDED"].astype(str),
+        format="%Y%m%d%H%M%S",
+        utc=True,
+        errors="coerce",
+    )
+    frame = frame.dropna(subset=["DATEADDED"]).drop_duplicates("GlobalEventID")
+
+    events: list[NewsEvent] = []
+    for row in frame.itertuples(index=False):
+        root = str(row.EventRootCode)
+        actor1 = str(row.Actor1Name or row.Actor1Code or "").strip()
+        actor2 = str(row.Actor2Name or row.Actor2Code or "").strip()
+        title = f"{actor1} {_gdelt_event_label(root)} {actor2}".strip()
+        sources = int(pd.to_numeric(row.NumSources, errors="coerce") or 0)
+        articles = int(pd.to_numeric(row.NumArticles, errors="coerce") or 0)
+
+        events.append(
+            NewsEvent(
+                event_id=_event_id("gdelt", title, row.DATEADDED.to_pydatetime()),
+                published_at=row.DATEADDED.to_pydatetime(),
+                event_at=None,
+                source="GDELT",
+                title=title,
+                event_type="geopolitical",
+                impact="high",
+                scheduled=False,
+                importance_stars=None,
+                usd_relevance=0.60 if "UNITED STATES" in title.upper() else 0.25,
+                gold_relevance=0.90,
+                gold_bias="bullish",
+                confidence=min(0.98, 0.55 + 0.05 * min(6, sources) + 0.03 * min(8, articles)),
+                topics=("geopolitics",),
+                summary=f"GDELT geopolitical event; root={root}; sources={sources}; articles={articles}.",
+                source_url=str(row.SOURCEURL or ""),
+            )
+        )
+    return events

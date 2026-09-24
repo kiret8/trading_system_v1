@@ -11,6 +11,7 @@ import pandas as pd
 from trading_system.fundamental.providers import (
     fetch_alpha_vantage_news,
     fetch_financecalendar_events,
+    fetch_forexfactory_calendar_range,
     fetch_gdelt_breaking_events_day,
     fetch_trading_economics_calendar,
 )
@@ -66,7 +67,7 @@ def main() -> None:
     p.add_argument(
         "--calendar-source",
         choices=("financecalendar", "forexfactory", "trading_economics", "both"),
-        default="financecalendar",
+        default="forexfactory",
     )
     p.add_argument(
         "--breaking-source",
@@ -88,7 +89,21 @@ def main() -> None:
     alpha_key = os.getenv("ALPHAVANTAGE_API_KEY", "").strip()
     events: list[NewsEvent] = []
 
-    # Scheduled macro/calendar layer. FinanceCalendar is the default no-key source.
+    # Scheduled macro/calendar layer. ForexFactory is the default no-key source.
+    if args.calendar_source == "forexfactory":
+        cursor = start
+        while cursor <= end:
+            chunk_end = min(cursor + timedelta(days=31), end)
+            print(f"FF {cursor} -> {chunk_end}")
+            try:
+                chunk = fetch_forexfactory_calendar_range(cursor, chunk_end)
+                events.extend(chunk)
+                print(f"  events={len(chunk):,}")
+            except Exception as exc:
+                print(f"  ERROR: {type(exc).__name__}: {exc}")
+            cursor = chunk_end + timedelta(days=1)
+
+    # FinanceCalendar remains available as an explicitly selected source.
     if args.calendar_source == "financecalendar":
         cursor = start
         while cursor <= end:

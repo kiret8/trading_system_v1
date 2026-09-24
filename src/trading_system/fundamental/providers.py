@@ -557,8 +557,13 @@ def fetch_gdelt_breaking_events_day(
                 low_memory=False,
             )
 
-    frame["EventRootCode"] = frame["EventRootCode"].fillna("").astype(str).str.strip()
-    root_counts = frame["EventRootCode"].value_counts().head(10).to_dict()
+    root_numeric = pd.to_numeric(frame["EventRootCode"], errors="coerce")
+    frame["EventRootCode"] = (
+        root_numeric.fillna(-1)
+        .astype(int)
+        .astype(str)
+        .str.zfill(2)
+    )
     frame = frame[
         frame["EventRootCode"].isin(GDELT_HIGH_ROOTS)
         & (pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0) >= min_sources)

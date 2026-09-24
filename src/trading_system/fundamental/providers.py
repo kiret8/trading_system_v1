@@ -536,6 +536,8 @@ def fetch_gdelt_breaking_events_day(
     with urlopen(req, timeout=timeout) as response:
         payload = response.read()
 
+    # The /events/YYYYMMDD.export.CSV.zip endpoint is the GDELT 1.0 daily
+    # event export. Its official April-2013-present header has 58 fields.
     columns = [
         "GlobalEventID", "SQLDATE", "MonthYear", "Year", "FractionDate",
         "Actor1Code", "Actor1Name", "Actor1CountryCode", "Actor1KnownGroupCode",
@@ -550,13 +552,11 @@ def fetch_gdelt_breaking_events_day(
         "Actor1Geo_CountryCode", "Actor1Geo_ADM1Code",
         "Actor1Geo_Lat", "Actor1Geo_Long", "Actor1Geo_FeatureID",
         "Actor2Geo_Type", "Actor2Geo_FullName", "Actor2Geo_CountryCode",
-        "Actor2Geo_ADM1Code", "Actor2Geo_Lat",
-        "Actor2Geo_Long", "Actor2Geo_FeatureID", "ActionGeo_Type",
-        "ActionGeo_FullName", "ActionGeo_CountryCode", "ActionGeo_ADM1Code",
-        "ActionGeo_ADM2Code", "ActionGeo_Lat", "ActionGeo_Long",
-        "ActionGeo_FeatureID", "DATEADDED", "SOURCEURL",
+        "Actor2Geo_ADM1Code", "Actor2Geo_Lat", "Actor2Geo_Long", "Actor2Geo_FeatureID",
+        "ActionGeo_Type", "ActionGeo_FullName", "ActionGeo_CountryCode",
+        "ActionGeo_ADM1Code", "ActionGeo_Lat", "ActionGeo_Long", "ActionGeo_FeatureID",
+        "DATEADDED", "SOURCEURL",
     ]
-
     with zipfile.ZipFile(io.BytesIO(payload)) as zf:
         name = zf.namelist()[0]
         with zf.open(name) as fh:

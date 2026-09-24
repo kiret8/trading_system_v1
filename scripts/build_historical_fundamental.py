@@ -10,7 +10,7 @@ import pandas as pd
 
 from trading_system.fundamental.providers import (
     fetch_alpha_vantage_news,
-    fetch_forexfactory_calendar_week,
+    fetch_forexfactory_calendar_range,
     fetch_gdelt_breaking_events_day,
     fetch_trading_economics_calendar,
 )
@@ -91,21 +91,13 @@ def main() -> None:
     # Scheduled macro/calendar layer. This includes economic releases and
     # scheduled central-bank/speaker events displayed by the calendar source.
     if args.calendar_source in {"forexfactory", "both"}:
-        for week in _week_starts(start, end):
-            week_end = week + timedelta(days=6)
-            print(f"FF {week} -> {week_end}")
-            try:
-                chunk = fetch_forexfactory_calendar_week(week)
-                kept = [
-                    e for e in chunk
-                    if e.event_at is not None and start <= e.event_at.date() <= end
-                ]
-                events.extend(kept)
-                print(f"  events={len(chunk):,} kept={len(kept):,}")
-            except Exception as exc:
-                print(f"  ERROR: {type(exc).__name__}: {exc}")
-            if args.request_sleep_seconds > 0:
-                time.sleep(args.request_sleep_seconds)
+        print(f"FF {start} -> {end}")
+        try:
+            chunk = fetch_forexfactory_calendar_range(start, end)
+            events.extend(chunk)
+            print(f"  events={len(chunk):,}")
+        except Exception as exc:
+            print(f"  ERROR: {type(exc).__name__}: {exc}")
 
     if args.calendar_source in {"trading_economics", "both"}:
         if not te_key:
@@ -188,6 +180,12 @@ def main() -> None:
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(args.output, index=False)
+
+    if frame.empty:
+        raise SystemExit(
+            "Historical fundamental build produced zero events. "
+            "Do not use this dataset for the final backtest."
+        )
 
     print("\nHISTORICAL_FUNDAMENTAL_BUILD:")
     print(f"START={start.isoformat()}")

@@ -3,85 +3,57 @@ from __future__ import annotations
 import argparse
 import os
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
 from trading_system.fundamental.providers import (
     fetch_alpha_vantage_news,
+    fetch_forexfactory_calendar_week,
+    fetch_gdelt_breaking_events_day,
     fetch_trading_economics_calendar,
 )
 from trading_system.fundamental.schema import NewsEvent
 
 
-DEFAULT_COUNTRIES = (
-    "United States",
-    "Euro Area",
-    "United Kingdom",
-    "China",
-    "Japan",
-    "Switzerland",
-    "Canada",
-    "Australia",
-)
+DEFAULT_COUNTRIES = ["United States"]
 
 
-def _parse_date(value: str) -> date:
-    return datetime.strptime(value, "%Y-%m-%d").date()
-
-
-def _month_chunks(start: date, end: date, days: int = 31):
-    cursor = start
+def _week_starts(start: date, end: date):
+    cursor = start - timedelta(days=start.weekday())
     while cursor <= end:
-        chunk_end = min(cursor + timedelta(days=days - 1), end)
-        yield cursor, chunk_end
-        cursor = chunk_end + timedelta(days=1)
+        yield cursor
+        cursor += timedelta(days=7)
 
 
 def _as_frame(events: list[NewsEvent]) -> pd.DataFrame:
+    columns = [
+        "event_id", "published_at", "event_at", "source", "title", "event_type",
+        "impact", "scheduled", "importance_stars", "usd_relevance",
+        "gold_relevance", "gold_bias", "confidence", "topics", "summary", "source_url",
+    ]
     if not events:
-        return pd.DataFrame(
-            columns=[
-                "event_id",
-                "published_at",
-                "event_at",
-                "source",
-                "title",
-                "event_type",
-                "impact",
-                "scheduled",
-                "importance_stars",
-                "usd_relevance",
-                "gold_relevance",
-                "gold_bias",
-                "confidence",
-                "topics",
-                "summary",
-                "source_url",
-            ]
-        )
-    rows = [e.to_dict() for e in events]
-    return pd.DataFrame(rows)
+        return pd.DataFrame(columns=columns)
+    return pd.DataFrame([event.to_dict() for event in events], columns=columns)
 
 
 def _dedupe(events: list[NewsEvent]) -> list[NewsEvent]:
     seen: set[str] = set()
     out: list[NewsEvent] = []
     for event in sorted(events, key=lambda e: e.published_at):
-        if event.event_id in seen:
-            continue
-        seen.add(event.event_id)
-        out.append(event)
+        if event.event_id not in seen:
+            seen.add(event.event_id)
+            out.append(event)
     return out
 
 
 def main() -> None:
     p = argparse.ArgumentParser(
         description=(
-            "Build a historical causal fundamental/news parquet for the V33.20 "
-            "XAUUSD research backtest. Scheduled calendar data comes from "
-            "Trading Economics; unscheduled/breaking news comes from Alpha Vantage."
+            "Build the V33.20 historical causal fundamental/news dataset. "
+            "Default sources require no API key: ForexFactory scheduled calendar "
+            "plus GDELT unscheduled high-severity geopolitical events."
         )
     )
     p.add_argument("--start", required=True, help="YYYY-MM-DD")
@@ -92,86 +64,127 @@ def main() -> None:
         default=Path("data/processed/fundamental/news_events.parquet"),
     )
     p.add_argument(
-        "--countries",
-        nargs="*",
-        default=list(DEFAULT_COUNTRIES),
-        help="Trading Economics countries to collect; defaults to gold/USD-relevant major economies.",
+        "--calendar-source",
+        choices=("forexfactory", "trading_economics", "both"),
+        default="forexfactory",
     )
-    p.add_argument("--alpha-limit", type=int, default=1000)
-    p.add_argument("--request-sleep-seconds", type=float, default=1.0)
     p.add_argument(
-        "--allow-partial",
-        action="store_true",
-        help="Allow output when one provider key is missing. Not suitable for the final full causal backtest.",
+        "--breaking-source",
+        choices=("gdelt", "alpha_vantage", "both", "none"),
+        default="gdelt",
     )
+    p.add_argument("--countries", nargs="*", default=DEFAULT_COUNTRIES)
+    p.add_argument("--gdelt-min-sources", type=int, default=2)
+    p.add_argument("--gdelt-min-articles", type=int, default=2)
+    p.add_argument("--request-sleep-seconds", type=float, default=1.0)
     args = p.parse_args()
 
-    start = _parse_date(args.start)
-    end = _parse_date(args.end)
+    start = datetime.strptime(args.start, "%Y-%m-%d").date()
+    end = datetime.strptime(args.end, "%Y-%m-%d").date()
     if end < start:
         raise SystemExit("--end must be on or after --start")
 
-    alpha_key = os.getenv("ALPHAVANTAGE_API_KEY", "").strip()
     te_key = os.getenv("TRADINGECONOMICS_API_KEY", "").strip()
-    missing = []
-    if not te_key:
-        missing.append("TRADINGECONOMICS_API_KEY")
-    if not alpha_key:
-        missing.append("ALPHAVANTAGE_API_KEY")
-    if missing and not args.allow_partial:
-        raise SystemExit(
-            "Missing required API key(s): "
-            + ", ".join(missing)
-            + ". Set them as environment variables or use --allow-partial for a diagnostic-only dataset."
-        )
-
+    alpha_key = os.getenv("ALPHAVANTAGE_API_KEY", "").strip()
     events: list[NewsEvent] = []
 
-    if te_key:
-        for country in args.countries:
-            for chunk_start, chunk_end in _month_chunks(start, end):
-                print(f"TE {country}: {chunk_start} -> {chunk_end}")
+    # Scheduled macro/calendar layer. This includes economic releases and
+    # scheduled central-bank/speaker events displayed by the calendar source.
+    if args.calendar_source in {"forexfactory", "both"}:
+        for week in _week_starts(start, end):
+            week_end = week + timedelta(days=6)
+            print(f"FF {week} -> {week_end}")
+            try:
+                chunk = fetch_forexfactory_calendar_week(week)
+                kept = [
+                    e for e in chunk
+                    if e.event_at is not None and start <= e.event_at.date() <= end
+                ]
+                events.extend(kept)
+                print(f"  events={len(chunk):,} kept={len(kept):,}")
+            except Exception as exc:
+                print(f"  ERROR: {type(exc).__name__}: {exc}")
+            if args.request_sleep_seconds > 0:
+                time.sleep(args.request_sleep_seconds)
+
+    if args.calendar_source in {"trading_economics", "both"}:
+        if not te_key:
+            raise SystemExit(
+                "TRADINGECONOMICS_API_KEY is required for --calendar-source "
+                "trading_economics/both"
+            )
+        cursor = start
+        while cursor <= end:
+            chunk_end = min(cursor + timedelta(days=30), end)
+            for country in args.countries:
+                print(f"TE {country}: {cursor} -> {chunk_end}")
                 try:
                     chunk = fetch_trading_economics_calendar(
                         api_key=te_key,
                         country=country,
-                        start=chunk_start.isoformat(),
+                        start=cursor.isoformat(),
                         end=chunk_end.isoformat(),
                     )
+                    events.extend(
+                        e for e in chunk
+                        if e.event_at is not None and start <= e.event_at.date() <= end
+                    )
+                    print(f"  events={len(chunk):,}")
                 except Exception as exc:
                     print(f"  ERROR: {type(exc).__name__}: {exc}")
-                    continue
-                events.extend(chunk)
-                print(f"  events={len(chunk):,}")
                 if args.request_sleep_seconds > 0:
                     time.sleep(args.request_sleep_seconds)
+            cursor = chunk_end + timedelta(days=1)
 
-    if alpha_key:
-        for chunk_start, chunk_end in _month_chunks(start, end):
-            time_from = f"{chunk_start:%Y%m%d}T0000"
-            time_to = f"{chunk_end:%Y%m%d}T2359"
-            print(f"AV: {time_from} -> {time_to}")
+    # Unscheduled/breaking layer. GDELT supplies historical event records with
+    # DATEADDED, allowing causal publication-time replay without an API key.
+    if args.breaking_source in {"gdelt", "both"}:
+        cursor = start
+        while cursor <= end:
+            print(f"GDELT {cursor}")
+            try:
+                chunk = fetch_gdelt_breaking_events_day(
+                    cursor,
+                    min_sources=args.gdelt_min_sources,
+                    min_articles=args.gdelt_min_articles,
+                )
+                events.extend(chunk)
+                print(f"  events={len(chunk):,}")
+            except Exception as exc:
+                print(f"  ERROR: {type(exc).__name__}: {exc}")
+            cursor += timedelta(days=1)
+
+    if args.breaking_source in {"alpha_vantage", "both"}:
+        if not alpha_key:
+            raise SystemExit(
+                "ALPHAVANTAGE_API_KEY is required for --breaking-source "
+                "alpha_vantage/both"
+            )
+        cursor = start
+        while cursor <= end:
+            chunk_end = min(cursor + timedelta(days=30), end)
+            print(f"AV {cursor} -> {chunk_end}")
             try:
                 chunk = fetch_alpha_vantage_news(
                     api_key=alpha_key,
-                    limit=args.alpha_limit,
-                    time_from=time_from,
-                    time_to=time_to,
+                    limit=1000,
+                    time_from=f"{cursor:%Y%m%d}T0000",
+                    time_to=f"{chunk_end:%Y%m%d}T2359",
                 )
+                events.extend(chunk)
+                print(f"  articles={len(chunk):,}")
             except Exception as exc:
                 print(f"  ERROR: {type(exc).__name__}: {exc}")
-                continue
-            events.extend(chunk)
-            print(f"  articles={len(chunk):,}")
-            if args.request_sleep_seconds > 0:
-                time.sleep(args.request_sleep_seconds)
+            cursor = chunk_end + timedelta(days=1)
 
     events = _dedupe(events)
     frame = _as_frame(events)
     if not frame.empty:
-        frame["published_at"] = pd.to_datetime(frame["published_at"], utc=True)
+        frame["published_at"] = pd.to_datetime(frame["published_at"], utc=True, errors="coerce")
         frame["event_at"] = pd.to_datetime(frame["event_at"], utc=True, errors="coerce")
-        frame = frame.sort_values(["published_at", "event_id"]).drop_duplicates("event_id").reset_index(drop=True)
+        frame = frame.dropna(subset=["published_at"]).sort_values(
+            ["published_at", "event_id"]
+        ).reset_index(drop=True)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(args.output, index=False)
@@ -179,13 +192,22 @@ def main() -> None:
     print("\nHISTORICAL_FUNDAMENTAL_BUILD:")
     print(f"START={start.isoformat()}")
     print(f"END={end.isoformat()}")
-    print(f"COUNTRIES={len(args.countries)}")
+    print(f"CALENDAR_SOURCE={args.calendar_source}")
+    print(f"BREAKING_SOURCE={args.breaking_source}")
     print(f"EVENTS={len(frame):,}")
     print(f"SCHEDULED={int(frame['scheduled'].sum()) if not frame.empty else 0:,}")
-    print(f"HIGH_IMPACT={int((frame['impact'].astype(str).str.lower() == 'high').sum()) if not frame.empty else 0:,}")
+    print(
+        "HIGH_IMPACT="
+        f"{int((frame['impact'].astype(str).str.lower() == 'high').sum()) if not frame.empty else 0:,}"
+    )
+    if not frame.empty:
+        print(
+            "HIGH_SCHEDULED_3STAR="
+            f"{int(((frame['scheduled']) & (frame['importance_stars'] == 3)).sum()):,}"
+        )
+        print("BY_SOURCE:")
+        print(frame.groupby(["source", "impact"]).size().to_string())
     print(f"OUTPUT={args.output.resolve()}")
-    if missing:
-        print("PARTIAL_MISSING_KEYS=" + ",".join(missing))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+import pandas as pd
+
 from .classifier import classify_text
 from .schema import NewsEvent
 
@@ -152,6 +154,65 @@ FOREX_FACTORY_IMPACT = {
 
 GDELT_HIGH_ROOTS = {"13", "14", "15", "16", "17", "18", "19", "20"}
 
+
+def fetch_forexfactory_calendar_range(start: date, end: date) -> list[NewsEvent]:
+    """Load historical Forex Factory calendar data through the maintained package.""
+    if end < start:
+        return []
+
+    import forexfactory
+
+    frame = forexfactory.read(
+        currencies=["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY"],
+        impacts=["high", "medium", "low"],
+        start=f"{start:%Y-%m}",
+        end=f"{end:%Y-%m}",
+        include_no_data=True,
+        auto_fetch=True,
+    )
+    if frame is None or frame.empty:
+        return []
+
+    x = frame.copy()
+    if "datetime_utc" not in x.columns:
+        x = x.reset_index()
+    if "datetime_utc" not in x.columns:
+        raise RuntimeError("Forex Factory provider returned no datetime_utc column")
+
+    x["datetime_utc"] = pd.to_datetime(x["datetime_utc"], utc=True, errors="coerce")
+    x = x.dropna(subset=["datetime_utc"])
+    x = x[(x["datetime_utc"].dt.date >= start) & (x["datetime_utc"].dt.date <= end)].copy()
+
+    events: list[NewsEvent] = []
+    for row in x.itertuples(index=False):
+        event_at = pd.Timestamp(getattr(row, "datetime_utc")).to_pydatetime()
+        currency = str(getattr(row, "currency", "")).upper().strip()
+        title = str(getattr(row, "title", "")).strip()
+        impact = str(getattr(row, "impact", "low")).strip().lower()
+        if impact not in {"high", "medium", "low"} or not title:
+            continue
+
+        stars = {"high": 3, "medium": 2, "low": 1}[impact]
+        cls = classify_text(f"{title} {currency}", "")
+        usd_rel = max(cls.usd_relevance, 0.85 if currency == "USD" else 0.15)
+        gold_rel = max(cls.gold_relevance, 0.45 if currency in {"USD", "CNY", "EUR", "JPY"} else 0.05)
+        events.append(
+            NewsEvent(
+                event_id=_event_id("forexfactory", f"{currency}|{title}", event_at),
+                published_at=event_at, event_at=event_at, source="ForexFactory",
+                title=title,
+                event_type=cls.event_type if cls.event_type != "other" else "economic_calendar",
+                impact=impact, scheduled=True, importance_stars=stars,
+                usd_relevance=float(min(1.0, usd_rel)),
+                gold_relevance=float(min(1.0, gold_rel)),
+                gold_bias=cls.gold_bias,
+                confidence=float(max(cls.confidence, 0.75 if stars == 3 else 0.55)),
+                topics=tuple(sorted(set(cls.topics) | {f"currency_{currency.lower()}"})),
+                summary=f"{currency} scheduled calendar event.",
+                source_url="https://www.forexfactory.com/calendar",
+            )
+        )
+    return events
 
 def fetch_forexfactory_calendar_week(
     week_start: date,

@@ -498,6 +498,18 @@ def fetch_forexfactory_calendar_week(
     return events
 
 
+def _normalize_gdelt_dateadded(series: pd.Series) -> pd.Series:
+    """Normalize GDELT DATEADDED whether pandas inferred it as int, float, or string."""
+    numeric = pd.to_numeric(series, errors="coerce")
+    integer_text = numeric.round().astype("Int64").astype("string")
+    return pd.to_datetime(
+        integer_text,
+        format="%Y%m%d%H%M%S",
+        utc=True,
+        errors="coerce",
+    )
+
+
 def _gdelt_event_label(root_code: str) -> str:
     return {
         "13": "threaten",
@@ -569,12 +581,7 @@ def fetch_gdelt_breaking_events_day(
         & (pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0) >= min_sources)
         & (pd.to_numeric(frame["NumArticles"], errors="coerce").fillna(0) >= min_articles)
     ].copy()
-    frame["DATEADDED"] = pd.to_datetime(
-        frame["DATEADDED"].astype(str),
-        format="%Y%m%d%H%M%S",
-        utc=True,
-        errors="coerce",
-    )
+    frame["DATEADDED"] = _normalize_gdelt_dateadded(frame["DATEADDED"])
     frame = frame.dropna(subset=["DATEADDED"]).drop_duplicates("GlobalEventID")
 
     events: list[NewsEvent] = []

@@ -11,7 +11,7 @@ dependencies = []
 
 [project.optional-dependencies]
 research = ["numpy", "pandas", "scipy", "pyarrow"]
-news = ["forexfactory>=1.1.1"]
+news = ["forexfactory>=1.1.2"]
 api = ["fastapi", "uvicorn"]
 mt5 = ["MetaTrader5"]
 dev = ["pytest", "ruff", "mypy"]

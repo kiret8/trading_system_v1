@@ -10,7 +10,7 @@ import pandas as pd
 
 from trading_system.fundamental.providers import (
     fetch_alpha_vantage_news,
-    fetch_forexfactory_calendar_range,
+    fetch_financecalendar_events,
     fetch_gdelt_breaking_events_day,
     fetch_trading_economics_calendar,
 )
@@ -65,8 +65,8 @@ def main() -> None:
     )
     p.add_argument(
         "--calendar-source",
-        choices=("forexfactory", "trading_economics", "both"),
-        default="forexfactory",
+        choices=("financecalendar", "forexfactory", "trading_economics", "both"),
+        default="financecalendar",
     )
     p.add_argument(
         "--breaking-source",
@@ -88,16 +88,19 @@ def main() -> None:
     alpha_key = os.getenv("ALPHAVANTAGE_API_KEY", "").strip()
     events: list[NewsEvent] = []
 
-    # Scheduled macro/calendar layer. This includes economic releases and
-    # scheduled central-bank/speaker events displayed by the calendar source.
-    if args.calendar_source in {"forexfactory", "both"}:
-        print(f"FF {start} -> {end}")
-        try:
-            chunk = fetch_forexfactory_calendar_range(start, end)
-            events.extend(chunk)
-            print(f"  events={len(chunk):,}")
-        except Exception as exc:
-            print(f"  ERROR: {type(exc).__name__}: {exc}")
+    # Scheduled macro/calendar layer. FinanceCalendar is the default no-key source.
+    if args.calendar_source == "financecalendar":
+        cursor = start
+        while cursor <= end:
+            chunk_end = min(cursor + timedelta(days=91), end)
+            print(f"FC {cursor} -> {chunk_end}")
+            try:
+                chunk = fetch_financecalendar_events(cursor, chunk_end)
+                events.extend(chunk)
+                print(f"  events={len(chunk):,}")
+            except Exception as exc:
+                print(f"  ERROR: {type(exc).__name__}: {exc}")
+            cursor = chunk_end + timedelta(days=1)
 
     if args.calendar_source in {"trading_economics", "both"}:
         if not te_key:

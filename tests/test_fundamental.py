@@ -5,6 +5,7 @@ import pandas as pd
 from trading_system.fundamental.classifier import classify_text
 from trading_system.fundamental.macro_state import build_macro_state
 from trading_system.fundamental.rules import evaluate_news_lock
+from trading_system.fundamental.providers import _normalize_gdelt_dateadded
 
 UTC = timezone.utc
 
@@ -57,3 +58,10 @@ def test_macro_state_conflict_is_explicit():
     state = build_macro_state(events, now)
     assert state.conflict
     assert state.active_high_impact_events == 2
+
+
+def test_gdelt_dateadded_normalizes_numeric_values():
+    raw = pd.Series([20250106153000.0, 20250106160000])
+    out = _normalize_gdelt_dateadded(raw)
+    assert out.notna().all()
+    assert str(out.iloc[0]) == "2025-01-06 15:30:00+00:00"

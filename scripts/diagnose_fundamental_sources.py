@@ -94,6 +94,10 @@ def diagnose_gdelt(day: str) -> None:
                     low_memory=False,
                 )
         print(f"RAW_ROWS={len(frame):,}")
+        print(f"DATEADDED_DTYPE={frame['DATEADDED'].dtype}")
+        print("DATEADDED_RAW_SAMPLE=" + json.dumps(frame["DATEADDED"].head(5).tolist(), default=str))
+        print("DATEADDED_RAW_TAIL=" + json.dumps(frame["DATEADDED"].tail(5).tolist(), default=str))
+
         print("ROOT_COUNTS=" + json.dumps(
             frame["EventRootCode"].astype("string").fillna("").value_counts().head(20).to_dict()
         ))
@@ -102,9 +106,28 @@ def diagnose_gdelt(day: str) -> None:
         print("NORMALIZED_ROOT_COUNTS=" + json.dumps(roots.value_counts().head(20).to_dict()))
         sources = pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0)
         articles = pd.to_numeric(frame["NumArticles"], errors="coerce").fillna(0)
-        print(f"ROWS_ROOT_13_20={int(roots.isin({'13','14','15','16','17','18','19','20'}).sum()):,}")
-        print(f"ROWS_ROOT_13_20_SOURCES_GE_2={int((roots.isin({'13','14','15','16','17','18','19','20'}) & (sources >= 2)).sum()):,}")
-        print(f"ROWS_ROOT_13_20_SOURCES_GE_2_ARTICLES_GE_2={int((roots.isin({'13','14','15','16','17','18','19','20'}) & (sources >= 2) & (articles >= 2)).sum()):,}")
+        high_mask = roots.isin({'13','14','15','16','17','18','19','20'})
+        print(f"ROWS_ROOT_13_20={int(high_mask.sum()):,}")
+        filtered = frame.loc[high_mask & (sources >= 2) & (articles >= 2)].copy()
+        parsed = pd.to_datetime(
+            pd.to_numeric(filtered["DATEADDED"], errors="coerce")
+            .round()
+            .astype("Int64")
+            .astype("string"),
+            format="%Y%m%d%H%M%S",
+            utc=True,
+            errors="coerce",
+        )
+        print(f"FILTERED_ROOT_SOURCES_ARTICLES={len(filtered):,}")
+        print(f"DATEADDED_PARSED_NON_NULL={int(parsed.notna().sum()):,}")
+        if parsed.notna().any():
+            valid = parsed.dropna()
+            print(f"DATEADDED_PARSED_MIN={valid.min()}")
+            print(f"DATEADDED_PARSED_MAX={valid.max()}")
+            print("DATEADDED_PARSED_SAMPLE=" + json.dumps(valid.head(5).astype(str).tolist()))
+
+        print(f"ROWS_ROOT_13_20_SOURCES_GE_2={int((high_mask & (sources >= 2)).sum()):,}")
+        print(f"ROWS_ROOT_13_20_SOURCES_GE_2_ARTICLES_GE_2={int((high_mask & (sources >= 2) & (articles >= 2)).sum()):,}")
     except Exception as exc:
         print(f"ERROR={type(exc).__name__}: {exc}")
 

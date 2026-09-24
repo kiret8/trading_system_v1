@@ -104,78 +104,74 @@ def fetch_financecalendar_events(
     if (end - start).days > 92:
         raise ValueError("FinanceCalendar API supports at most 92 days per request")
 
-    base = "https://www.financecalendar.com/wp-json/fc/v1/calendar"
     params = urlencode(
         {
             "from": start.isoformat(),
             "to": end.isoformat(),
             "limit": 500,
-            "format": "csv",
         }
     )
+    url = "https://www.financecalendar.com/wp-json/fc/v1/calendar?" + params
     req = Request(
-        base + "?" + params,
+        url,
         headers={"User-Agent": "trading-system/0.1 historical-research"},
     )
     with urlopen(req, timeout=timeout) as response:
-        payload = response.read()
+        payload = json.loads(response.read().decode("utf-8"))
 
-    frame = pd.read_csv(io.BytesIO(payload))
-    if frame.empty:
-        return []
+    if isinstance(payload, dict):
+        items = payload.get("events") or payload.get("data") or payload.get("calendar") or []
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        raise RuntimeError("FinanceCalendar returned an unexpected response shape")
 
-    # Normalize likely API field names without inventing values.
-    rename = {}
-    for source, target in (
-        ("time_utc", "event_at"),
-        ("datetime_utc", "event_at"),
-        ("date", "event_at"),
-        ("datetime", "event_at"),
-        ("name", "title"),
-        ("event", "title"),
-        ("impact", "impact"),
-        ("currency", "currency"),
-        ("country", "country"),
-        ("category", "category"),
-        ("description", "description"),
-        ("summary", "summary"),
-        ("url", "url"),
-    ):
-        if source in frame.columns and target not in frame.columns:
-            rename[source] = target
-    frame = frame.rename(columns=rename)
-
-    if "event_at" not in frame.columns:
-        raise RuntimeError(
-            "FinanceCalendar CSV returned no recognizable event timestamp column: "
-            + ",".join(map(str, frame.columns))
-        )
-
-    frame["event_at"] = pd.to_datetime(frame["event_at"], utc=True, errors="coerce")
-    frame = frame.dropna(subset=["event_at"])
-    frame = frame[
-        (frame["event_at"].dt.date >= start) & (frame["event_at"].dt.date <= end)
-    ].copy()
+    if not isinstance(items, list):
+        raise RuntimeError("FinanceCalendar event payload is not a list")
 
     events: list[NewsEvent] = []
-    for row in frame.to_dict("records"):
-        title = str(row.get("title", "")).strip()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_ts = (
+            item.get("time_utc")
+            or item.get("datetime_utc")
+            or item.get("date")
+            or item.get("datetime")
+        )
+        event_at = _parse_dt(str(raw_ts) if raw_ts is not None else None)
+        if event_at is None:
+            continue
+
+        title = str(
+            item.get("title")
+            or item.get("name")
+            or item.get("event")
+            or ""
+        ).strip()
         if not title:
             continue
-        currency = str(
-            row.get("currency") or row.get("country") or "USD"
-        ).upper().strip()
-        impact = str(row.get("impact") or "medium").strip().lower()
-        if impact not in {"high", "medium", "low"}:
-            impact = "medium"
-        stars = {"high": 3, "medium": 2, "low": 1}[impact]
-        category = str(row.get("category") or "").lower()
-        cls = classify_text(f"{title} {category} {currency}", "")
 
+        impact = str(item.get("impact") or "medium").strip().lower()
+        if impact not in {"high", "medium", "low"}:
+            continue
+        stars = {"high": 3, "medium": 2, "low": 1}[impact]
+
+        currency = str(
+            item.get("currency")
+            or item.get("country")
+            or "USD"
+        ).upper().strip()
+        category = str(item.get("category") or "").lower()
+
+        cls = classify_text(f"{title} {category} {currency}", "")
         if (
             "central" in category
             or "monetary" in category
-            or any(k in title.lower() for k in ("fomc", "fed ", "ecb", "boe", "boj", "boc", "rba", "snb"))
+            or any(
+                keyword in title.lower()
+                for keyword in ("fomc", "fed ", "ecb", "boe", "boj", "boc", "rba", "snb")
+            )
         ):
             event_type = "central_bank"
         else:
@@ -186,27 +182,44 @@ def fetch_financecalendar_events(
                 event_id=_event_id(
                     "financecalendar",
                     f"{currency}|{title}",
-                    pd.Timestamp(row["event_at"]).to_pydatetime(),
+                    event_at,
                 ),
-                published_at=pd.Timestamp(row["event_at"]).to_pydatetime(),
-                event_at=pd.Timestamp(row["event_at"]).to_pydatetime(),
+                published_at=event_at,
+                event_at=event_at,
                 source="FinanceCalendar",
                 title=title,
                 event_type=event_type,
                 impact=impact,
                 scheduled=True,
                 importance_stars=stars,
-                usd_relevance=float(min(
-                    1.0, max(cls.usd_relevance, 0.90 if currency in {"USD", "US", "USA"} else 0.20)
-                )),
-                gold_relevance=float(min(
-                    1.0, max(cls.gold_relevance, 0.55 if currency in {"USD", "US", "USA", "CNY", "EUR", "JPY"} else 0.10)
-                )),
+                usd_relevance=float(
+                    min(
+                        1.0,
+                        max(
+                            cls.usd_relevance,
+                            0.90 if currency in {"USD", "US", "USA"} else 0.20,
+                        ),
+                    )
+                ),
+                gold_relevance=float(
+                    min(
+                        1.0,
+                        max(
+                            cls.gold_relevance,
+                            0.55 if currency in {"USD", "US", "USA", "CNY", "EUR", "JPY"} else 0.10,
+                        ),
+                    )
+                ),
                 gold_bias=cls.gold_bias,
                 confidence=float(max(cls.confidence, 0.80 if stars == 3 else 0.55)),
-                topics=tuple(sorted(set(cls.topics) | {"calendar", f"currency_{currency.lower()}"})),
-                summary=str(row.get("description") or row.get("summary") or ""),
-                source_url=str(row.get("url") or "https://www.financecalendar.com/"),
+                topics=tuple(
+                    sorted(set(cls.topics) | {"calendar", f"currency_{currency.lower()}"})
+                ),
+                summary=str(item.get("description") or item.get("summary") or ""),
+                source_url=str(
+                    item.get("url")
+                    or "https://www.financecalendar.com/"
+                ),
             )
         )
 
@@ -277,13 +290,13 @@ GDELT_HIGH_ROOTS = {"13", "14", "15", "16", "17", "18", "19", "20"}
 
 
 def fetch_forexfactory_calendar_range(start: date, end: date) -> list[NewsEvent]:
-    """Load historical Forex Factory calendar data through the maintained package."""
+    """Load historical Forex Factory calendar data through its parquet cache."""
     if end < start:
         return []
 
     import forexfactory
 
-    frame = forexfactory.read(
+    path = forexfactory.get(
         currencies=["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY"],
         impacts=["high", "medium", "low"],
         start=f"{start:%Y-%m}",
@@ -291,49 +304,71 @@ def fetch_forexfactory_calendar_range(start: date, end: date) -> list[NewsEvent]
         include_no_data=True,
         auto_fetch=True,
     )
-    if frame is None or frame.empty:
+    frame = pd.read_parquet(path)
+    if frame.empty:
         return []
 
-    x = frame.copy()
-    if "datetime_utc" not in x.columns:
-        x = x.reset_index()
-    if "datetime_utc" not in x.columns:
-        raise RuntimeError("Forex Factory provider returned no datetime_utc column")
+    if "datetime_utc" not in frame.columns:
+        if getattr(frame.index, "name", None) == "datetime_utc":
+            frame = frame.reset_index()
+        else:
+            raise RuntimeError("Forex Factory cache returned no datetime_utc column")
 
-    x["datetime_utc"] = pd.to_datetime(x["datetime_utc"], utc=True, errors="coerce")
-    x = x.dropna(subset=["datetime_utc"])
-    x = x[(x["datetime_utc"].dt.date >= start) & (x["datetime_utc"].dt.date <= end)].copy()
+    frame["datetime_utc"] = pd.to_datetime(
+        frame["datetime_utc"], utc=True, errors="coerce"
+    )
+    frame = frame.dropna(subset=["datetime_utc"])
+    frame = frame[
+        (frame["datetime_utc"].dt.date >= start)
+        & (frame["datetime_utc"].dt.date <= end)
+    ].copy()
 
     events: list[NewsEvent] = []
-    for row in x.itertuples(index=False):
-        event_at = pd.Timestamp(getattr(row, "datetime_utc")).to_pydatetime()
-        currency = str(getattr(row, "currency", "")).upper().strip()
-        title = str(getattr(row, "title", "")).strip()
-        impact = str(getattr(row, "impact", "low")).strip().lower()
+    for row in frame.to_dict("records"):
+        event_at = pd.Timestamp(row["datetime_utc"]).to_pydatetime()
+        currency = str(row.get("currency") or "").upper().strip()
+        title = str(row.get("title") or "").strip()
+        impact = str(row.get("impact") or "low").lower().strip()
         if impact not in {"high", "medium", "low"} or not title:
             continue
 
         stars = {"high": 3, "medium": 2, "low": 1}[impact]
         cls = classify_text(f"{title} {currency}", "")
-        usd_rel = max(cls.usd_relevance, 0.85 if currency == "USD" else 0.15)
-        gold_rel = max(cls.gold_relevance, 0.45 if currency in {"USD", "CNY", "EUR", "JPY"} else 0.05)
+
         events.append(
             NewsEvent(
                 event_id=_event_id("forexfactory", f"{currency}|{title}", event_at),
-                published_at=event_at, event_at=event_at, source="ForexFactory",
+                published_at=event_at,
+                event_at=event_at,
+                source="ForexFactory",
                 title=title,
                 event_type=cls.event_type if cls.event_type != "other" else "economic_calendar",
-                impact=impact, scheduled=True, importance_stars=stars,
-                usd_relevance=float(min(1.0, usd_rel)),
-                gold_relevance=float(min(1.0, gold_rel)),
+                impact=impact,
+                scheduled=True,
+                importance_stars=stars,
+                usd_relevance=float(
+                    min(1.0, max(cls.usd_relevance, 0.85 if currency == "USD" else 0.15))
+                ),
+                gold_relevance=float(
+                    min(
+                        1.0,
+                        max(
+                            cls.gold_relevance,
+                            0.45 if currency in {"USD", "CNY", "EUR", "JPY"} else 0.05,
+                        ),
+                    )
+                ),
                 gold_bias=cls.gold_bias,
                 confidence=float(max(cls.confidence, 0.75 if stars == 3 else 0.55)),
-                topics=tuple(sorted(set(cls.topics) | {f"currency_{currency.lower()}"})),
+                topics=tuple(
+                    sorted(set(cls.topics) | {f"currency_{currency.lower()}"})
+                ),
                 summary=f"{currency} scheduled calendar event.",
                 source_url="https://www.forexfactory.com/calendar",
             )
         )
     return events
+
 
 def fetch_forexfactory_calendar_week(
     week_start: date,

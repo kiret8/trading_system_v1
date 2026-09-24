@@ -292,7 +292,7 @@ GDELT_HIGH_ROOTS = {"13", "14", "15", "16", "17", "18", "19", "20"}
 
 
 def fetch_forexfactory_calendar_range(start: date, end: date) -> list[NewsEvent]:
-    """Load historical Forex Factory calendar data through the maintained package.""""
+    """Load historical Forex Factory calendar data through the maintained package."""
     if end < start:
         return []
 

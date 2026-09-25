@@ -3,82 +3,168 @@ from __future__ import annotations
 import argparse
 import os
 import time
+from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
 from trading_system.fundamental.providers import (
+    ensure_forexfactory_calendar_months,
     fetch_alpha_vantage_news,
     fetch_financecalendar_events,
     fetch_forexfactory_calendar_range,
     fetch_gdelt_breaking_events_day,
+    fetch_gdelt_daily_context,
     fetch_trading_economics_calendar,
 )
 from trading_system.fundamental.schema import NewsEvent
 
-
 DEFAULT_COUNTRIES = ["United States"]
 
-
-def _week_starts(start: date, end: date):
-    cursor = start - timedelta(days=start.weekday())
-    while cursor <= end:
-        yield cursor
-        cursor += timedelta(days=7)
+EVENT_COLUMNS = [
+    "event_id",
+    "published_at",
+    "event_at",
+    "source",
+    "title",
+    "event_type",
+    "impact",
+    "scheduled",
+    "importance_stars",
+    "usd_relevance",
+    "gold_relevance",
+    "gold_bias",
+    "confidence",
+    "topics",
+    "summary",
+    "source_url",
+]
 
 
 def _as_frame(events: list[NewsEvent]) -> pd.DataFrame:
-    columns = [
-        "event_id", "published_at", "event_at", "source", "title", "event_type",
-        "impact", "scheduled", "importance_stars", "usd_relevance",
-        "gold_relevance", "gold_bias", "confidence", "topics", "summary", "source_url",
-    ]
     if not events:
-        return pd.DataFrame(columns=columns)
-    return pd.DataFrame([event.to_dict() for event in events], columns=columns)
+        return pd.DataFrame(columns=EVENT_COLUMNS)
+    return pd.DataFrame([event.to_dict() for event in events], columns=EVENT_COLUMNS)
 
 
 def _dedupe(events: list[NewsEvent]) -> list[NewsEvent]:
     seen: set[str] = set()
     out: list[NewsEvent] = []
-    for event in sorted(events, key=lambda e: e.published_at):
-        if event.event_id not in seen:
-            seen.add(event.event_id)
-            out.append(event)
+    for event in sorted(events, key=lambda e: (e.published_at, e.event_id)):
+        if event.event_id in seen:
+            continue
+        seen.add(event.event_id)
+        out.append(event)
     return out
 
 
+def _iter_dates(start: date, end: date):
+    cursor = start
+    while cursor <= end:
+        yield cursor
+        cursor += timedelta(days=1)
+
+
+def _print_layer_summary(
+    label: str,
+    events: list[NewsEvent],
+) -> None:
+    print(f"{label}_COUNT={len(events):,}")
+    if not events:
+        return
+    by_source = Counter(event.source for event in events)
+    by_impact = Counter(event.impact for event in events)
+    print(f"{label}_BY_SOURCE=" + ";".join(f"{k}={v:,}" for k, v in sorted(by_source.items())))
+    print(f"{label}_BY_IMPACT=" + ";".join(f"{k}={v:,}" for k, v in sorted(by_impact.items())))
+
+
+def _normalize_output(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    frame = frame.copy()
+    frame["published_at"] = pd.to_datetime(frame["published_at"], utc=True, errors="coerce")
+    frame["event_at"] = pd.to_datetime(frame["event_at"], utc=True, errors="coerce")
+    frame = (
+        frame.dropna(subset=["published_at"])
+        .sort_values(["published_at", "event_id"])
+        .reset_index(drop=True)
+    )
+    return frame
+
+
+def _build_macro_context(
+    start: date,
+    end: date,
+    *,
+    output: Path,
+    max_workers: int,
+) -> None:
+    rows: list[dict[str, object]] = []
+    for day in _iter_dates(start, end):
+        print(f"GDELT_DAILY_CONTEXT {day}")
+        try:
+            context = fetch_gdelt_daily_context(day)
+            rows.append(context.to_dict())
+        except Exception as exc:  # noqa: BLE001 - builder must report source failures
+            print(f"  ERROR: {type(exc).__name__}: {exc}")
+
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        raise SystemExit(
+            "Requested GDELT daily macro context, but no context rows were built. "
+            "No macro-context parquet was written."
+        )
+    frame["day"] = pd.to_datetime(frame["day"], errors="raise").dt.date.astype("string")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(output, index=False)
+    print(
+        f"MACRO_CONTEXT_OUTPUT={output.resolve()} "
+        f"ROWS={len(frame):,} CAUSAL=False"
+    )
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description=(
-            "Build the V33.20 historical causal fundamental/news dataset. "
-            "Default sources require no API key: ForexFactory scheduled calendar "
-            "plus GDELT unscheduled high-severity geopolitical events."
+            "Build the V33.20 historical fundamental/news dataset with separate "
+            "causal scheduled and breaking-news layers."
         )
     )
-    p.add_argument("--start", required=True, help="YYYY-MM-DD")
-    p.add_argument("--end", required=True, help="YYYY-MM-DD")
-    p.add_argument(
+    parser.add_argument("--start", required=True, help="YYYY-MM-DD")
+    parser.add_argument("--end", required=True, help="YYYY-MM-DD")
+    parser.add_argument(
         "--output",
         type=Path,
         default=Path("data/processed/fundamental/news_events.parquet"),
     )
-    p.add_argument(
+    parser.add_argument(
         "--calendar-source",
-        choices=("financecalendar", "forexfactory", "trading_economics", "both"),
+        choices=("financecalendar", "forexfactory", "trading_economics", "both", "none"),
         default="forexfactory",
     )
-    p.add_argument(
+    parser.add_argument(
         "--breaking-source",
         choices=("gdelt", "alpha_vantage", "both", "none"),
         default="gdelt",
     )
-    p.add_argument("--countries", nargs="*", default=DEFAULT_COUNTRIES)
-    p.add_argument("--gdelt-min-sources", type=int, default=2)
-    p.add_argument("--gdelt-min-articles", type=int, default=2)
-    p.add_argument("--request-sleep-seconds", type=float, default=1.0)
-    args = p.parse_args()
+    parser.add_argument("--countries", nargs="*", default=DEFAULT_COUNTRIES)
+    parser.add_argument("--gdelt-min-sources", type=int, default=2)
+    parser.add_argument("--gdelt-min-articles", type=int, default=2)
+    parser.add_argument("--gdelt-max-workers", type=int, default=6)
+    parser.add_argument(
+        "--gdelt-daily-context-output",
+        type=Path,
+        default=None,
+        help="Optional parquet path for non-causal GDELT daily macro context.",
+    )
+    parser.add_argument("--request-sleep-seconds", type=float, default=1.0)
+    args = parser.parse_args()
+
+    if args.gdelt_max_workers < 1:
+        raise SystemExit("--gdelt-max-workers must be >= 1")
+    if args.request_sleep_seconds < 0:
+        raise SystemExit("--request-sleep-seconds must be >= 0")
 
     start = datetime.strptime(args.start, "%Y-%m-%d").date()
     end = datetime.strptime(args.end, "%Y-%m-%d").date()
@@ -87,23 +173,43 @@ def main() -> None:
 
     te_key = os.getenv("TRADINGECONOMICS_API_KEY", "").strip()
     alpha_key = os.getenv("ALPHAVANTAGE_API_KEY", "").strip()
-    events: list[NewsEvent] = []
 
-    # Scheduled macro/calendar layer. ForexFactory is the default no-key source.
-    if args.calendar_source == "forexfactory":
+    scheduled_events: list[NewsEvent] = []
+    breaking_events: list[NewsEvent] = []
+    layer_errors: list[str] = []
+
+    if args.calendar_source in {"forexfactory", "both"}:
+        try:
+            population = ensure_forexfactory_calendar_months(start, end)
+            print(
+                "FOREXFACTORY_POPULATE="
+                f"missing={population['missing']:,};"
+                f"fetched={population['fetched']:,};"
+                f"failed={population['failed']:,}"
+            )
+        except Exception as exc:  # noqa: BLE001 - surface provider failure
+            message = f"forexfactory populate: {type(exc).__name__}: {exc}"
+            layer_errors.append(message)
+            print(f"ERROR: {message}")
+
         cursor = start
         while cursor <= end:
             chunk_end = min(cursor + timedelta(days=31), end)
             print(f"FF {cursor} -> {chunk_end}")
             try:
-                chunk = fetch_forexfactory_calendar_range(cursor, chunk_end)
-                events.extend(chunk)
+                chunk = fetch_forexfactory_calendar_range(
+                    cursor,
+                    chunk_end,
+                    auto_populate=False,
+                )
+                scheduled_events.extend(chunk)
                 print(f"  events={len(chunk):,}")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - keep other layers running
+                message = f"forexfactory {cursor}:{chunk_end}: {type(exc).__name__}: {exc}"
+                layer_errors.append(message)
                 print(f"  ERROR: {type(exc).__name__}: {exc}")
             cursor = chunk_end + timedelta(days=1)
 
-    # FinanceCalendar remains available as an explicitly selected source.
     if args.calendar_source == "financecalendar":
         cursor = start
         while cursor <= end:
@@ -111,9 +217,11 @@ def main() -> None:
             print(f"FC {cursor} -> {chunk_end}")
             try:
                 chunk = fetch_financecalendar_events(cursor, chunk_end)
-                events.extend(chunk)
+                scheduled_events.extend(chunk)
                 print(f"  events={len(chunk):,}")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
+                message = f"financecalendar {cursor}:{chunk_end}: {type(exc).__name__}: {exc}"
+                layer_errors.append(message)
                 print(f"  ERROR: {type(exc).__name__}: {exc}")
             cursor = chunk_end + timedelta(days=1)
 
@@ -135,34 +243,47 @@ def main() -> None:
                         start=cursor.isoformat(),
                         end=chunk_end.isoformat(),
                     )
-                    events.extend(
-                        e for e in chunk
-                        if e.event_at is not None and start <= e.event_at.date() <= end
+                    scheduled_events.extend(
+                        event
+                        for event in chunk
+                        if event.event_at is not None
+                        and start <= event.event_at.date() <= end
                     )
                     print(f"  events={len(chunk):,}")
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
+                    message = f"trading_economics {country} {cursor}:{chunk_end}: {type(exc).__name__}: {exc}"
+                    layer_errors.append(message)
                     print(f"  ERROR: {type(exc).__name__}: {exc}")
                 if args.request_sleep_seconds > 0:
                     time.sleep(args.request_sleep_seconds)
             cursor = chunk_end + timedelta(days=1)
 
-    # Unscheduled/breaking layer. GDELT supplies historical event records with
-    # DATEADDED, allowing causal publication-time replay without an API key.
     if args.breaking_source in {"gdelt", "both"}:
-        cursor = start
-        while cursor <= end:
-            print(f"GDELT {cursor}")
+        for day in _iter_dates(start, end):
+            print(f"GDELT {day}")
+            diagnostics: dict[str, object] = {}
             try:
                 chunk = fetch_gdelt_breaking_events_day(
-                    cursor,
+                    day,
                     min_sources=args.gdelt_min_sources,
                     min_articles=args.gdelt_min_articles,
+                    max_workers=args.gdelt_max_workers,
+                    diagnostics=diagnostics,
                 )
-                events.extend(chunk)
+                breaking_events.extend(chunk)
                 print(f"  events={len(chunk):,}")
-            except Exception as exc:
+                print(
+                    "  funnel="
+                    + ";".join(
+                        f"{key}={value}"
+                        for key, value in diagnostics.items()
+                        if key not in {"failed_slots"}
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                message = f"gdelt {day}: {type(exc).__name__}: {exc}"
+                layer_errors.append(message)
                 print(f"  ERROR: {type(exc).__name__}: {exc}")
-            cursor += timedelta(days=1)
 
     if args.breaking_source in {"alpha_vantage", "both"}:
         if not alpha_key:
@@ -170,60 +291,75 @@ def main() -> None:
                 "ALPHAVANTAGE_API_KEY is required for --breaking-source "
                 "alpha_vantage/both"
             )
-        cursor = start
-        while cursor <= end:
-            chunk_end = min(cursor + timedelta(days=30), end)
-            print(f"AV {cursor} -> {chunk_end}")
+        for day in _iter_dates(start, end):
             try:
                 chunk = fetch_alpha_vantage_news(
                     api_key=alpha_key,
                     limit=1000,
-                    time_from=f"{cursor:%Y%m%d}T0000",
-                    time_to=f"{chunk_end:%Y%m%d}T2359",
+                    time_from=f"{day:%Y%m%d}T0000",
+                    time_to=f"{day:%Y%m%d}T2359",
                 )
-                events.extend(chunk)
-                print(f"  articles={len(chunk):,}")
-            except Exception as exc:
-                print(f"  ERROR: {type(exc).__name__}: {exc}")
-            cursor = chunk_end + timedelta(days=1)
+                breaking_events.extend(chunk)
+            except Exception as exc:  # noqa: BLE001
+                message = f"alpha_vantage {day}: {type(exc).__name__}: {exc}"
+                layer_errors.append(message)
+                print(f"AV {day} ERROR: {type(exc).__name__}: {exc}")
 
-    events = _dedupe(events)
-    frame = _as_frame(events)
-    if not frame.empty:
-        frame["published_at"] = pd.to_datetime(frame["published_at"], utc=True, errors="coerce")
-        frame["event_at"] = pd.to_datetime(frame["event_at"], utc=True, errors="coerce")
-        frame = frame.dropna(subset=["published_at"]).sort_values(
-            ["published_at", "event_id"]
-        ).reset_index(drop=True)
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(args.output, index=False)
-
-    if frame.empty:
-        raise SystemExit(
-            "Historical fundamental build produced zero events. "
-            "Do not use this dataset for the final backtest."
-        )
+    scheduled_events = _dedupe(scheduled_events)
+    breaking_events = _dedupe(breaking_events)
+    all_events = _dedupe(scheduled_events + breaking_events)
+    frame = _normalize_output(_as_frame(all_events))
 
     print("\nHISTORICAL_FUNDAMENTAL_BUILD:")
     print(f"START={start.isoformat()}")
     print(f"END={end.isoformat()}")
     print(f"CALENDAR_SOURCE={args.calendar_source}")
     print(f"BREAKING_SOURCE={args.breaking_source}")
-    print(f"EVENTS={len(frame):,}")
-    print(f"SCHEDULED={int(frame['scheduled'].sum()) if not frame.empty else 0:,}")
-    print(
-        "HIGH_IMPACT="
-        f"{int((frame['impact'].astype(str).str.lower() == 'high').sum()) if not frame.empty else 0:,}"
-    )
-    if not frame.empty:
+    print(f"SCHEDULED_EVENTS={len(scheduled_events):,}")
+    print(f"BREAKING_EVENTS={len(breaking_events):,}")
+    print(f"TOTAL_EVENTS={len(frame):,}")
+
+    _print_layer_summary("SCHEDULED_EVENTS", scheduled_events)
+    _print_layer_summary("BREAKING_EVENTS", breaking_events)
+
+    if scheduled_events:
+        stars = Counter(event.importance_stars for event in scheduled_events)
         print(
-            "HIGH_SCHEDULED_3STAR="
-            f"{int(((frame['scheduled']) & (frame['importance_stars'] == 3)).sum()):,}"
+            "SCHEDULED_STARS="
+            + ";".join(f"{key}={stars[key]:,}" for key in (1, 2, 3) if stars[key])
         )
-        print("BY_SOURCE:")
-        print(frame.groupby(["source", "impact"]).size().to_string())
+
+    if layer_errors:
+        print("LAYER_ERRORS:")
+        for error in layer_errors[:20]:
+            print(f"  {error}")
+
+    scheduled_requested = args.calendar_source != "none"
+    breaking_requested = args.breaking_source != "none"
+    if scheduled_requested and not scheduled_events:
+        print("WARNING:SCHEDULED_LAYER_ZERO")
+    if breaking_requested and not breaking_events:
+        print("WARNING:BREAKING_LAYER_ZERO")
+
+    if frame.empty:
+        raise SystemExit(
+            "Historical fundamental build produced zero events across all requested "
+            "layers. No empty parquet was written."
+        )
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(args.output, index=False)
+
     print(f"OUTPUT={args.output.resolve()}")
+    print("OUTPUT_NONEMPTY=True")
+
+    if args.gdelt_daily_context_output is not None:
+        _build_macro_context(
+            start,
+            end,
+            output=args.gdelt_daily_context_output,
+            max_workers=args.gdelt_max_workers,
+        )
 
 
 if __name__ == "__main__":

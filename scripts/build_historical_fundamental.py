@@ -98,7 +98,6 @@ def _build_macro_context(
     end: date,
     *,
     output: Path,
-    max_workers: int,
 ) -> None:
     rows: list[dict[str, object]] = []
     for day in _iter_dates(start, end):
@@ -358,7 +357,6 @@ def main() -> None:
             start,
             end,
             output=args.gdelt_daily_context_output,
-            max_workers=args.gdelt_max_workers,
         )
 
 

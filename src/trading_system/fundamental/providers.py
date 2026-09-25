@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import io
 import json
 import os
+import re
 import zipfile
-from datetime import date, datetime, timezone
-from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -289,16 +294,129 @@ FOREX_FACTORY_IMPACT = {
 GDELT_HIGH_ROOTS = {"13", "14", "15", "16", "17", "18", "19", "20"}
 
 
-def fetch_forexfactory_calendar_range(start: date, end: date) -> list[NewsEvent]:
-    """Load historical Forex Factory calendar data through its parquet cache."""
+# Currencies and impacts requested from the Forex Factory cache.  The upstream
+# package normalizes currencies to upper case and impacts to lower case.
+FOREXFACTORY_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY"]
+FOREXFACTORY_IMPACTS = ["high", "medium", "low"]
+# Mirrors forexfactory._cache.DEFAULT_CACHE_DIR / CACHE_DIR_ENV through the
+# package's documented public surface (env override honoured).
+FOREXFACTORY_DEFAULT_CACHE_DIR = Path.home() / ".cache" / "forexfactory"
+FOREXFACTORY_CACHE_DIR_ENV = "FOREXFACTORY_CACHE_DIR"
+
+
+def forexfactory_cache_dir() -> Path:
+    """Return the Forex Factory cache directory (package default or env override)."""
+    override = os.environ.get(FOREXFACTORY_CACHE_DIR_ENV, "").strip()
+    return Path(override) if override else FOREXFACTORY_DEFAULT_CACHE_DIR
+
+
+def month_keys(start: date, end: date) -> list[str]:
+    """Return every ``YYYY-MM`` month key touched by the inclusive range."""
     if end < start:
         return []
+    keys: list[str] = []
+    cursor = date(start.year, start.month, 1)
+    while cursor <= end:
+        keys.append(f"{cursor:%Y-%m}")
+        if cursor.month == 12:
+            cursor = date(cursor.year + 1, 1, 1)
+        else:
+            cursor = date(cursor.year, cursor.month + 1, 1)
+    return keys
+
+
+def forexfactory_cached_months() -> set[str]:
+    """Return the ``YYYY-MM`` month keys that already have a cached parquet."""
+    cache_dir = forexfactory_cache_dir()
+    if not cache_dir.is_dir():
+        return set()
+    return {path.stem for path in cache_dir.glob("????-??.parquet")}
+
+
+def missing_forexfactory_months(start: date, end: date) -> list[str]:
+    """Return requested month keys that have no per-month parquet in the cache."""
+    cached = forexfactory_cached_months()
+    return [key for key in month_keys(start, end) if key not in cached]
+
+
+def _next_month_key(key: str) -> str:
+    year, month = (int(part) for part in key.split("-"))
+    return f"{year + 1:04d}-01" if month == 12 else f"{year:04d}-{month + 1:02d}"
+
+
+def ensure_forexfactory_calendar_months(
+    start: date,
+    end: date,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, int]:
+    """Populate the local Forex Factory cache for every month missing in range.
+
+    ``forexfactory.get(auto_fetch=True)`` refreshes months that are already
+    cached but unsettled, and widens the manifest scope, but it never back-fills
+    months that were never cached.  A historical query over a cache holding only
+    other months therefore returns an empty frame with no error — one of the two
+    root causes of the empty historical fundamental build.  This helper scrapes
+    the missing months for real (one upstream request per contiguous run of
+    missing months) and returns ``{"missing", "fetched", "failed"}`` counters.
+    """
+    if end < start:
+        return {"missing": 0, "fetched": 0, "failed": 0}
+
+    missing = missing_forexfactory_months(start, end)
+    keys = month_keys(start, end) if force_refresh else missing
+    if not keys:
+        return {"missing": 0, "fetched": 0, "failed": 0}
+
+    import forexfactory
+
+    spans: list[list[str]] = []
+    for key in keys:
+        if spans and _next_month_key(spans[-1][1]) == key:
+            spans[-1][1] = key
+        else:
+            spans.append([key, key])
+
+    fetched = 0
+    failed = 0
+    for span_start, span_end in spans:
+        result = forexfactory.populate(
+            currencies=list(FOREXFACTORY_CURRENCIES),
+            impacts=list(FOREXFACTORY_IMPACTS),
+            start=span_start,
+            end=span_end,
+            force_refresh=True,
+        )
+        fetched += int(result.get("fetched", 0))
+        failed += int(result.get("failed", 0))
+    return {"missing": len(missing), "fetched": fetched, "failed": failed}
+
+
+def fetch_forexfactory_calendar_range(
+    start: date,
+    end: date,
+    *,
+    auto_populate: bool = True,
+) -> list[NewsEvent]:
+    """Load historical Forex Factory calendar events through its parquet cache.
+
+    When ``auto_populate`` is true (default) any month in ``[start, end]`` that is
+    absent from the cache is scraped first, so callers can request an arbitrary
+    historical window without manual cache preparation.  If the cache still lacks
+    a requested month afterwards a ``RuntimeError`` is raised instead of silently
+    returning an empty list.
+    """
+    if end < start:
+        return []
+
+    if auto_populate:
+        ensure_forexfactory_calendar_months(start, end)
 
     import forexfactory
 
     path = forexfactory.get(
-        currencies=["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY"],
-        impacts=["high", "medium", "low"],
+        currencies=list(FOREXFACTORY_CURRENCIES),
+        impacts=list(FOREXFACTORY_IMPACTS),
         start=f"{start:%Y-%m}",
         end=f"{end:%Y-%m}",
         include_no_data=True,
@@ -306,6 +424,14 @@ def fetch_forexfactory_calendar_range(start: date, end: date) -> list[NewsEvent]
     )
     frame = pd.read_parquet(path)
     if frame.empty:
+        missing = missing_forexfactory_months(start, end)
+        if missing:
+            raise RuntimeError(
+                "Forex Factory cache has no data for month(s) "
+                f"{', '.join(missing)} requested for "
+                f"{start.isoformat()}..{end.isoformat()}; populate that range "
+                "before building the historical dataset"
+            )
         return []
 
     if "datetime_utc" not in frame.columns:
@@ -498,13 +624,250 @@ def fetch_forexfactory_calendar_week(
     return events
 
 
+# ---------------------------------------------------------------------------
+# GDELT 2.0 historical ingestion
+# ---------------------------------------------------------------------------
+#
+# Two GDELT 2.0 artifacts are used and they are NOT interchangeable:
+#
+# * 15-minute intraday export (CAUSAL - used for breaking news)
+#   https://data.gdeltproject.org/gdeltv2/YYYYMMDDHHMMSS.export.CSV.zip
+#   Published every 15 minutes.  Verified against the live archive for
+#   2025-01-06: every row of 20250106000000.export.CSV.zip carries
+#   DATEADDED="20250106000000", i.e. DATEADDED IS the intraday
+#   addition/availability timestamp of that event.  61 tab-separated fields.
+#
+# * daily export (NON-CAUSAL - date-level context only)
+#   https://data.gdeltproject.org/events/YYYYMMDD.export.CSV.zip
+#   Verified for 20250106: all 110,445 rows carry an EIGHT-DIGIT date-only
+#   DATEADDED ("20250106"), so the file cannot say *when* during the day an
+#   event became available.  A date-only DATEADDED parses to NaT on purpose;
+#   the daily artifact is only exposed as explicit date-level context and is
+#   never used to derive a publication timestamp.
+#
+# The daily export has 58 fields (geo blocks without ADM2Code).
+
+GDELT_DAILY_EXPORT_URL = "https://data.gdeltproject.org/events/{day:%Y%m%d}.export.CSV.zip"
+GDELT_INTRADAY_EXPORT_URL = (
+    "https://data.gdeltproject.org/gdeltv2/{stamp:%Y%m%d%H%M%S}.export.CSV.zip"
+)
+GDELT_INTRADAY_SLOT_MINUTES = 15
+GDELT_INTRADAY_SLOTS_PER_DAY = 24 * 60 // GDELT_INTRADAY_SLOT_MINUTES
+GDELT_DATEADDED_TIMESTAMP_FORMAT = "%Y%m%d%H%M%S"
+GDELT_CACHE_DIR_ENV = "GDELT_CACHE_DIR"
+GDELT_DEFAULT_CACHE_DIR = Path("data/raw/gdelt")
+GDELT_INTRADAY_CACHE_SUBDIR = "intraday"
+
+
+def _gdelt_actor_columns(actor: str) -> list[str]:
+    return [
+        f"{actor}Code",
+        f"{actor}Name",
+        f"{actor}CountryCode",
+        f"{actor}KnownGroupCode",
+        f"{actor}EthnicCode",
+        f"{actor}Religion1Code",
+        f"{actor}Religion2Code",
+        f"{actor}Type1Code",
+        f"{actor}Type2Code",
+        f"{actor}Type3Code",
+    ]
+
+
+def _gdelt_geo_columns(prefix: str, *, include_adm2: bool) -> list[str]:
+    columns = [
+        f"{prefix}Geo_Type",
+        f"{prefix}Geo_FullName",
+        f"{prefix}Geo_CountryCode",
+        f"{prefix}Geo_ADM1Code",
+    ]
+    if include_adm2:
+        columns.append(f"{prefix}Geo_ADM2Code")
+    columns.extend([f"{prefix}Geo_Lat", f"{prefix}Geo_Long", f"{prefix}Geo_FeatureID"])
+    return columns
+
+
+def _gdelt_export_columns(*, include_adm2: bool) -> tuple[str, ...]:
+    """Build the GDELT 2.0 event export column order.
+
+    ``include_adm2=True`` yields the 61-field layout of the 15-minute intraday
+    export; ``include_adm2=False`` yields the 58-field layout of the daily
+    export.  The layouts differ ONLY by the three ADM2Code geo columns, so every
+    shared field keeps the same index (EventRootCode=28, NumSources=32,
+    NumArticles=33) and DATEADDED/SOURCEURL stay the final two fields.
+    """
+    return tuple(
+        ["GlobalEventID", "SQLDATE", "MonthYear", "Year", "FractionDate"]
+        + _gdelt_actor_columns("Actor1")
+        + _gdelt_actor_columns("Actor2")
+        + [
+            "IsRootEvent",
+            "EventCode",
+            "EventBaseCode",
+            "EventRootCode",
+            "QuadClass",
+            "GoldsteinScale",
+            "NumMentions",
+            "NumSources",
+            "NumArticles",
+            "AvgTone",
+        ]
+        + _gdelt_geo_columns("Actor1", include_adm2=include_adm2)
+        + _gdelt_geo_columns("Actor2", include_adm2=include_adm2)
+        + _gdelt_geo_columns("Action", include_adm2=include_adm2)
+        + ["DATEADDED", "SOURCEURL"]
+    )
+
+
+# 58 fields: daily export https://data.gdeltproject.org/events/YYYYMMDD.export.CSV.zip
+GDELT_EXPORT_COLUMNS_58 = _gdelt_export_columns(include_adm2=False)
+# 61 fields: 15-minute export https://data.gdeltproject.org/gdeltv2/YYYYMMDDHHMMSS.export.CSV.zip
+GDELT_EXPORT_COLUMNS_61 = _gdelt_export_columns(include_adm2=True)
+GDELT_EXPORT_SCHEMAS: dict[int, tuple[str, ...]] = {
+    len(GDELT_EXPORT_COLUMNS_58): GDELT_EXPORT_COLUMNS_58,
+    len(GDELT_EXPORT_COLUMNS_61): GDELT_EXPORT_COLUMNS_61,
+}
+GDELT_REQUIRED_COLUMNS = (
+    "GlobalEventID",
+    "EventRootCode",
+    "NumSources",
+    "NumArticles",
+    "DATEADDED",
+    "SOURCEURL",
+)
+
+
+def gdelt_cache_dir() -> Path:
+    """Return the local GDELT download cache directory (env override honoured)."""
+    override = os.environ.get(GDELT_CACHE_DIR_ENV, "").strip()
+    return Path(override) if override else GDELT_DEFAULT_CACHE_DIR
+
+
+def gdelt_intraday_slot_times(day: date) -> list[datetime]:
+    """Return the 96 UTC 15-minute slot timestamps of ``day`` (00:00 .. 23:45)."""
+    start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    step = timedelta(minutes=GDELT_INTRADAY_SLOT_MINUTES)
+    return [start + index * step for index in range(GDELT_INTRADAY_SLOTS_PER_DAY)]
+
+
+def _gdelt_clean_text(value: object) -> str:
+    text = "" if value is None else str(value).strip()
+    return "" if text.lower() in {"", "nan", "none", "<na>", "nat"} else text
+
+
+def _gdelt_root_code(value: object) -> str:
+    text = _gdelt_clean_text(value)
+    if not text:
+        return ""
+    if re.fullmatch(r"\d+(\.0+)?", text):
+        return text.split(".")[0].zfill(2)
+    return text.zfill(2)
+
+
+def _gdelt_export_text(payload: bytes) -> tuple[str, str]:
+    """Return ``(text, member_name)`` for a GDELT export payload.
+
+    Accepts a ``.export.CSV.zip`` payload directly, or an uncompressed TSV.
+    """
+    if payload[:4] == b"PK\x03\x04":
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            members = [name for name in archive.namelist() if not name.endswith("/")]
+            if not members:
+                raise RuntimeError("GDELT export ZIP contains no files")
+            with archive.open(members[0]) as handle:
+                raw = handle.read()
+            return raw.decode("utf-8", errors="replace"), members[0]
+    return payload.decode("utf-8", errors="replace"), "<raw-tsv>"
+
+
+def _validate_gdelt_field_counts(lines: list[str], expected_fields: int) -> None:
+    bad: list[tuple[int, int]] = []
+    for index, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        observed = line.count("\t") + 1
+        if observed != expected_fields:
+            bad.append((index, observed))
+            if len(bad) >= 5:
+                break
+    if bad:
+        raise RuntimeError(
+            f"GDELT export has inconsistent field counts (line, fields)={bad}; "
+            f"every row must have exactly {expected_fields} tab-separated fields"
+        )
+
+
+def read_gdelt_export_frame(payload: bytes) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Parse a GDELT 2.0 event export into a DataFrame using the observed schema.
+
+    The payload's own field count selects the schema (58 = daily export,
+    61 = 15-minute intraday export); every row is checked, and any other width
+    raises ``RuntimeError`` instead of silently misaligning columns.  Returns
+    ``(frame, diagnostics)``.
+    """
+    text, member = _gdelt_export_text(payload)
+    lines = text.splitlines()
+    if not [line for line in lines if line.strip()]:
+        raise RuntimeError(f"GDELT export {member} contains no data rows")
+
+    first_line = next(line for line in lines if line.strip())
+    field_count = first_line.count("\t") + 1
+    if field_count not in GDELT_EXPORT_SCHEMAS:
+        raise RuntimeError(
+            f"Unsupported GDELT export schema in {member}: the first data row has "
+            f"{field_count} tab-separated fields; supported widths are "
+            f"{sorted(GDELT_EXPORT_SCHEMAS)} (58 = daily export without ADM2Code, "
+            "61 = 15-minute intraday export with ADM2Code)"
+        )
+    _validate_gdelt_field_counts(lines, field_count)
+
+    frame = pd.read_csv(
+        io.StringIO(text),
+        sep="\t",
+        header=None,
+        names=list(GDELT_EXPORT_SCHEMAS[field_count]),
+        dtype="string",
+        quoting=csv.QUOTE_NONE,
+        low_memory=False,
+    )
+    missing = [name for name in GDELT_REQUIRED_COLUMNS if name not in frame.columns]
+    if missing:
+        raise RuntimeError(f"GDELT export {member} is missing required columns {missing}")
+
+    diagnostics: dict[str, object] = {
+        "member": member,
+        "field_count": field_count,
+        "raw_rows": len(frame),
+    }
+    return frame, diagnostics
+
+
+def parse_gdelt_dateadded(value: object) -> datetime | None:
+    """Parse a GDELT DATEADDED token into an aware UTC datetime, or ``None``.
+
+    Only a full ``YYYYMMDDHHMMSS`` timestamp (the 15-minute intraday export) is
+    accepted.  The date-only ``YYYYMMDD`` value carried by the daily export is
+    deliberately NOT expanded to 00:00:00 - that would fabricate a publication
+    time and could create incorrect news locks or forced exits in the backtest.
+    """
+    digits = re.sub(r"\D", "", _gdelt_clean_text(value))
+    if len(digits) != 14:
+        return None
+    stamp = pd.to_datetime(
+        digits, format=GDELT_DATEADDED_TIMESTAMP_FORMAT, utc=True, errors="coerce"
+    )
+    if pd.isna(stamp):
+        return None
+    return stamp.to_pydatetime()
+
+
 def _normalize_gdelt_dateadded(series: pd.Series) -> pd.Series:
-    """Normalize GDELT DATEADDED whether pandas inferred it as int, float, or string."""
-    numeric = pd.to_numeric(series, errors="coerce")
-    integer_text = numeric.round().astype("Int64").astype("string")
+    """Vectorised :func:`parse_gdelt_dateadded`; date-only values become NaT."""
+    digits = pd.to_numeric(series, errors="coerce").round().astype("Int64").astype("string")
+    digits = digits.fillna("").str.replace(r"\D", "", regex=True)
     return pd.to_datetime(
-        integer_text,
-        format="%Y%m%d%H%M%S",
+        digits.where(digits.str.len() == 14),
+        format=GDELT_DATEADDED_TIMESTAMP_FORMAT,
         utc=True,
         errors="coerce",
     )
@@ -523,111 +886,197 @@ def _gdelt_event_label(root_code: str) -> str:
     }.get(root_code, f"event root {root_code}")
 
 
+def _gdelt_download(url: str, cache_path: Path | None, *, timeout: int) -> bytes:
+    """Return a GDELT export payload, reusing the local cache when present."""
+    if cache_path is not None and cache_path.is_file() and cache_path.stat().st_size > 0:
+        return cache_path.read_bytes()
+    request = Request(url, headers={"User-Agent": "trading-system/0.1 historical-research"})
+    with urlopen(request, timeout=timeout) as response:
+        payload = response.read()
+    if not payload:
+        raise RuntimeError(f"GDELT download returned no bytes: {url}")
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_bytes(payload)
+    return payload
+
+
 def fetch_gdelt_breaking_events_day(
     day: date,
     *,
-    timeout: int = 60,
     min_sources: int = 2,
     min_articles: int = 2,
+    timeout: int = 60,
+    max_workers: int = 6,
+    cache_dir: Path | None = None,
+    diagnostics: dict[str, object] | None = None,
 ) -> list[NewsEvent]:
-    """Extract high-severity unscheduled geopolitical events from GDELT."""
-    url = f"https://data.gdeltproject.org/events/{day:%Y%m%d}.export.CSV.zip"
-    req = Request(url, headers={"User-Agent": "trading-system/0.1 historical-research"})
-    with urlopen(req, timeout=timeout) as response:
-        payload = response.read()
+    """Return the day's causal unscheduled high-severity geopolitical events.
 
-    GDELT_58_COLUMNS = [
-        "GlobalEventID", "SQLDATE", "MonthYear", "Year", "FractionDate",
-        "Actor1Code", "Actor1Name", "Actor1CountryCode", "Actor1KnownGroupCode",
-        "Actor1EthnicCode", "Actor1Religion1Code", "Actor1Religion2Code",
-        "Actor1Type1Code", "Actor1Type2Code", "Actor1Type3Code",
-        "Actor2Code", "Actor2Name", "Actor2CountryCode", "Actor2KnownGroupCode",
-        "Actor2EthnicCode", "Actor2Religion1Code", "Actor2Religion2Code",
-        "Actor2Type1Code", "Actor2Type2Code", "Actor2Type3Code",
-        "IsRootEvent", "EventCode", "EventBaseCode", "EventRootCode",
-        "QuadClass", "GoldsteinScale", "NumMentions", "NumSources", "NumArticles",
-        "AvgTone", "Actor1Geo_Type", "Actor1Geo_FullName",
-        "Actor1Geo_CountryCode", "Actor1Geo_ADM1Code",
-        "Actor1Geo_Lat", "Actor1Geo_Long", "Actor1Geo_FeatureID",
-        "Actor2Geo_Type", "Actor2Geo_FullName", "Actor2Geo_CountryCode",
-        "Actor2Geo_ADM1Code", "Actor2Geo_Lat", "Actor2Geo_Long", "Actor2Geo_FeatureID",
-        "ActionGeo_Type", "ActionGeo_FullName", "ActionGeo_CountryCode",
-        "ActionGeo_ADM1Code", "ActionGeo_Lat", "ActionGeo_Long", "ActionGeo_FeatureID",
-        "DATEADDED", "SOURCEURL",
-    ]
-    GDELT_61_COLUMNS = [
-        "GlobalEventID", "SQLDATE", "MonthYear", "Year", "FractionDate",
-        "Actor1Code", "Actor1Name", "Actor1CountryCode", "Actor1KnownGroupCode",
-        "Actor1EthnicCode", "Actor1Religion1Code", "Actor1Religion2Code",
-        "Actor1Type1Code", "Actor1Type2Code", "Actor1Type3Code",
-        "Actor2Code", "Actor2Name", "Actor2CountryCode", "Actor2KnownGroupCode",
-        "Actor2EthnicCode", "Actor2Religion1Code", "Actor2Religion2Code",
-        "Actor2Type1Code", "Actor2Type2Code", "Actor2Type3Code",
-        "IsRootEvent", "EventCode", "EventBaseCode", "EventRootCode",
-        "QuadClass", "GoldsteinScale", "NumMentions", "NumSources", "NumArticles",
-        "AvgTone", "Actor1Geo_Type", "Actor1Geo_FullName",
-        "Actor1Geo_CountryCode", "Actor1Geo_ADM1Code", "Actor1Geo_ADM2Code",
-        "Actor1Geo_Lat", "Actor1Geo_Long", "Actor1Geo_FeatureID",
-        "Actor2Geo_Type", "Actor2Geo_FullName", "Actor2Geo_CountryCode",
-        "Actor2Geo_ADM1Code", "Actor2Geo_ADM2Code",
-        "Actor2Geo_Lat", "Actor2Geo_Long", "Actor2Geo_FeatureID",
-        "ActionGeo_Type", "ActionGeo_FullName", "ActionGeo_CountryCode",
-        "ActionGeo_ADM1Code", "ActionGeo_ADM2Code",
-        "ActionGeo_Lat", "ActionGeo_Long", "ActionGeo_FeatureID",
-        "DATEADDED", "SOURCEURL",
-    ]
+    Uses the GDELT 2.0 15-minute intraday exports for ``day`` (96 files, one per
+    15-minute slot) so every event keeps its real DATEADDED intraday availability
+    timestamp; the date-only daily export is never used to invent a publication
+    time.  Downloaded payloads are cached on disk under ``cache_dir`` (default
+    ``data/raw/gdelt/intraday``, overridable with the ``GDELT_CACHE_DIR`` env
+    var) so re-runs and diagnostics do not re-download the archive.
+    """
+    diag: dict[str, object] = diagnostics if diagnostics is not None else {}
+    slots = gdelt_intraday_slot_times(day)
+    resolved_cache = gdelt_cache_dir() if cache_dir is None else cache_dir
 
-    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
-        names = zf.namelist()
-        if not names:
-            raise RuntimeError("GDELT daily export ZIP contains no files")
-        with zf.open(names[0]) as fh:
-            frame = pd.read_csv(
-                fh,
-                sep="\t",
-                header=None,
-                low_memory=False,
+    def load(slot: datetime) -> tuple[pd.DataFrame | None, str]:
+        if resolved_cache is None:
+            cache_path = None
+        else:
+            cache_path = (
+                resolved_cache
+                / GDELT_INTRADAY_CACHE_SUBDIR
+                / f"{slot:%Y%m%d%H%M%S}.export.CSV.zip"
             )
+        try:
+            payload = _gdelt_download(
+                GDELT_INTRADAY_EXPORT_URL.format(stamp=slot), cache_path, timeout=timeout
+            )
+            frame, _ = read_gdelt_export_frame(payload)
+        except Exception as exc:  # noqa: BLE001 - recorded, never hidden
+            return None, f"{slot:%Y%m%d%H%M%S}:{type(exc).__name__}"
+        return frame, ""
 
-    field_count = int(frame.shape[1])
-    if field_count == len(GDELT_58_COLUMNS):
-        frame.columns = GDELT_58_COLUMNS
-    elif field_count == len(GDELT_61_COLUMNS):
-        frame.columns = GDELT_61_COLUMNS
-    else:
+    frames: list[pd.DataFrame] = []
+    failures: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        for frame, failure in pool.map(load, slots):
+            if frame is None:
+                failures.append(failure)
+            else:
+                frames.append(frame)
+
+    diag["slots_requested"] = len(slots)
+    diag["slots_loaded"] = len(frames)
+    diag["slots_failed"] = len(failures)
+    diag["failed_slots"] = tuple(failures[:5])
+    if not frames:
         raise RuntimeError(
-            f"Unsupported GDELT event export schema: {field_count} fields; "
-            f"expected {len(GDELT_58_COLUMNS)} or {len(GDELT_61_COLUMNS)}"
+            f"GDELT intraday ingestion failed for {day.isoformat()}: 0 of "
+            f"{len(slots)} 15-minute export slots could be downloaded "
+            f"(first failures: {failures[:3]})"
         )
 
-    root_numeric = pd.to_numeric(frame["EventRootCode"], errors="coerce")
-    frame["EventRootCode"] = (
-        root_numeric.fillna(-1)
-        .astype(int)
-        .astype(str)
-        .str.zfill(2)
+    if len(frames) > 1:
+        combined = pd.concat(frames, ignore_index=True)
+    else:
+        combined = frames[0].reset_index(drop=True)
+    diag["raw_rows"] = len(combined)
+    candidates = gdelt_candidate_rows(
+        combined, min_sources=min_sources, min_articles=min_articles, diagnostics=diag
     )
-    frame = frame[
-        frame["EventRootCode"].isin(GDELT_HIGH_ROOTS)
-        & (pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0) >= min_sources)
-        & (pd.to_numeric(frame["NumArticles"], errors="coerce").fillna(0) >= min_articles)
-    ].copy()
-    frame["DATEADDED"] = _normalize_gdelt_dateadded(frame["DATEADDED"])
-    frame = frame.dropna(subset=["DATEADDED"]).drop_duplicates("GlobalEventID")
+    return gdelt_breaking_events_from_candidates(candidates, diagnostics=diag)
+
+def gdelt_candidate_rows(
+    frame: pd.DataFrame,
+    *,
+    min_sources: int = 2,
+    min_articles: int = 2,
+    diagnostics: dict[str, object] | None = None,
+) -> pd.DataFrame:
+    """Return high-severity geopolitical candidate rows with normalized columns.
+
+    Keeps EventRootCode 13-20 rows with at least ``min_sources`` sources and
+    ``min_articles`` articles, and records the whole funnel in ``diagnostics`` so
+    a zero result can never be mistaken for an empty source.
+    """
+    diag = diagnostics if diagnostics is not None else {}
+    for column in GDELT_REQUIRED_COLUMNS:
+        if column not in frame.columns:
+            raise RuntimeError(f"GDELT frame is missing required column {column!r}")
+
+    diag["raw_rows"] = len(frame)
+    roots = frame["EventRootCode"].map(_gdelt_root_code).astype("string").fillna("")
+    sources = pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0)
+    articles = pd.to_numeric(frame["NumArticles"], errors="coerce").fillna(0)
+    root_mask = roots.isin(GDELT_HIGH_ROOTS)
+    source_mask = root_mask & (sources >= min_sources)
+    article_mask = source_mask & (articles >= min_articles)
+    diag["root_rows"] = int(root_mask.sum())
+    diag["source_rows"] = int(source_mask.sum())
+    diag["article_rows"] = int(article_mask.sum())
+
+    candidates = pd.DataFrame(
+        {
+            "GlobalEventID": frame["GlobalEventID"].astype("string"),
+            "EventRootCode": roots,
+            "NumSources": sources.astype(int),
+            "NumArticles": articles.astype(int),
+            "DATEADDED": frame["DATEADDED"].astype("string"),
+            "SOURCEURL": frame["SOURCEURL"].map(_gdelt_clean_text),
+            "Actor1Name": frame["Actor1Name"].map(_gdelt_clean_text),
+            "Actor1Code": frame["Actor1Code"].map(_gdelt_clean_text),
+            "Actor2Name": frame["Actor2Name"].map(_gdelt_clean_text),
+            "Actor2Code": frame["Actor2Code"].map(_gdelt_clean_text),
+        }
+    ).loc[article_mask]
+    candidates = candidates.reset_index(drop=True)
+    diag["candidate_rows"] = len(candidates)
+    return candidates
+
+
+def gdelt_breaking_events_from_candidates(
+    candidates: pd.DataFrame,
+    *,
+    diagnostics: dict[str, object] | None = None,
+) -> list[NewsEvent]:
+    """Convert candidate rows into causal breaking NewsEvents.
+
+    ``published_at`` comes from DATEADDED only.  Rows whose DATEADDED is not a
+    full intraday timestamp (the date-only daily export) are rejected with a
+    clear error instead of being turned into a fabricated midnight timestamp.
+    When an event appears in several 15-minute files the earliest DATEADDED wins
+    (first availability) while NumSources/NumArticles keep the maximum observed
+    during the day.
+    """
+    diag = diagnostics if diagnostics is not None else {}
+    diag["candidate_rows"] = len(candidates)
+    if candidates.empty:
+        diag["dateadded_valid"] = 0
+        diag["breaking_events"] = 0
+        return []
+
+    work = candidates.copy()
+    work["published_at"] = _normalize_gdelt_dateadded(work["DATEADDED"])
+    valid = work.dropna(subset=["published_at"])
+    diag["dateadded_valid"] = len(valid)
+    diag["dateadded_missing"] = len(work) - len(valid)
+    if valid.empty:
+        raise RuntimeError(
+            "GDELT candidate rows carry no intraday DATEADDED timestamp "
+            f"({len(work)} candidates, sample={work['DATEADDED'].head(3).tolist()}); "
+            "the daily export only stores a date-only DATEADDED, so breaking news "
+            "must come from the 15-minute intraday export instead of a fabricated "
+            "midnight timestamp"
+        )
+
+    ordered = valid.sort_values(["published_at", "GlobalEventID"], kind="stable")
+    first_seen = ordered.drop_duplicates("GlobalEventID", keep="first")
+    totals = ordered.groupby("GlobalEventID", as_index=False).agg(
+        max_sources=("NumSources", "max"),
+        max_articles=("NumArticles", "max"),
+    )
+    merged = first_seen.merge(totals, on="GlobalEventID", how="left")
+    diag["distinct_events"] = len(merged)
 
     events: list[NewsEvent] = []
-    for row in frame.itertuples(index=False):
+    for row in merged.itertuples(index=False):
         root = str(row.EventRootCode)
-        actor1 = str(row.Actor1Name or row.Actor1Code or "").strip()
-        actor2 = str(row.Actor2Name or row.Actor2Code or "").strip()
+        actor1 = row.Actor1Name or row.Actor1Code
+        actor2 = row.Actor2Name or row.Actor2Code
         title = f"{actor1} {_gdelt_event_label(root)} {actor2}".strip()
-        sources = int(pd.to_numeric(row.NumSources, errors="coerce") or 0)
-        articles = int(pd.to_numeric(row.NumArticles, errors="coerce") or 0)
-
+        sources = int(row.max_sources)
+        articles = int(row.max_articles)
+        published = row.published_at.to_pydatetime()
         events.append(
             NewsEvent(
-                event_id=_event_id("gdelt", title, row.DATEADDED.to_pydatetime()),
-                published_at=row.DATEADDED.to_pydatetime(),
+                event_id=_event_id("gdelt", title, published),
+                published_at=published,
                 event_at=None,
                 source="GDELT",
                 title=title,
@@ -640,8 +1089,89 @@ def fetch_gdelt_breaking_events_day(
                 gold_bias="bullish",
                 confidence=min(0.98, 0.55 + 0.05 * min(6, sources) + 0.03 * min(8, articles)),
                 topics=("geopolitics",),
-                summary=f"GDELT geopolitical event; root={root}; sources={sources}; articles={articles}.",
-                source_url=str(row.SOURCEURL or ""),
+                summary=(
+                    "GDELT 15-minute breaking geopolitical event; "
+                    f"root={root}; sources={sources}; articles={articles}; "
+                    f"dateadded={_gdelt_clean_text(row.DATEADDED)}."
+                ),
+                source_url=row.SOURCEURL,
             )
         )
+    diag["breaking_events"] = len(events)
     return events
+
+
+
+@dataclass(frozen=True)
+class GdeltDailyContext:
+    """Date-level GDELT context.  NON-CAUSAL: never a breaking-news trigger."""
+
+    day: date
+    raw_rows: int
+    candidate_rows: int
+    top_roots: tuple[tuple[str, int], ...]
+    max_num_sources: int
+    max_num_articles: int
+    dateadded_width: int
+    dateadded_intraday: bool
+    causal: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "day": self.day.isoformat(),
+            "raw_rows": self.raw_rows,
+            "candidate_rows": self.candidate_rows,
+            "top_roots": ";".join(f"{root}={count}" for root, count in self.top_roots),
+            "max_num_sources": self.max_num_sources,
+            "max_num_articles": self.max_num_articles,
+            "dateadded_width": self.dateadded_width,
+            "dateadded_intraday": self.dateadded_intraday,
+            "causal": self.causal,
+            "note": (
+                "GDELT daily export DATEADDED is date-only: date-level context only, "
+                "not a publication timestamp and not a forced-exit trigger"
+            ),
+        }
+
+
+def fetch_gdelt_daily_context(
+    day: date,
+    *,
+    timeout: int = 60,
+    cache_dir: Path | None = None,
+) -> GdeltDailyContext:
+    """Fetch date-level geopolitical context from the GDELT daily export.
+
+    The daily export stores a date-only DATEADDED, so it cannot prove *when* an
+    event became available.  This function therefore returns explicit non-causal
+    context (``causal=False``) for descriptive macro use only; it must never feed
+    news locks or forced exits.
+    """
+    resolved_cache = gdelt_cache_dir() if cache_dir is None else cache_dir
+    if resolved_cache is None:
+        cache_path = None
+    else:
+        cache_path = resolved_cache / f"{day:%Y%m%d}.export.CSV.zip"
+    payload = _gdelt_download(
+        GDELT_DAILY_EXPORT_URL.format(day=day), cache_path, timeout=timeout
+    )
+    frame, _ = read_gdelt_export_frame(payload)
+    candidates = gdelt_candidate_rows(frame)
+    roots = frame["EventRootCode"].map(_gdelt_root_code)
+    top_roots = tuple(
+        (str(root), int(count)) for root, count in roots.value_counts().head(5).items()
+    )
+    sources = pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0)
+    articles = pd.to_numeric(frame["NumArticles"], errors="coerce").fillna(0)
+    dateadded_raw = _gdelt_clean_text(frame["DATEADDED"].iloc[0]) if len(frame) else ""
+    return GdeltDailyContext(
+        day=day,
+        raw_rows=len(frame),
+        candidate_rows=len(candidates),
+        top_roots=top_roots,
+        max_num_sources=int(sources.max()) if len(sources) else 0,
+        max_num_articles=int(articles.max()) if len(articles) else 0,
+        dateadded_width=len(dateadded_raw),
+        dateadded_intraday=len(dateadded_raw) == 14,
+    )
+

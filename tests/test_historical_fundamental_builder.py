@@ -186,5 +186,5 @@ def test_builder_writes_non_causal_gdelt_daily_context(tmp_path, monkeypatch):
 
     context = pd.read_parquet(context_output)
     assert len(context) == 1
-    assert context.iloc[0]["causal"] is False
+    assert bool(context.iloc[0]["causal"]) is False
     assert context.iloc[0]["dateadded_width"] == 8

@@ -1,0 +1,118 @@
+from datetime import date, datetime, timezone
+from io import BytesIO
+import zipfile
+
+import pandas as pd
+import pytest
+
+from trading_system.fundamental.providers import (
+    GDELT_EXPORT_COLUMNS_58,
+    GDELT_EXPORT_COLUMNS_61,
+    gdelt_breaking_events_from_candidates,
+    gdelt_candidate_rows,
+    month_keys,
+    parse_gdelt_dateadded,
+    read_gdelt_export_frame,
+)
+
+
+def _payload(
+    columns,
+    *,
+    event_id="123",
+    dateadded="20250106123000",
+    sources="2",
+    articles="2",
+):
+    row = [""] * len(columns)
+    values = {
+        "GlobalEventID": event_id,
+        "EventRootCode": "19",
+        "NumSources": sources,
+        "NumArticles": articles,
+        "DATEADDED": dateadded,
+        "SOURCEURL": "https://example.test/story",
+        "Actor1Name": "UNITED STATES",
+        "Actor2Name": "POLICE",
+    }
+    for name, value in values.items():
+        row[columns.index(name)] = value
+    return "\t".join(row) + "\n"
+
+
+def _zip_payload(columns, **kwargs):
+    raw = _payload(columns, **kwargs).encode()
+    out = BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("sample.export.CSV", raw)
+    return out.getvalue()
+
+
+def test_gdelt_intraday_schema_and_causal_timestamp():
+    payload = _zip_payload(
+        GDELT_EXPORT_COLUMNS_61,
+        event_id="evt-1",
+        dateadded="20250106123000",
+    )
+    frame, diag = read_gdelt_export_frame(payload)
+    assert diag["field_count"] == 61
+    assert len(frame) == 1
+    assert GDELT_EXPORT_COLUMNS_61.index("EventRootCode") == 28
+    assert GDELT_EXPORT_COLUMNS_61.index("NumSources") == 32
+    assert GDELT_EXPORT_COLUMNS_61.index("NumArticles") == 33
+    assert GDELT_EXPORT_COLUMNS_61.index("DATEADDED") == 59
+    assert GDELT_EXPORT_COLUMNS_61.index("SOURCEURL") == 60
+
+    candidates = gdelt_candidate_rows(frame)
+    events = gdelt_breaking_events_from_candidates(candidates)
+    assert len(events) == 1
+    assert events[0].published_at == datetime(2025, 1, 6, 12, 30, tzinfo=timezone.utc)
+    assert events[0].scheduled is False
+    assert events[0].importance_stars is None
+
+
+def test_gdelt_duplicate_event_keeps_earliest_timestamp_and_max_counts():
+    first = _payload(
+        GDELT_EXPORT_COLUMNS_61,
+        event_id="evt-1",
+        dateadded="20250106120000",
+        sources="2",
+        articles="2",
+    )
+    second = _payload(
+        GDELT_EXPORT_COLUMNS_61,
+        event_id="evt-1",
+        dateadded="20250106121500",
+        sources="5",
+        articles="7",
+    )
+    frame, _ = read_gdelt_export_frame((first + second).encode())
+    candidates = gdelt_candidate_rows(frame)
+    events = gdelt_breaking_events_from_candidates(candidates)
+    assert len(events) == 1
+    assert events[0].published_at == datetime(2025, 1, 6, 12, 0, tzinfo=timezone.utc)
+    assert "sources=5" in events[0].summary
+    assert "articles=7" in events[0].summary
+
+
+def test_gdelt_daily_date_only_never_becomes_midnight_timestamp():
+    payload = _payload(
+        GDELT_EXPORT_COLUMNS_58,
+        event_id="daily-1",
+        dateadded="20250106",
+    ).encode()
+    frame, diag = read_gdelt_export_frame(payload)
+    assert diag["field_count"] == 58
+    candidates = gdelt_candidate_rows(frame)
+    assert len(candidates) == 1
+    assert parse_gdelt_dateadded("20250106") is None
+    with pytest.raises(RuntimeError, match="date-only DATEADDED"):
+        gdelt_breaking_events_from_candidates(candidates)
+
+
+def test_month_keys_cover_each_touched_month():
+    assert month_keys(date(2024, 12, 5), date(2025, 2, 3)) == [
+        "2024-12",
+        "2025-01",
+        "2025-02",
+    ]

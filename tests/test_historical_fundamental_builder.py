@@ -1,0 +1,125 @@
+from datetime import datetime, timezone
+import sys
+
+import pandas as pd
+import pytest
+
+import scripts.build_historical_fundamental as builder
+from trading_system.fundamental.schema import NewsEvent
+
+UTC = timezone.utc
+
+
+def _scheduled_event() -> NewsEvent:
+    return NewsEvent(
+        event_id="ff-1",
+        published_at=datetime(2025, 1, 6, 12, 0, tzinfo=UTC),
+        event_at=datetime(2025, 1, 6, 12, 0, tzinfo=UTC),
+        source="ForexFactory",
+        title="US CPI",
+        event_type="economic_calendar",
+        impact="high",
+        scheduled=True,
+        importance_stars=3,
+        usd_relevance=1.0,
+        gold_relevance=0.9,
+        gold_bias="neutral",
+        confidence=0.9,
+        topics=("calendar", "currency_usd"),
+    )
+
+
+def _breaking_event() -> NewsEvent:
+    return NewsEvent(
+        event_id="gdelt-1",
+        published_at=datetime(2025, 1, 6, 12, 15, tzinfo=UTC),
+        event_at=None,
+        source="GDELT",
+        title="ACTOR fight ACTOR",
+        event_type="geopolitical",
+        impact="high",
+        scheduled=False,
+        importance_stars=None,
+        usd_relevance=0.6,
+        gold_relevance=0.9,
+        gold_bias="bullish",
+        confidence=0.9,
+        topics=("geopolitics",),
+    )
+
+
+def test_builder_separates_scheduled_and_breaking_layers(tmp_path, monkeypatch):
+    output = tmp_path / "news_events.parquet"
+    monkeypatch.setattr(
+        builder,
+        "ensure_forexfactory_calendar_months",
+        lambda start, end: {"missing": 1, "fetched": 1, "failed": 0},
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_forexfactory_calendar_range",
+        lambda start, end, auto_populate=False: [_scheduled_event()],
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_gdelt_breaking_events_day",
+        lambda day, **kwargs: [_breaking_event()],
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_historical_fundamental.py",
+            "--start",
+            "2025-01-06",
+            "--end",
+            "2025-01-06",
+            "--output",
+            str(output),
+        ],
+    )
+
+    builder.main()
+
+    frame = pd.read_parquet(output)
+    assert len(frame) == 2
+    assert int(frame["scheduled"].sum()) == 1
+    assert int((~frame["scheduled"]).sum()) == 1
+    assert set(frame["source"]) == {"ForexFactory", "GDELT"}
+
+
+def test_builder_does_not_write_empty_parquet(tmp_path, monkeypatch):
+    output = tmp_path / "empty.parquet"
+    monkeypatch.setattr(
+        builder,
+        "ensure_forexfactory_calendar_months",
+        lambda start, end: {"missing": 0, "fetched": 0, "failed": 0},
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_forexfactory_calendar_range",
+        lambda start, end, auto_populate=False: [],
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_gdelt_breaking_events_day",
+        lambda day, **kwargs: [],
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_historical_fundamental.py",
+            "--start",
+            "2025-01-06",
+            "--end",
+            "2025-01-06",
+            "--output",
+            str(output),
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="zero events"):
+        builder.main()
+
+    assert not output.exists()

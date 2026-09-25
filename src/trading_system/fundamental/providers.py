@@ -972,6 +972,7 @@ def fetch_gdelt_breaking_events_day(
     )
     return gdelt_breaking_events_from_candidates(candidates, diagnostics=diag)
 
+
 def gdelt_candidate_rows(
     frame: pd.DataFrame,
     *,
@@ -1075,7 +1076,7 @@ def gdelt_breaking_events_from_candidates(
         published = row.published_at.to_pydatetime()
         events.append(
             NewsEvent(
-                event_id=_event_id("gdelt", title, published),
+                event_id=_event_id("gdelt", f"{row.GlobalEventID}|{title}", published),
                 published_at=published,
                 event_at=None,
                 source="GDELT",
@@ -1099,7 +1100,6 @@ def gdelt_breaking_events_from_candidates(
         )
     diag["breaking_events"] = len(events)
     return events
-
 
 
 @dataclass(frozen=True)

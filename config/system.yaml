@@ -20,7 +20,10 @@ market:
 
 fundamental:
   enabled: true
-  sources: []
+  sources:
+    - forexfactory_scheduled
+    - gdelt_intraday_breaking
+    - gdelt_daily_context
   major_news_filter:
     enabled: true
     pre_minutes: 15

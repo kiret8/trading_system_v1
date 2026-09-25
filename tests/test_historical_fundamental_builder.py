@@ -123,3 +123,68 @@ def test_builder_does_not_write_empty_parquet(tmp_path, monkeypatch):
         builder.main()
 
     assert not output.exists()
+
+
+def test_builder_writes_non_causal_gdelt_daily_context(tmp_path, monkeypatch):
+    output = tmp_path / "news_events.parquet"
+    context_output = tmp_path / "macro_context.parquet"
+
+    monkeypatch.setattr(
+        builder,
+        "ensure_forexfactory_calendar_months",
+        lambda start, end: {"missing": 0, "fetched": 0, "failed": 0},
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_forexfactory_calendar_range",
+        lambda start, end, auto_populate=False: [_scheduled_event()],
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_gdelt_breaking_events_day",
+        lambda day, **kwargs: [_breaking_event()],
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_gdelt_daily_context",
+        lambda day: type(
+            "Context",
+            (),
+            {
+                "to_dict": lambda self: {
+                    "day": day.isoformat(),
+                    "raw_rows": 10,
+                    "candidate_rows": 1,
+                    "top_roots": "19=1",
+                    "max_num_sources": 3,
+                    "max_num_articles": 4,
+                    "dateadded_width": 8,
+                    "dateadded_intraday": False,
+                    "causal": False,
+                    "note": "date-level context only",
+                }
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_historical_fundamental.py",
+            "--start",
+            "2025-01-06",
+            "--end",
+            "2025-01-06",
+            "--output",
+            str(output),
+            "--gdelt-daily-context-output",
+            str(context_output),
+        ],
+    )
+
+    builder.main()
+
+    context = pd.read_parquet(context_output)
+    assert len(context) == 1
+    assert context.iloc[0]["causal"] is False
+    assert context.iloc[0]["dateadded_width"] == 8

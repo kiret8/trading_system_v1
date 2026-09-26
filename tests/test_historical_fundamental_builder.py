@@ -1,10 +1,12 @@
 from datetime import datetime, timezone
+from pathlib import Path
 import sys
 
 import pandas as pd
 import pytest
 
-import scripts.build_historical_fundamental as builder
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import build_historical_fundamental as builder
 from trading_system.fundamental.schema import NewsEvent
 
 UTC = timezone.utc

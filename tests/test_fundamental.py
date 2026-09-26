@@ -57,6 +57,44 @@ def test_classifier_can_mark_conflicting_forces():
     assert c.gold_bias == "conflicted"
 
 
+
+
+def test_classifier_exposes_usd_direction():
+    hawkish = classify_text("Fed signals rate hike", "Higher yields support the dollar.")
+    dovish = classify_text("Fed signals rate cut", "Lower yields pressure the dollar.")
+    assert hawkish.usd_bias == "bullish"
+    assert dovish.usd_bias == "bearish"
+
+
+def test_macro_state_downweights_irrelevant_breaking_events():
+    now = pd.Timestamp("2026-09-13T12:00:00Z")
+    events = pd.DataFrame([
+        {
+            "published_at": "2026-09-13T11:55:00Z",
+            "impact": "low",
+            "gold_bias": "bullish",
+            "usd_bias": "neutral",
+            "gold_relevance": 0.05,
+            "usd_relevance": 0.05,
+            "confidence": 0.50,
+            "topics": ["geopolitics"],
+        },
+        {
+            "published_at": "2026-09-13T11:50:00Z",
+            "impact": "high",
+            "gold_bias": "bearish",
+            "usd_bias": "bullish",
+            "gold_relevance": 1.0,
+            "usd_relevance": 1.0,
+            "confidence": 0.95,
+            "topics": ["monetary_policy", "yields"],
+        },
+    ])
+    state = build_macro_state(events, now)
+    assert state.gold_bias == "bearish"
+    assert state.usd_bias == "bullish"
+
+
 def test_macro_state_conflict_is_explicit():
     now = pd.Timestamp("2026-09-13T12:00:00Z")
     events = pd.DataFrame([

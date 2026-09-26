@@ -171,9 +171,8 @@ def backtest_trade_plans(bars: pd.DataFrame, plans: pd.DataFrame, config: Backte
                 current_stop = entry if stop_moved_to_be else original_stop
                 stop_removed_for_rollover = False
 
-            # Scheduled high-impact news forces a close at T-3. Breaking
-            # high-impact news is closed at publication because no earlier
-            # timestamp is causally knowable.
+            # Scheduled 3-star high-impact news forces a close at T-3.
+            # Unscheduled breaking news is descriptive context only.
             forced = None
             forced_cutoff_ts = None
             forced_precision_idx = None

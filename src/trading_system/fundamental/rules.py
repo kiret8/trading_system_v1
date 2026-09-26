@@ -32,9 +32,9 @@ def evaluate_news_lock(
     3-star events to impact="high"; 1- and 2-star events are normalized to
     low/medium and therefore do not lock trading.
 
-    Unscheduled breaking high-impact news is causal: the lock starts at
-    publication and lasts for the configured post window. Such events do not
-    have calendar stars.
+    Unscheduled breaking news is context-only: it can influence the
+    descriptive fundamental state, but it never activates the scheduled-news
+    entry lock.
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     if event_time is None:
@@ -43,14 +43,27 @@ def evaluate_news_lock(
     delta = (now - event_time).total_seconds() / 60.0
     impact = str(impact).strip().lower()
 
+    if not scheduled:
+        return NewsLock(
+            False,
+            "breaking_news_context_only",
+            event_time + timedelta(minutes=post_minutes),
+            delta,
+        )
+
     if impact != "high":
-        return NewsLock(False, "non_high_impact", event_time + timedelta(minutes=post_minutes), delta)
+        return NewsLock(
+            False,
+            "non_high_impact",
+            event_time + timedelta(minutes=post_minutes),
+            delta,
+        )
 
     if scheduled:
         start = event_time - timedelta(minutes=pre_minutes)
         end = event_time + timedelta(minutes=post_minutes)
     else:
-        # Breaking-news publication is the earliest causally knowable time.
+        # Unreachable because breaking events are context-only.
         start = event_time + timedelta(minutes=breaking_pre_minutes)
         end = event_time + timedelta(minutes=breaking_post_minutes)
 

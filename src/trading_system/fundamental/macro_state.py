@@ -65,7 +65,11 @@ def build_macro_state(events: pd.DataFrame, now: datetime | pd.Timestamp, lookba
     # Smooth freshness decay: recent events matter more, but information does
     # not disappear abruptly inside the 72h causal window.
     x["_recency_weight"] = (0.5 ** (age_hours.clip(lower=0.0) / 24.0)).clip(lower=0.125)
-    x["_confidence_weight"] = pd.to_numeric(x.get("confidence", 0.5), errors="coerce").fillna(0.5).clip(0.0, 1.0)
+    if "confidence" not in x.columns:
+        x["confidence"] = 0.5
+    x["_confidence_weight"] = pd.to_numeric(
+        x["confidence"], errors="coerce"
+    ).fillna(0.5).clip(0.0, 1.0)
 
     if "gold_relevance" not in x.columns:
         x["gold_relevance"] = 0.05

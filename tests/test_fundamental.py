@@ -30,10 +30,18 @@ def test_only_normalized_high_impact_calendar_event_locks():
     ).blocked
 
 
-def test_breaking_high_relevance_event_can_lock():
+def test_breaking_high_relevance_event_is_context_only():
     event = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
-    result = evaluate_news_lock(event + timedelta(minutes=5), event_time=event, impact="high", scheduled=False, importance_stars=None, relevance=0.9)
-    assert result.blocked
+    result = evaluate_news_lock(
+        event + timedelta(minutes=5),
+        event_time=event,
+        impact="high",
+        scheduled=False,
+        importance_stars=None,
+        relevance=0.9,
+    )
+    assert not result.blocked
+    assert result.reason == "breaking_news_context_only"
 
 
 def test_classifier_detects_geopolitical_gold_relevance():

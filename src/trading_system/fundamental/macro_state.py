@@ -115,7 +115,17 @@ def build_macro_state(events: pd.DataFrame, now: datetime | pd.Timestamp, lookba
 
     gold_positive = float(gold_signed[gold_signed > 0].sum())
     gold_negative = float(-gold_signed[gold_signed < 0].sum())
-    conflict = gold_positive > 0.20 and gold_negative > 0.20
+    gold_directional_total = gold_positive + gold_negative
+    if gold_directional_total > 0:
+        positive_share = gold_positive / gold_directional_total
+        negative_share = gold_negative / gold_directional_total
+        # Treat the state as conflicted when both directional forces are
+        # materially represented. This is scale-independent, so a pair of
+        # equally relevant opposing events is not lost merely because the
+        # absolute relevance scores are small.
+        conflict = positive_share >= 0.15 and negative_share >= 0.15
+    else:
+        conflict = False
 
     confidence = min(
         1.0,

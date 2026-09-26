@@ -35,6 +35,7 @@ EVENT_COLUMNS = [
     "usd_relevance",
     "gold_relevance",
     "gold_bias",
+    "usd_bias",
     "confidence",
     "topics",
     "summary",

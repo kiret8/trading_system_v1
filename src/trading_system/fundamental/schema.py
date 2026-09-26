@@ -33,6 +33,7 @@ class NewsEvent:
     gold_relevance: float
     gold_bias: str
     confidence: float
+    usd_bias: str = "neutral"
     topics: tuple[str, ...] = ()
     summary: str = ""
     source_url: str = ""
@@ -46,6 +47,8 @@ class NewsEvent:
             raise ValueError("Relevance values must be between 0 and 1")
         if self.gold_bias not in {"bullish", "bearish", "neutral", "conflicted"}:
             raise ValueError(f"Unsupported gold_bias: {self.gold_bias}")
+        if self.usd_bias not in {"bullish", "bearish", "neutral", "conflicted"}:
+            raise ValueError(f"Unsupported usd_bias: {self.usd_bias}")
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
         if self.importance_stars is not None and self.importance_stars not in {1, 2, 3}:

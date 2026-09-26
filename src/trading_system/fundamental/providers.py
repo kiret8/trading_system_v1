@@ -296,6 +296,22 @@ FOREX_FACTORY_IMPACT = {
 
 GDELT_HIGH_ROOTS = {"13", "14", "15", "16", "17", "18", "19", "20"}
 
+# Entity/context hints affect only asset relevance scores for descriptive GDELT
+# events; they do not filter events from the fundamental dataset.
+GDELT_USD_ACTOR_TERMS = {
+    "UNITED STATES", "THE US", "AMERICAN", "WASHINGTON",
+    "FEDERAL RESERVE",
+}
+GDELT_MAJOR_GOLD_ACTOR_TERMS = {
+    "UNITED STATES", "THE US", "CHINA", "RUSSIA", "UKRAINE", "IRAN", "ISRAEL",
+    "NORTH KOREA", "SOUTH KOREA", "TAIWAN", "JAPAN", "UNITED KINGDOM", "FRANCE",
+    "GERMANY", "NATO", "SAUDI", "TURKEY", "SYRIA", "YEMEN",
+}
+GDELT_GOLD_CRISIS_TERMS = {
+    "HORMUZ", "RED SEA", "GAZA", "SANCTION", "CEASEFIRE", "WAR", "MILITARY",
+    "MISSILE", "INVASION", "AIRSTRIKE", "AIR STRIKE", "NUCLEAR",
+}
+
 
 # Currencies and impacts requested from the Forex Factory cache.  The upstream
 # package normalizes currencies to upper case and impacts to lower case.
@@ -1093,6 +1109,28 @@ def gdelt_breaking_events_from_candidates(
             f"dateadded={_gdelt_clean_text(row.DATEADDED)}."
         )
         classification = classify_text(title, "")
+        entity_text = f"{actor1} {actor2} {title}".upper()
+
+        usd_relevance = float(classification.usd_relevance)
+        gold_relevance = float(classification.gold_relevance)
+
+        # GDELT event labels are intentionally sparse. Use actor/entity and
+        # crisis context to estimate relevance, without excluding any event.
+        if any(term in entity_text for term in GDELT_USD_ACTOR_TERMS):
+            usd_relevance = max(usd_relevance, 0.45)
+        if any(term in entity_text for term in GDELT_MAJOR_GOLD_ACTOR_TERMS):
+            gold_relevance = max(gold_relevance, 0.30)
+        if any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS):
+            gold_relevance = max(gold_relevance, 0.70)
+        if "SANCTION" in entity_text or "TARIFF" in entity_text:
+            usd_relevance = max(usd_relevance, 0.50)
+
+        topics = set(classification.topics) | {"geopolitics"}
+        if any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS):
+            topics.add("global_risk")
+        if any(term in entity_text for term in GDELT_USD_ACTOR_TERMS):
+            topics.add("usd_relevant")
+
         events.append(
             NewsEvent(
                 event_id=_event_id("gdelt", f"{row.GlobalEventID}|{title}", published),
@@ -1104,8 +1142,8 @@ def gdelt_breaking_events_from_candidates(
                 impact=classification.impact,
                 scheduled=False,
                 importance_stars=None,
-                usd_relevance=classification.usd_relevance,
-                gold_relevance=classification.gold_relevance,
+                usd_relevance=float(min(1.0, usd_relevance)),
+                gold_relevance=float(min(1.0, gold_relevance)),
                 gold_bias=classification.gold_bias,
                 usd_bias=classification.usd_bias,
                 confidence=min(
@@ -1117,7 +1155,7 @@ def gdelt_breaking_events_from_candidates(
                         + 0.02 * min(8, articles),
                     ),
                 ),
-                topics=tuple(sorted(set(classification.topics) | {"geopolitics"})),
+                topics=tuple(sorted(topics)),
                 summary=summary,
                 source_url=row.SOURCEURL,
             )

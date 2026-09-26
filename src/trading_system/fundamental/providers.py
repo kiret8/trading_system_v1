@@ -296,8 +296,8 @@ GDELT_HIGH_ROOTS = {"13", "14", "15", "16", "17", "18", "19", "20"}
 
 # Currencies and impacts requested from the Forex Factory cache.  The upstream
 # package normalizes currencies to upper case and impacts to lower case.
-FOREXFACTORY_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY"]
-FOREXFACTORY_IMPACTS = ["high", "medium", "low"]
+FOREXFACTORY_CURRENCIES = ["USD"]
+FOREXFACTORY_IMPACTS = ["high"]
 # Mirrors forexfactory._cache.DEFAULT_CACHE_DIR / CACHE_DIR_ENV through the
 # package's documented public surface (env override honoured).
 FOREXFACTORY_DEFAULT_CACHE_DIR = Path.home() / ".cache" / "forexfactory"
@@ -1074,6 +1074,12 @@ def gdelt_breaking_events_from_candidates(
         sources = int(row.max_sources)
         articles = int(row.max_articles)
         published = row.published_at.to_pydatetime()
+        summary = (
+            "GDELT 15-minute breaking geopolitical event; "
+            f"root={root}; sources={sources}; articles={articles}; "
+            f"dateadded={_gdelt_clean_text(row.DATEADDED)}."
+        )
+        classification = classify_text(title, "")
         events.append(
             NewsEvent(
                 event_id=_event_id("gdelt", f"{row.GlobalEventID}|{title}", published),
@@ -1082,19 +1088,23 @@ def gdelt_breaking_events_from_candidates(
                 source="GDELT",
                 title=title,
                 event_type="geopolitical",
-                impact="high",
+                impact=classification.impact,
                 scheduled=False,
                 importance_stars=None,
-                usd_relevance=0.60 if "UNITED STATES" in title.upper() else 0.25,
-                gold_relevance=0.90,
-                gold_bias="bullish",
-                confidence=min(0.98, 0.55 + 0.05 * min(6, sources) + 0.03 * min(8, articles)),
-                topics=("geopolitics",),
-                summary=(
-                    "GDELT 15-minute breaking geopolitical event; "
-                    f"root={root}; sources={sources}; articles={articles}; "
-                    f"dateadded={_gdelt_clean_text(row.DATEADDED)}."
+                usd_relevance=classification.usd_relevance,
+                gold_relevance=classification.gold_relevance,
+                gold_bias=classification.gold_bias,
+                confidence=min(
+                    0.98,
+                    max(
+                        classification.confidence,
+                        0.45
+                        + 0.05 * min(6, sources)
+                        + 0.02 * min(8, articles),
+                    ),
                 ),
+                topics=tuple(sorted(set(classification.topics) | {"geopolitics"})),
+                summary=summary,
                 source_url=row.SOURCEURL,
             )
         )

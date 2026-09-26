@@ -11,6 +11,7 @@ class Classification:
     usd_relevance: float
     gold_relevance: float
     gold_bias: str
+    usd_bias: str
     confidence: float
     topics: tuple[str, ...]
     reason: str
@@ -33,6 +34,14 @@ GOLD_POSITIVE = {
 GOLD_NEGATIVE = {
     "rate hike", "hawkish", "higher yields", "stronger dollar", "hot inflation", "surging yields",
     "tightening",
+}
+USD_POSITIVE = {
+    "rate hike", "hawkish", "higher yields", "stronger dollar", "tightening", "robust growth",
+    "strong jobs", "strong payrolls", "safe haven", "risk-off",
+}
+USD_NEGATIVE = {
+    "rate cut", "dovish", "lower yields", "weaker dollar", "easing", "recession",
+    "economic slowdown", "weak jobs", "weak payrolls",
 }
 MACRO_TOPICS = {
     "inflation": {"cpi", "ppi", "inflation", "prices"},
@@ -81,6 +90,17 @@ def classify_text(title: str, summary: str = "") -> Classification:
     else:
         gold_bias = "neutral"
 
+    usd_pos = sum(1 for term in USD_POSITIVE if term in text)
+    usd_neg = sum(1 for term in USD_NEGATIVE if term in text)
+    if usd_pos and usd_neg and abs(usd_pos - usd_neg) <= 1:
+        usd_bias = "conflicted"
+    elif usd_pos > usd_neg:
+        usd_bias = "bullish"
+    elif usd_neg > usd_pos:
+        usd_bias = "bearish"
+    else:
+        usd_bias = "neutral"
+
     topics: list[str] = []
     for topic, terms in MACRO_TOPICS.items():
         if any(term in text for term in terms):
@@ -98,4 +118,4 @@ def classify_text(title: str, summary: str = "") -> Classification:
     elif any(t in text for t in {"fed", "fomc", "interest rate", "rate cut", "rate hike", "hawkish", "dovish"}):
         event_type = "central_bank"
 
-    return Classification(event_type, impact, usd_relevance, gold_relevance, gold_bias, confidence, tuple(topics), reason)
+    return Classification(event_type, impact, usd_relevance, gold_relevance, gold_bias, usd_bias, confidence, tuple(topics), reason)

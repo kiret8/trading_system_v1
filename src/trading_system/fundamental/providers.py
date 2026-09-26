@@ -455,10 +455,13 @@ def fetch_forexfactory_calendar_range(
         currency = str(row.get("currency") or "").upper().strip()
         title = str(row.get("title") or "").strip()
         impact = str(row.get("impact") or "low").lower().strip()
-        if impact not in {"high", "medium", "low"} or not title:
+        # The scheduled trading-calendar layer is intentionally restricted to
+        # USD 3-star events. ForexFactory is already queried with these filters,
+        # but enforce the invariant again after loading cached data.
+        if impact != "high" or currency != "USD" or not title:
             continue
 
-        stars = {"high": 3, "medium": 2, "low": 1}[impact]
+        stars = 3
         cls = classify_text(f"{title} {currency}", "")
 
         events.append(
@@ -593,8 +596,13 @@ def fetch_forexfactory_calendar_week(
             elif "yellow" in markers or "low" in markers:
                 impact, stars = "low", 1
 
+        # Keep the scheduled layer USD-only and high-impact only even if an
+        # older/broader cache is loaded.
+        if impact != "high" or currency != "USD":
+            continue
+
         cls = classify_text(f"{title} {currency}", "")
-        usd_rel = max(cls.usd_relevance, 0.85 if currency == "USD" else 0.20)
+        usd_rel = max(cls.usd_relevance, 0.85)
         gold_rel = max(
             cls.gold_relevance,
             0.45 if currency in {"USD", "CNY", "EUR", "JPY"} else 0.05,

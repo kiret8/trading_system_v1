@@ -88,6 +88,7 @@ def fetch_alpha_vantage_news(*, api_key: str, limit: int = 100, time_from: str |
                 usd_relevance=c.usd_relevance,
                 gold_relevance=c.gold_relevance,
                 gold_bias=c.gold_bias,
+                usd_bias=c.usd_bias,
                 confidence=c.confidence,
                 topics=c.topics,
                 summary=summary,
@@ -216,6 +217,7 @@ def fetch_financecalendar_events(
                     )
                 ),
                 gold_bias=cls.gold_bias,
+                usd_bias=cls.usd_bias,
                 confidence=float(max(cls.confidence, 0.80 if stars == 3 else 0.55)),
                 topics=tuple(
                     sorted(set(cls.topics) | {"calendar", f"currency_{currency.lower()}"})
@@ -268,6 +270,7 @@ def fetch_trading_economics_calendar(*, api_key: str, country: str = "United Sta
                 usd_relevance=c.usd_relevance,
                 gold_relevance=c.gold_relevance,
                 gold_bias=c.gold_bias,
+                usd_bias=c.usd_bias,
                 confidence=max(c.confidence, 0.80 if stars == 3 else c.confidence),
                 topics=c.topics,
                 summary=str(item.get("Description") or ""),
@@ -488,6 +491,7 @@ def fetch_forexfactory_calendar_range(
                     )
                 ),
                 gold_bias=cls.gold_bias,
+                usd_bias=cls.usd_bias,
                 confidence=float(max(cls.confidence, 0.75 if stars == 3 else 0.55)),
                 topics=tuple(
                     sorted(set(cls.topics) | {f"currency_{currency.lower()}"})
@@ -622,6 +626,7 @@ def fetch_forexfactory_calendar_week(
                 usd_relevance=float(min(1.0, usd_rel)),
                 gold_relevance=float(min(1.0, gold_rel)),
                 gold_bias=cls.gold_bias,
+                usd_bias=cls.usd_bias,
                 confidence=float(max(cls.confidence, 0.75 if stars == 3 else 0.55)),
                 topics=tuple(sorted(set(cls.topics) | {f"currency_{currency.lower()}"})),
                 summary=f"{currency} scheduled calendar event.",
@@ -1102,6 +1107,7 @@ def gdelt_breaking_events_from_candidates(
                 usd_relevance=classification.usd_relevance,
                 gold_relevance=classification.gold_relevance,
                 gold_bias=classification.gold_bias,
+                usd_bias=classification.usd_bias,
                 confidence=min(
                     0.98,
                     max(

@@ -26,6 +26,7 @@ def _scheduled_event() -> NewsEvent:
         usd_relevance=1.0,
         gold_relevance=0.9,
         gold_bias="neutral",
+        usd_bias="bullish",
         confidence=0.9,
         topics=("calendar", "currency_usd"),
     )
@@ -45,6 +46,7 @@ def _breaking_event() -> NewsEvent:
         usd_relevance=0.6,
         gold_relevance=0.9,
         gold_bias="bullish",
+        usd_bias="neutral",
         confidence=0.9,
         topics=("geopolitics",),
     )
@@ -88,6 +90,8 @@ def test_builder_separates_scheduled_and_breaking_layers(tmp_path, monkeypatch):
     assert int(frame["scheduled"].sum()) == 1
     assert int((~frame["scheduled"]).sum()) == 1
     assert set(frame["source"]) == {"ForexFactory", "GDELT"}
+    assert "usd_bias" in frame.columns
+    assert set(frame["usd_bias"]) == {"bullish", "neutral"}
 
 
 def test_builder_does_not_write_empty_parquet(tmp_path, monkeypatch):

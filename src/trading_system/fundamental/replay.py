@@ -242,10 +242,11 @@ def high_impact_exit_cutoffs(
     *,
     pre_exit_minutes: int = 3,
 ) -> list[tuple[pd.Timestamp, str]]:
-    """Return causal forced-close timestamps for high-impact news.
+    """Return causal forced-close timestamps for scheduled 3-star high-impact news.
 
-    Scheduled events force an exit at T-3 minutes. Breaking high-impact events
-    force an exit at publication because no earlier warning is causally known.
+    Scheduled high-impact calendar events force an exit at T-3 minutes.
+    Unscheduled breaking news is descriptive fundamental context only and never
+    creates a forced-close timestamp.
     """
     x = prepare_news_events(events)
     if x.empty:
@@ -253,14 +254,14 @@ def high_impact_exit_cutoffs(
     out: list[tuple[pd.Timestamp, str]] = []
     for row in x.itertuples(index=False):
         impact = str(getattr(row, "impact", "low")).lower()
+        if not bool(getattr(row, "scheduled", False)):
+            continue
         if impact != "high":
             continue
-        scheduled = bool(getattr(row, "scheduled", False))
         event_at = getattr(row, "event_at", pd.NaT)
-        published = getattr(row, "published_at", pd.NaT)
-        event_time = event_at if scheduled and pd.notna(event_at) else published
+        event_time = event_at if pd.notna(event_at) else pd.NaT
         if pd.isna(event_time):
             continue
-        cutoff = pd.Timestamp(event_time) - pd.Timedelta(minutes=pre_exit_minutes) if scheduled else pd.Timestamp(event_time)
-        out.append((cutoff, "high_impact_news_force_close_scheduled" if scheduled else "high_impact_breaking_news_force_close"))
+        cutoff = pd.Timestamp(event_time) - pd.Timedelta(minutes=pre_exit_minutes)
+        out.append((cutoff, "high_impact_news_force_close_scheduled"))
     return sorted(out, key=lambda x: x[0])

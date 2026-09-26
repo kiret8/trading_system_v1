@@ -34,7 +34,7 @@ def test_news_lock_uses_15_minute_windows_for_scheduled_high_impact():
     assert news_lock_at(events, pd.Timestamp("2025-01-06T12:15:00Z"))[0]
 
 
-def test_breaking_news_lock_starts_only_at_publication():
+def test_breaking_news_is_context_only_and_never_locks():
     event = datetime(2025, 1, 6, 12, 0, tzinfo=UTC)
     events = pd.DataFrame([{
         "published_at": event,
@@ -44,12 +44,11 @@ def test_breaking_news_lock_starts_only_at_publication():
         "importance_stars": pd.NA,
     }])
     assert not news_lock_at(events, pd.Timestamp("2025-01-06T11:59:59Z"))[0]
-    assert news_lock_at(events, pd.Timestamp("2025-01-06T12:00:00Z"))[0]
-    assert news_lock_at(events, pd.Timestamp("2025-01-06T12:15:00Z"))[0]
-    assert not news_lock_at(events, pd.Timestamp("2025-01-06T12:15:01Z"))[0]
+    assert not news_lock_at(events, pd.Timestamp("2025-01-06T12:00:00Z"))[0]
+    assert not news_lock_at(events, pd.Timestamp("2025-01-06T12:15:00Z"))[0]
 
 
-def test_high_impact_exit_cutoffs_are_t_minus_3_and_publication():
+def test_high_impact_exit_cutoffs_only_include_scheduled_news():
     scheduled = datetime(2025, 1, 6, 12, 0, tzinfo=UTC)
     breaking = datetime(2025, 1, 6, 13, 0, tzinfo=UTC)
     events = pd.DataFrame([
@@ -69,11 +68,12 @@ def test_high_impact_exit_cutoffs_are_t_minus_3_and_publication():
         },
     ])
     cutoffs = high_impact_exit_cutoffs(events)
-    assert cutoffs[0][0] == pd.Timestamp("2025-01-06T11:57:00Z")
-    assert cutoffs[1][0] == pd.Timestamp("2025-01-06T13:00:00Z")
+    assert cutoffs == [
+        (pd.Timestamp("2025-01-06T11:57:00Z"), "high_impact_news_force_close_scheduled")
+    ]
 
 
-def test_breaking_news_forces_close_at_publication_path():
+def test_breaking_news_does_not_force_close_at_publication_path():
     bars = pd.DataFrame({
         "timestamp": pd.to_datetime([
             "2025-01-06T12:00:00Z",
@@ -95,8 +95,8 @@ def test_breaking_news_forces_close_at_publication_path():
         "event_timestamp": pd.to_datetime(["2025-01-06T12:00:00Z"]),
         "entry_price": [100.0],
         "stop_price": [99.0],
-        "target_price": [110.0],
-        "target_r": [10.0],
+        "target_price": [101.0],
+        "target_r": [1.0],
         "risk_fraction": [0.01],
     })
     news = pd.DataFrame({
@@ -107,8 +107,7 @@ def test_breaking_news_forces_close_at_publication_path():
         "importance_stars": [pd.NA],
     })
     out = backtest_trade_plans(bars, plans, BacktestConfig(news_events=news))
-    assert out.iloc[0].resolution == "high_impact_breaking_news_force_close"
-
+    assert out.iloc[0].resolution == "targets"
 
 def test_rollover_removes_and_restores_stop_loss():
     bars = pd.DataFrame({

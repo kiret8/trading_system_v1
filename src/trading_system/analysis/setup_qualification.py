@@ -129,11 +129,12 @@ def qualify_frame(df: pd.DataFrame, threshold: float = QUALIFICATION_THRESHOLD) 
     x["setup_has_divergence"] = div_bull | div_bear
 
     gate_reasons = []
-    blocked = hard_block | (~complete) | macro_conflict | mtf_conflict | news_lock | directional_conflict
+    # macro_conflict is intentionally NOT a gate: fundamentals are soft context.
+    blocked = hard_block | (~complete) | mtf_conflict | news_lock | directional_conflict
     for i in range(len(x)):
         reasons: list[str] = []
         if not bool(complete.iloc[i]): reasons.append("incomplete_bar")
-        if bool(macro_conflict.iloc[i]): reasons.append("macro_conflict")
+        # Macro conflict is retained as diagnostic data, but never blocks setup reading.
         if bool(mtf_conflict.iloc[i]): reasons.append("mtf_conflict")
         if bool(news_lock.iloc[i]): reasons.append("news_lock")
         if bool(directional_conflict.iloc[i]): reasons.append("directional_conflict")

@@ -102,16 +102,30 @@ def _build_macro_context(
     end: date,
     *,
     output: Path,
+    max_workers: int = 6,
 ) -> None:
+    days = list(_iter_dates(start, end))
     rows: list[dict[str, object]] = []
-    for day in _iter_dates(start, end):
-        print(f"GDELT_DAILY_CONTEXT {day}")
-        try:
-            context = fetch_gdelt_daily_context(day)
-            rows.append(context.to_dict())
-        except Exception as exc:  # noqa: BLE001 - builder must report source failures
-            print(f"  ERROR: {type(exc).__name__}: {exc}")
+    errors: list[str] = []
 
+    def load(day: date):
+        try:
+            return day, fetch_gdelt_daily_context(day).to_dict(), None
+        except Exception as exc:  # noqa: BLE001 - builder must report source failures
+            return day, None, f"{day}:{type(exc).__name__}: {exc}"
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        for day, row, error in pool.map(load, days):
+            print(f"GDELT_DAILY_CONTEXT {day}")
+            if row is not None:
+                rows.append(row)
+            if error is not None:
+                errors.append(error)
+                print(f"  ERROR: {error}")
+
+    rows.sort(key=lambda row: str(row.get("day", "")))
     frame = pd.DataFrame(rows)
     if frame.empty:
         raise SystemExit(
@@ -148,8 +162,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--breaking-source",
-        choices=("gdelt", "alpha_vantage", "both", "none"),
-        default="gdelt",
+        choices=("gdelt", "gdelt_daily_context", "alpha_vantage", "both", "none"),
+        default="gdelt_daily_context",
+        help=(
+            "Historical unscheduled layer. 'gdelt' downloads causal 15-minute "
+            "archives (96 files/day); 'gdelt_daily_context' downloads one "
+            "date-level GDELT file/day and writes non-causal context only."
+        ),
     )
     parser.add_argument("--countries", nargs="*", default=DEFAULT_COUNTRIES)
     parser.add_argument("--gdelt-min-sources", type=int, default=2)
@@ -163,6 +182,11 @@ def main() -> None:
     )
     parser.add_argument("--request-sleep-seconds", type=float, default=1.0)
     args = parser.parse_args()
+
+    if args.breaking_source == "gdelt_daily_context" and args.gdelt_daily_context_output is None:
+        args.gdelt_daily_context_output = Path(
+            "data/processed/fundamental/gdelt_daily_context.parquet"
+        )
 
     if args.gdelt_max_workers < 1:
         raise SystemExit("--gdelt-max-workers must be >= 1")
@@ -288,6 +312,23 @@ def main() -> None:
                 layer_errors.append(message)
                 print(f"  ERROR: {type(exc).__name__}: {exc}")
 
+    if args.breaking_source == "gdelt_daily_context":
+        print(
+            "GDELT_DAILY_CONTEXT_MODE=enabled "
+            f"workers={args.gdelt_max_workers}"
+        )
+        try:
+            _build_macro_context(
+                start,
+                end,
+                output=args.gdelt_daily_context_output,
+                max_workers=args.gdelt_max_workers,
+            )
+        except Exception as exc:  # noqa: BLE001
+            message = f"gdelt_daily_context: {type(exc).__name__}: {exc}"
+            layer_errors.append(message)
+            print(f"ERROR: {message}")
+
     if args.breaking_source in {"alpha_vantage", "both"}:
         if not alpha_key:
             raise SystemExit(
@@ -338,7 +379,7 @@ def main() -> None:
             print(f"  {error}")
 
     scheduled_requested = args.calendar_source != "none"
-    breaking_requested = args.breaking_source != "none"
+    breaking_requested = args.breaking_source in {"gdelt", "alpha_vantage", "both"}
     if scheduled_requested and not scheduled_events:
         print("WARNING:SCHEDULED_LAYER_ZERO")
     if breaking_requested and not breaking_events:
@@ -355,13 +396,6 @@ def main() -> None:
 
     print(f"OUTPUT={args.output.resolve()}")
     print("OUTPUT_NONEMPTY=True")
-
-    if args.gdelt_daily_context_output is not None:
-        _build_macro_context(
-            start,
-            end,
-            output=args.gdelt_daily_context_output,
-        )
 
 
 if __name__ == "__main__":

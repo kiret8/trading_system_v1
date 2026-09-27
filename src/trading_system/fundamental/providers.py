@@ -223,7 +223,7 @@ def fetch_financecalendar_events(
                 event_type=event_type,
                 impact=impact,
                 scheduled=True,
-                importance_stars=stars,
+                importance_stars=({"high": 3, "medium": 2, "low": 1}.get(impact)),
                 usd_relevance=float(
                     min(
                         1.0,
@@ -407,8 +407,11 @@ def _gdelt_asset_context(
 
 # Currencies and impacts requested from the Forex Factory cache.  The upstream
 # package normalizes currencies to upper case and impacts to lower case.
-FOREXFACTORY_CURRENCIES = ["USD"]
-FOREXFACTORY_IMPACTS = ["high"]
+# Major currencies relevant to XAUUSD/USD macro transmission. The calendar layer
+# keeps all impact levels for soft context; news_lock/high-impact exit logic still
+# acts only on impact="high".
+FOREXFACTORY_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "CNY"]
+FOREXFACTORY_IMPACTS = ["high", "medium", "low"]
 # Mirrors forexfactory._cache.DEFAULT_CACHE_DIR / CACHE_DIR_ENV through the
 # package's documented public surface (env override honoured).
 FOREXFACTORY_DEFAULT_CACHE_DIR = Path.home() / ".cache" / "forexfactory"
@@ -566,10 +569,10 @@ def fetch_forexfactory_calendar_range(
         currency = str(row.get("currency") or "").upper().strip()
         title = str(row.get("title") or "").strip()
         impact = str(row.get("impact") or "low").lower().strip()
-        # The scheduled trading-calendar layer is intentionally restricted to
-        # USD 3-star events. ForexFactory is already queried with these filters,
-        # but enforce the invariant again after loading cached data.
-        if impact != "high" or currency != "USD" or not title:
+        # Keep major-currency calendar events for soft macro context. The
+        # execution gate elsewhere still treats only high-impact scheduled
+        # events as blocking/force-close events.
+        if currency not in FOREXFACTORY_CURRENCIES or impact not in FOREXFACTORY_IMPACTS or not title:
             continue
         # Scheduled trading layer is reserved for actual macro-economic
         # releases; speeches and other no-data calendar rows are excluded.

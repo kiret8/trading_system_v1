@@ -80,6 +80,8 @@ def test_builder_separates_scheduled_and_breaking_layers(tmp_path, monkeypatch):
             "2025-01-06",
             "--output",
             str(output),
+            "--breaking-source",
+            "gdelt",
         ],
     )
 

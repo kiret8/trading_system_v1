@@ -52,6 +52,31 @@ def _event_id(source: str, title: str, timestamp: datetime) -> str:
     return hashlib.sha256(raw).hexdigest()[:20]
 
 
+def _nullable_float(value: object) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if pd.notna(result) else None
+
+
+def infer_usd_gold_bias_from_calendar_flag(flag: object) -> tuple[str, str]:
+    """Map Forex Factory's release surprise flag to USD/Gold direction.
+
+    Forex Factory documents actualBetterWorse as 1=better, 2=worse, 0/null=neutral.
+    This is used only after the scheduled release timestamp is known.
+    """
+    try:
+        value = int(flag)
+    except (TypeError, ValueError):
+        return "neutral", "neutral"
+    if value == 1:
+        return "bullish", "bearish"
+    if value == 2:
+        return "bearish", "bullish"
+    return "neutral", "neutral"
+
+
 def fetch_alpha_vantage_news(*, api_key: str, limit: int = 100, time_from: str | None = None, time_to: str | None = None) -> list[NewsEvent]:
     params = {
         "function": "NEWS_SENTIMENT",
@@ -482,6 +507,12 @@ def fetch_forexfactory_calendar_range(
 
         stars = 3
         cls = classify_text(f"{title} {currency}", "")
+        calendar_usd_bias, calendar_gold_bias = infer_usd_gold_bias_from_calendar_flag(
+            row.get("actualBetterWorse")
+        )
+        actual = _nullable_float(row.get("actual"))
+        forecast = _nullable_float(row.get("forecast"))
+        previous = _nullable_float(row.get("previous"))
 
         events.append(
             NewsEvent(
@@ -506,9 +537,12 @@ def fetch_forexfactory_calendar_range(
                         ),
                     )
                 ),
-                gold_bias=cls.gold_bias,
-                usd_bias=cls.usd_bias,
+                gold_bias=calendar_gold_bias if calendar_gold_bias != "neutral" else cls.gold_bias,
+                usd_bias=calendar_usd_bias if calendar_usd_bias != "neutral" else cls.usd_bias,
                 confidence=float(max(cls.confidence, 0.75 if stars == 3 else 0.55)),
+                actual=actual,
+                forecast=forecast,
+                previous=previous,
                 topics=tuple(
                     sorted(set(cls.topics) | {f"currency_{currency.lower()}"})
                 ),

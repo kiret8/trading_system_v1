@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -1034,26 +1035,15 @@ def _gdelt_download(url: str, cache_path: Path | None, *, timeout: int) -> bytes
     return payload
 
 
-def fetch_gdelt_breaking_events_day(
+
+def _fetch_gdelt_intraday_frame_day(
     day: date,
     *,
-    min_sources: int = 2,
-    min_articles: int = 2,
     timeout: int = 60,
     max_workers: int = 6,
     cache_dir: Path | None = None,
-    diagnostics: dict[str, object] | None = None,
-) -> list[NewsEvent]:
-    """Return the day's causal unscheduled high-severity geopolitical events.
-
-    Uses the GDELT 2.0 15-minute intraday exports for ``day`` (96 files, one per
-    15-minute slot) so every event keeps its real DATEADDED intraday availability
-    timestamp; the date-only daily export is never used to invent a publication
-    time.  Downloaded payloads are cached on disk under ``cache_dir`` (default
-    ``data/raw/gdelt/intraday``, overridable with the ``GDELT_CACHE_DIR`` env
-    var) so re-runs and diagnostics do not re-download the archive.
-    """
-    diag: dict[str, object] = diagnostics if diagnostics is not None else {}
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Load and combine the day's 96 causal GDELT 15-minute exports."""
     slots = gdelt_intraday_slot_times(day)
     resolved_cache = gdelt_cache_dir() if cache_dir is None else cache_dir
 
@@ -1084,10 +1074,12 @@ def fetch_gdelt_breaking_events_day(
             else:
                 frames.append(frame)
 
-    diag["slots_requested"] = len(slots)
-    diag["slots_loaded"] = len(frames)
-    diag["slots_failed"] = len(failures)
-    diag["failed_slots"] = tuple(failures[:5])
+    diagnostics: dict[str, object] = {
+        "slots_requested": len(slots),
+        "slots_loaded": len(frames),
+        "slots_failed": len(failures),
+        "failed_slots": tuple(failures[:5]),
+    }
     if not frames:
         raise RuntimeError(
             f"GDELT intraday ingestion failed for {day.isoformat()}: 0 of "
@@ -1095,16 +1087,44 @@ def fetch_gdelt_breaking_events_day(
             f"(first failures: {failures[:3]})"
         )
 
-    if len(frames) > 1:
-        combined = pd.concat(frames, ignore_index=True)
-    else:
-        combined = frames[0].reset_index(drop=True)
-    diag["raw_rows"] = len(combined)
+    combined = (
+        pd.concat(frames, ignore_index=True)
+        if len(frames) > 1
+        else frames[0].reset_index(drop=True)
+    )
+    diagnostics["raw_rows"] = len(combined)
+    return combined, diagnostics
+
+
+def fetch_gdelt_breaking_events_day(
+    day: date,
+    *,
+    min_sources: int = 2,
+    min_articles: int = 2,
+    timeout: int = 60,
+    max_workers: int = 6,
+    cache_dir: Path | None = None,
+    diagnostics: dict[str, object] | None = None,
+) -> list[NewsEvent]:
+    """Return the day's causal unscheduled high-severity geopolitical events.
+
+    Uses the GDELT 2.0 15-minute intraday exports for day (96 files, one per
+    15-minute slot) so every event keeps its real DATEADDED intraday availability
+    timestamp; the date-only daily export is never used to invent a publication
+    time. Downloaded payloads are cached on disk.
+    """
+    diag: dict[str, object] = diagnostics if diagnostics is not None else {}
+    combined, intraday_diag = _fetch_gdelt_intraday_frame_day(
+        day,
+        timeout=timeout,
+        max_workers=max_workers,
+        cache_dir=cache_dir,
+    )
+    diag.update(intraday_diag)
     candidates = gdelt_candidate_rows(
         combined, min_sources=min_sources, min_articles=min_articles, diagnostics=diag
     )
     return gdelt_breaking_events_from_candidates(candidates, diagnostics=diag)
-
 
 def gdelt_candidate_rows(
     frame: pd.DataFrame,
@@ -1272,6 +1292,7 @@ class GdeltDailyContext:
     usd_bias: str = "neutral"
     confidence: float = 0.0
     causal: bool = False
+    source_kind: str = "daily_export"
 
     @property
     def available_at(self) -> datetime:
@@ -1308,6 +1329,7 @@ class GdeltDailyContext:
             "dateadded_width": self.dateadded_width,
             "dateadded_intraday": self.dateadded_intraday,
             "causal": self.causal,
+            "source_kind": self.source_kind,
             "availability_lag_hours": 24,
             "note": (
                 "GDELT daily export DATEADDED is date-only. The context becomes "
@@ -1317,29 +1339,14 @@ class GdeltDailyContext:
         }
 
 
-def fetch_gdelt_daily_context(
-    day: date,
-    *,
-    timeout: int = 60,
-    cache_dir: Path | None = None,
-) -> GdeltDailyContext:
-    """Fetch date-level geopolitical context from the GDELT daily export.
 
-    The daily export stores a date-only DATEADDED, so it cannot prove *when* an
-    event became available during that day. The returned context therefore keeps
-    ``causal=False`` for the raw source artifact, while exposing ``available_at`` as
-    the next UTC midnight: only then may the historical replay consume this context.
-    It must never feed news locks or forced exits.
-    """
-    resolved_cache = gdelt_cache_dir() if cache_dir is None else cache_dir
-    if resolved_cache is None:
-        cache_path = None
-    else:
-        cache_path = resolved_cache / f"{day:%Y%m%d}.export.CSV.zip"
-    payload = _gdelt_download(
-        GDELT_DAILY_EXPORT_URL.format(day=day), cache_path, timeout=timeout
-    )
-    frame, _ = read_gdelt_export_frame(payload)
+def _gdelt_daily_context_from_frame(
+    day: date,
+    frame: pd.DataFrame,
+    *,
+    source_kind: str,
+) -> GdeltDailyContext:
+    """Build date-level descriptive context from one GDELT daily-equivalent frame."""
     candidates = gdelt_candidate_rows(frame)
     roots = frame["EventRootCode"].map(_gdelt_root_code)
     top_roots = tuple(
@@ -1419,5 +1426,48 @@ def fetch_gdelt_daily_context(
         ),
         confidence=float(confidence),
         causal=False,
+        source_kind=source_kind,
     )
 
+
+def fetch_gdelt_daily_context(
+    day: date,
+    *,
+    timeout: int = 60,
+    cache_dir: Path | None = None,
+    max_workers: int = 6,
+) -> GdeltDailyContext:
+    """Fetch daily GDELT context; use intraday archives when the daily archive is missing.
+
+    A 404 from the native daily export triggers aggregation of the same day's
+    96 causal intraday exports. The output remains descriptive only: causal=False
+    and available_at remains the next UTC midnight, so it never drives news locks
+    or forced exits.
+    """
+    resolved_cache = gdelt_cache_dir() if cache_dir is None else cache_dir
+    cache_path = (
+        None
+        if resolved_cache is None
+        else resolved_cache / f"{day:%Y%m%d}.export.CSV.zip"
+    )
+
+    try:
+        payload = _gdelt_download(
+            GDELT_DAILY_EXPORT_URL.format(day=day), cache_path, timeout=timeout
+        )
+        frame, _ = read_gdelt_export_frame(payload)
+        return _gdelt_daily_context_from_frame(
+            day, frame, source_kind="daily_export"
+        )
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+        frame, _ = _fetch_gdelt_intraday_frame_day(
+            day,
+            timeout=timeout,
+            max_workers=max_workers,
+            cache_dir=resolved_cache,
+        )
+        return _gdelt_daily_context_from_frame(
+            day, frame, source_kind="intraday_fallback"
+        )

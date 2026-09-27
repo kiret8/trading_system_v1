@@ -1,5 +1,6 @@
 from datetime import date, datetime, timezone
 from io import BytesIO
+from urllib.error import HTTPError
 import zipfile
 
 import pandas as pd
@@ -8,6 +9,7 @@ import pytest
 from trading_system.fundamental.providers import (
     GDELT_EXPORT_COLUMNS_58,
     GDELT_EXPORT_COLUMNS_61,
+    fetch_gdelt_daily_context,
     gdelt_breaking_events_from_candidates,
     gdelt_candidate_rows,
     month_keys,
@@ -170,3 +172,43 @@ def test_gdelt_daily_context_has_next_day_causal_availability():
     assert context.available_at == datetime(2025, 1, 7, 0, 0, tzinfo=timezone.utc)
     assert context.candidate_ratio == 0.1
     assert context.to_dict()["availability_lag_hours"] == 24
+
+
+def test_gdelt_daily_context_falls_back_to_intraday_on_404(monkeypatch):
+    import trading_system.fundamental.providers as providers
+
+    intraday_frame, _ = read_gdelt_export_frame(
+        _zip_payload(
+            GDELT_EXPORT_COLUMNS_61,
+            event_id="fallback-1",
+            dateadded="20250614123000",
+        )
+    )
+
+    def missing_daily(*args, **kwargs):
+        raise HTTPError(
+            url="https://example.test/20250614.export.CSV.zip",
+            code=404,
+            msg="Not Found",
+            hdrs=None,
+            fp=None,
+        )
+
+    monkeypatch.setattr(providers, "_gdelt_download", missing_daily)
+    monkeypatch.setattr(
+        providers,
+        "_fetch_gdelt_intraday_frame_day",
+        lambda day, **kwargs: (
+            intraday_frame,
+            {"slots_requested": 96, "slots_loaded": 96, "slots_failed": 0},
+        ),
+    )
+
+    context = fetch_gdelt_daily_context(date(2025, 6, 14), max_workers=6)
+
+    assert context.source_kind == "intraday_fallback"
+    assert context.causal is False
+    assert context.available_at == datetime(2025, 6, 15, 0, 0, tzinfo=timezone.utc)
+    assert context.dateadded_intraday is True
+    assert context.raw_rows == 1
+    assert context.candidate_rows == 1

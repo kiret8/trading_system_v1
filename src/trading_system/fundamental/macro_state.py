@@ -127,13 +127,18 @@ def build_macro_state(events: pd.DataFrame, now: datetime | pd.Timestamp, lookba
     else:
         conflict = False
 
+    evidence_coverage = min(1.0, (gold_den + usd_den) / 5.0)
+    directional_strength = min(1.0, (abs(gold_score) + abs(usd_score)) / 2.0)
+    evidence_density = min(1.0, math.log1p(len(x)) / math.log1p(20))
     confidence = min(
         1.0,
-        0.20
-        + 0.20 * min(1.0, gold_den / 6.0)
-        + 0.15 * min(1.0, usd_den / 4.0)
-        + 0.10 * math.log1p(len(x)),
+        0.15
+        + 0.50 * evidence_coverage
+        + 0.25 * directional_strength
+        + 0.10 * evidence_density,
     )
+    if conflict:
+        confidence *= 0.70
 
     return MacroState(
         timestamp=now,

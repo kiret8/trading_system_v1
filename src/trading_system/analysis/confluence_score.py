@@ -110,7 +110,7 @@ def _family_fundamental(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         out += gold_bias.eq("bullish").astype(float) * 20
         out -= gold_bias.eq("bearish").astype(float) * 20
         out += (conf - 0.5).clip(-0.5, 0.5) * 20
-        out.loc[conflict] = 50.0
+        out.loc[conflict] = 50.0  # conflicting fundamentals remain neutral, not blocked
         available = True
     return out.clip(0, 100), available
 
@@ -141,9 +141,11 @@ def score_frame(df: pd.DataFrame, threshold: float = THRESHOLD) -> pd.DataFrame:
     x["fundamental_available"] = fundamental_available
 
     complete = _bool(x.get("is_complete"), x.index, default=False)
-    conflict = _bool(x.get("macro_conflict"), x.index)
-    x["hard_block"] = ~complete | conflict
-    x["hard_block_reason"] = np.where(~complete, "incomplete_bar", np.where(conflict, "macro_conflict", ""))
+    # Macro conflict is a soft fundamental condition. It must never hard-block
+    # an otherwise valid SMC setup. Scheduled high-impact news is handled
+    # separately through news_lock.
+    x["hard_block"] = ~complete
+    x["hard_block_reason"] = np.where(~complete, "incomplete_bar", "")
 
     x["confluence_score"] = (50.0 + 2.0 * (x["confluence_score_raw"] - 50.0)).clip(0, 100)
     valid_score = x["confluence_score"] >= threshold

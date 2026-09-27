@@ -151,3 +151,22 @@ def test_month_keys_cover_each_touched_month():
         "2025-01",
         "2025-02",
     ]
+
+
+
+def test_gdelt_daily_context_has_next_day_causal_availability():
+    from trading_system.fundamental.providers import GdeltDailyContext
+
+    context = GdeltDailyContext(
+        day=date(2025, 1, 6),
+        raw_rows=100,
+        candidate_rows=10,
+        top_roots=(("19", 10),),
+        max_num_sources=5,
+        max_num_articles=10,
+        dateadded_width=8,
+        dateadded_intraday=False,
+    )
+    assert context.available_at == datetime(2025, 1, 7, 0, 0, tzinfo=timezone.utc)
+    assert context.candidate_ratio == 0.1
+    assert context.to_dict()["availability_lag_hours"] == 24

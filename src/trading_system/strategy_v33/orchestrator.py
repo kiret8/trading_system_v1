@@ -410,7 +410,7 @@ class StrategyOrchestratorV33:
             plans.append(TradePlanV33(sid,"david_paul_reverse_divergence",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="divergence_pivot_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":f"D1|H4|H1->{str(o.setup_tf)}->M15->M5","entry_confirmation":"short_term_swing_or_4bar_fractal"}))
         return lifecycles, plans
 
-    def run(self, *, frames, features=None, fundamental_events=None, smc_entry_model="fvg_origin", smc_stop_buffer_price=0.25, smc_min_tp1_r=1.0, smc_tp1_fraction=0.60, smc_tp2_fraction=0.25, smc_tp3_fraction=0.15):
+    def run(self, *, frames, features=None, fundamental_events=None, daily_context=None, smc_entry_model="fvg_origin", smc_stop_buffer_price=0.25, smc_min_tp1_r=1.0, smc_tp1_fraction=0.60, smc_tp2_fraction=0.25, smc_tp3_fraction=0.15):
         features=features or {}
         self._bar_cache.clear(); self._signal_cache.clear()
         required={"D1","H4","H1","M15","M5"}
@@ -453,7 +453,11 @@ class StrategyOrchestratorV33:
             # is retained for later analysis rather than silently becoming a new blocker.
             snapshots = []
             for ts0 in tp["entry_time"]:
-                snap = snapshot_at(news_events, pd.Timestamp(ts0))
+                snap = snapshot_at(
+                    news_events,
+                    pd.Timestamp(ts0),
+                    daily_context=daily_context,
+                )
                 snapshots.append({
                     "fundamental_available": snap.available,
                     "gold_bias": snap.gold_bias,

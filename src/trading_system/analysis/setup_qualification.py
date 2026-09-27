@@ -6,6 +6,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_system.analysis.confluence_score import _family_fundamental
+from trading_system.fundamental.replay import snapshot_at
+
 TARGET_TIMEFRAMES = ("M15", "M5")
 QUALIFICATION_THRESHOLD = 75.0
 
@@ -180,6 +183,83 @@ def _load(path: Path) -> pd.DataFrame:
     return x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
 
 
+def _enrich_fundamental_context(scoring: pd.DataFrame, processed_dir: Path) -> pd.DataFrame:
+    """Attach causal historical fundamental context only to plausible setup rows.
+
+    Fundamental context is soft: it changes the confluence score and diagnostics,
+    while only scheduled high-impact news_lock can block setup reading.
+    """
+    events_path = processed_dir / "fundamental" / "news_events.parquet"
+    daily_path = processed_dir / "fundamental" / "gdelt_daily_context.parquet"
+    if not events_path.exists() and not daily_path.exists():
+        return scoring
+
+    events = pd.read_parquet(events_path) if events_path.exists() else pd.DataFrame()
+    daily = pd.read_parquet(daily_path) if daily_path.exists() else pd.DataFrame()
+    if events.empty and daily.empty:
+        return scoring
+
+    x = scoring.copy()
+    # Only evaluate fundamentals where the existing SMC/price-action evidence
+    # can actually produce a setup candidate. This keeps the replay causal and
+    # avoids calculating snapshots for every historical bar.
+    mtf = _str(x, "mtf_context_state", "unknown")
+    direction = _str(x, "direction_bias", "neutral")
+    structure = _str(x, "structure_direction", "unknown")
+    zone = _zone_type(x)
+    zone_near = _bool(x, "location_near_zone", False)
+    zone_bull = zone.eq("demand") | _bool(x, "retest_demand", False)
+    zone_bear = zone.eq("supply") | _bool(x, "retest_supply", False)
+    trigger_bull = _bool(x, "price_action_bullish", False) | _str(x, "smc_latest_direction", "unknown").eq("bullish")
+    trigger_bear = _bool(x, "price_action_bearish", False) | _str(x, "smc_latest_direction", "unknown").eq("bearish")
+    cont_long = mtf.eq("bullish") & (direction.eq("bullish") | structure.eq("bullish")) & zone_bull & trigger_bull
+    cont_short = mtf.eq("bearish") & (direction.eq("bearish") | structure.eq("bearish")) & zone_bear & trigger_bear
+    rev_long = _bool(x, "divergence_bullish", False) & zone_bull & (structure.eq("bullish") | _bool(x, "structure_bullish", False))
+    rev_short = _bool(x, "divergence_bearish", False) & zone_bear & (structure.eq("bearish") | _bool(x, "structure_bearish", False))
+    candidate = cont_long | cont_short | rev_long | rev_short
+
+    snapshots = {}
+    for ts in x.loc[candidate, "timestamp"]:
+        snap = snapshot_at(events, ts, daily_context=daily)
+        snapshots[pd.Timestamp(ts)] = snap
+
+    if not snapshots:
+        return x
+
+    for col in ("gold_bias", "usd_bias", "geopolitical_risk", "inflation_pressure",
+                "monetary_policy_bias", "energy_pressure", "macro_confidence",
+                "macro_conflict", "active_high_impact_events", "news_lock",
+                "news_lock_reason", "fundamental_available"):
+        if col not in x.columns:
+            x[col] = pd.NA
+
+    for idx in x.index[candidate]:
+        snap = snapshots[pd.Timestamp(x.at[idx, "timestamp"])]
+        x.at[idx, "gold_bias"] = snap.gold_bias
+        x.at[idx, "usd_bias"] = snap.usd_bias
+        x.at[idx, "geopolitical_risk"] = snap.geopolitical_risk
+        x.at[idx, "inflation_pressure"] = snap.inflation_pressure
+        x.at[idx, "monetary_policy_bias"] = snap.monetary_policy_bias
+        x.at[idx, "energy_pressure"] = snap.energy_pressure
+        x.at[idx, "macro_confidence"] = snap.macro_confidence
+        x.at[idx, "macro_conflict"] = snap.macro_conflict
+        x.at[idx, "active_high_impact_events"] = snap.active_high_impact_events
+        x.at[idx, "news_lock"] = snap.news_lock_active
+        x.at[idx, "news_lock_reason"] = snap.news_lock_reason
+        x.at[idx, "fundamental_available"] = snap.available
+
+    candidate_frame = x.loc[candidate].copy()
+    fundamental_score, _ = _family_fundamental(candidate_frame)
+    x.loc[candidate, "score_fundamental"] = fundamental_score.to_numpy()
+    # Existing confluence score already contains a neutral fundamental family
+    # at 50. Replace that neutral contribution with the historical snapshot.
+    x.loc[candidate, "confluence_score"] = (
+        x.loc[candidate, "confluence_score"]
+        + 0.2 * (fundamental_score.to_numpy() - 50.0)
+    ).clip(0, 100)
+    return x
+
+
 def build_setup_inputs(processed_dir: Path, tf: str) -> pd.DataFrame:
     scoring = _load(processed_dir / "scoring" / f"XAUUSD_{tf}_scoring.parquet")
     mtf_path = processed_dir / "mtf_context" / f"XAUUSD_{tf}_mtf_context.parquet"
@@ -196,7 +276,7 @@ def build_setup_inputs(processed_dir: Path, tf: str) -> pd.DataFrame:
             cols = [c for c in extra.columns if c != "timestamp" and c not in scoring.columns]
             if cols:
                 scoring = pd.merge_asof(scoring.sort_values("timestamp"), extra[["timestamp", *cols]].sort_values("timestamp"), on="timestamp", direction="backward")
-    return scoring
+    return _enrich_fundamental_context(scoring, processed_dir)
 
 
 def main() -> None:

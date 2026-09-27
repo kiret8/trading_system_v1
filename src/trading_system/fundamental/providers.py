@@ -579,7 +579,7 @@ def fetch_forexfactory_calendar_range(
         if "hasDataValues" in row and not bool(row.get("hasDataValues")):
             continue
 
-        stars = 3
+        stars = {"high": 3, "medium": 2, "low": 1}[impact]
         cls = classify_text(f"{title} {currency}", "")
         calendar_usd_bias, calendar_gold_bias = infer_usd_gold_bias_from_calendar_flag(
             row.get("actualBetterWorse")

@@ -62,6 +62,66 @@ def prepare_news_events(events: pd.DataFrame | None) -> pd.DataFrame:
     return x.dropna(subset=["published_at"]).sort_values("published_at").reset_index(drop=True)
 
 
+def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
+    """Normalize GDELT daily context to causal availability rows.
+
+    The source file is date-level and non-causal. Each daily row is therefore
+    usable only from its next UTC midnight, exposed here as published_at for
+    replay purposes. This synthetic timestamp is an information-availability
+    boundary, not an article publication timestamp.
+    """
+    if events is None or events.empty:
+        return pd.DataFrame()
+    x = events.copy()
+    if "available_at" in x.columns:
+        x["published_at"] = pd.to_datetime(x["available_at"], utc=True, errors="coerce")
+    elif "day" in x.columns:
+        days = pd.to_datetime(x["day"], errors="coerce")
+        x["published_at"] = days.dt.tz_localize("UTC") + pd.Timedelta(days=1)
+    else:
+        return pd.DataFrame()
+
+    defaults = {
+        "event_at": pd.NaT,
+        "impact": "medium",
+        "scheduled": False,
+        "importance_stars": pd.NA,
+        "gold_bias": "neutral",
+        "usd_bias": "neutral",
+        "gold_relevance": 0.0,
+        "usd_relevance": 0.0,
+        "confidence": 0.0,
+        "topics": [["geopolitics", "gdelt_daily_context"]],
+        "source": "GDELT_DAILY_CONTEXT",
+        "title": "GDELT daily geopolitical context",
+    }
+    for col, default in defaults.items():
+        if col not in x.columns:
+            x[col] = default
+
+    def topic_value(value):
+        if isinstance(value, (list, tuple, set)):
+            return list(value)
+        text = str(value).strip()
+        if not text or text.lower() in {"none", "nan", "<na>"}:
+            return ["geopolitics", "gdelt_daily_context"]
+        return [part for part in text.split(";") if part] or ["geopolitics", "gdelt_daily_context"]
+
+    x["topics"] = x["topics"].map(topic_value)
+    x["event_at"] = pd.to_datetime(x["event_at"], utc=True, errors="coerce")
+    x["scheduled"] = False
+    x["impact"] = x["impact"].astype(str).str.lower().replace({"nan": "medium", "none": "medium"})
+    x["source"] = x["source"].astype(str)
+    x["title"] = x["title"].astype(str)
+    return x.dropna(subset=["published_at"]).sort_values("published_at").reset_index(drop=True)
+
+
+def _daily_context_events_at(events: pd.DataFrame | None, now: pd.Timestamp) -> pd.DataFrame:
+    x = prepare_daily_context(events)
+    if x.empty:
+        return x
+    return x[x["published_at"] <= now].copy()
+
 def news_lock_at(
     events: pd.DataFrame,
     now: pd.Timestamp,
@@ -115,6 +175,7 @@ def snapshot_at(
     lookback_hours: int = 72,
     pre_minutes: int = 15,
     post_minutes: int = 15,
+    daily_context: pd.DataFrame | None = None,
 ) -> FundamentalSnapshot:
     x = prepare_news_events(events)
     now = pd.Timestamp(now)
@@ -122,6 +183,14 @@ def snapshot_at(
         now = now.tz_localize("UTC")
     else:
         now = now.tz_convert("UTC")
+
+    daily_available = _daily_context_events_at(daily_context, now)
+    if not daily_available.empty:
+        daily_available["event_at"] = pd.NaT
+        daily_available["scheduled"] = False
+        x = pd.concat([x, daily_available], ignore_index=True, sort=False)
+        x = x.sort_values("published_at").reset_index(drop=True)
+
     if x.empty:
         return FundamentalSnapshot(
             timestamp=now,

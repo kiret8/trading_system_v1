@@ -106,9 +106,16 @@ def _family_fundamental(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     if "macro_confidence" in df.columns:
         conf = _num(df["macro_confidence"])
         gold_bias = df.get("gold_bias", pd.Series(index=df.index, dtype=object))
+        direction = df.get("direction_bias", pd.Series("neutral", index=df.index, dtype=object))
         conflict = _bool(df.get("macro_conflict"), df.index)
-        out += gold_bias.eq("bullish").astype(float) * 20
-        out -= gold_bias.eq("bearish").astype(float) * 20
+        # Fundamentals are directional context: supportive macro evidence raises
+        # the family score, opposing evidence lowers it. Conflict remains neutral.
+        long_support = direction.eq("bullish") & gold_bias.eq("bullish")
+        short_support = direction.eq("bearish") & gold_bias.eq("bearish")
+        long_conflict = direction.eq("bullish") & gold_bias.eq("bearish")
+        short_conflict = direction.eq("bearish") & gold_bias.eq("bullish")
+        out += (long_support | short_support).astype(float) * 20
+        out -= (long_conflict | short_conflict).astype(float) * 20
         out += (conf - 0.5).clip(-0.5, 0.5) * 20
         out.loc[conflict] = 50.0  # conflicting fundamentals remain neutral, not blocked
         available = True

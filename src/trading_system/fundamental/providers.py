@@ -463,7 +463,7 @@ def fetch_forexfactory_calendar_range(
         impacts=list(FOREXFACTORY_IMPACTS),
         start=f"{start:%Y-%m}",
         end=f"{end:%Y-%m}",
-        include_no_data=True,
+        include_no_data=False,
         auto_fetch=True,
     )
     frame = pd.read_parquet(path)
@@ -503,6 +503,10 @@ def fetch_forexfactory_calendar_range(
         # USD 3-star events. ForexFactory is already queried with these filters,
         # but enforce the invariant again after loading cached data.
         if impact != "high" or currency != "USD" or not title:
+            continue
+        # Scheduled trading layer is reserved for actual macro-economic
+        # releases; speeches and other no-data calendar rows are excluded.
+        if "hasDataValues" in row and not bool(row.get("hasDataValues")):
             continue
 
         stars = 3

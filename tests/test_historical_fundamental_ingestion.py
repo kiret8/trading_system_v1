@@ -110,6 +110,41 @@ def test_gdelt_daily_date_only_never_becomes_midnight_timestamp():
         gdelt_breaking_events_from_candidates(candidates)
 
 
+def test_gdelt_relevance_differentiates_local_and_major_geopolitical_context():
+    candidates = pd.DataFrame([
+        {
+            "GlobalEventID": "local",
+            "EventRootCode": "18",
+            "NumSources": 8,
+            "NumArticles": 20,
+            "DATEADDED": "20250106120000",
+            "SOURCEURL": "https://example.test/local",
+            "Actor1Name": "MILITARY",
+            "Actor1Code": "",
+            "Actor2Name": "MILITANT",
+            "Actor2Code": "",
+        },
+        {
+            "GlobalEventID": "major",
+            "EventRootCode": "19",
+            "NumSources": 8,
+            "NumArticles": 20,
+            "DATEADDED": "20250106121500",
+            "SOURCEURL": "https://example.test/major",
+            "Actor1Name": "IRAN",
+            "Actor1Code": "",
+            "Actor2Name": "UNITED STATES",
+            "Actor2Code": "",
+        },
+    ])
+    events = gdelt_breaking_events_from_candidates(candidates)
+    assert len(events) == 2
+    local, major = events
+    assert major.gold_relevance > local.gold_relevance
+    assert major.usd_relevance > local.usd_relevance
+    assert major.topics != local.topics
+
+
 def test_month_keys_cover_each_touched_month():
     assert month_keys(date(2024, 12, 5), date(2025, 2, 3)) == [
         "2024-12",

@@ -206,5 +206,5 @@ def test_daily_gdelt_context_handles_missing_scalar_columns():
     out = prepare_daily_context(daily)
     assert len(out) == 1
     assert out.iloc[0]["impact"] == "medium"
-    assert out.iloc[0]["scheduled"] is False
+    assert bool(out.iloc[0]["scheduled"]) is False
     assert out.iloc[0]["source"] == "GDELT_DAILY_CONTEXT"

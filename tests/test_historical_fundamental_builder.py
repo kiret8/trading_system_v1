@@ -194,3 +194,70 @@ def test_builder_writes_non_causal_gdelt_daily_context(tmp_path, monkeypatch):
     assert len(context) == 1
     assert bool(context.iloc[0]["causal"]) is False
     assert context.iloc[0]["dateadded_width"] == 8
+
+
+def test_builder_daily_context_mode_avoids_intraday_gdelt_requests(tmp_path, monkeypatch):
+    context_output = tmp_path / "gdelt_daily_context.parquet"
+    events_output = tmp_path / "news_events.parquet"
+
+    def fail_intraday(*args, **kwargs):
+        raise AssertionError("daily-context mode must not request 15-minute GDELT exports")
+
+    monkeypatch.setattr(builder, "fetch_gdelt_breaking_events_day", fail_intraday)
+    monkeypatch.setattr(
+        builder,
+        "fetch_gdelt_daily_context",
+        lambda day: type(
+            "Context",
+            (),
+            {
+                "to_dict": lambda self: {
+                    "day": day.isoformat(),
+                    "raw_rows": 10,
+                    "candidate_rows": 1,
+                    "top_roots": "19=1",
+                    "max_num_sources": 3,
+                    "max_num_articles": 4,
+                    "dateadded_width": 8,
+                    "dateadded_intraday": False,
+                    "causal": False,
+                    "note": "date-level context only",
+                }
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        builder,
+        "fetch_forexfactory_calendar_range",
+        lambda start, end, auto_populate=False: [],
+    )
+    monkeypatch.setattr(
+        builder,
+        "ensure_forexfactory_calendar_months",
+        lambda start, end: {"missing": 0, "fetched": 0, "failed": 0},
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_historical_fundamental.py",
+            "--start",
+            "2025-01-06",
+            "--end",
+            "2025-01-07",
+            "--output",
+            str(events_output),
+            "--calendar-source",
+            "none",
+            "--breaking-source",
+            "gdelt_daily_context",
+            "--gdelt-daily-context-output",
+            str(context_output),
+        ],
+    )
+
+    builder.main()
+
+    context = pd.read_parquet(context_output)
+    assert len(context) == 2
+    assert not events_output.exists()

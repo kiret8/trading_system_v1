@@ -386,16 +386,24 @@ def main() -> None:
         print("WARNING:BREAKING_LAYER_ZERO")
 
     if frame.empty:
-        raise SystemExit(
-            "Historical fundamental build produced zero events across all requested "
-            "layers. No empty parquet was written."
+        context_only = (
+            args.breaking_source == "gdelt_daily_context"
+            and args.calendar_source == "none"
+            and args.gdelt_daily_context_output is not None
         )
+        if not context_only:
+            raise SystemExit(
+                "Historical fundamental build produced zero events across all requested "
+                "layers. No empty parquet was written."
+            )
+        print("OUTPUT=not_written_context_only")
+        print("OUTPUT_NONEMPTY=False")
+    else:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(args.output, index=False)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(args.output, index=False)
-
-    print(f"OUTPUT={args.output.resolve()}")
-    print("OUTPUT_NONEMPTY=True")
+        print(f"OUTPUT={args.output.resolve()}")
+        print("OUTPUT_NONEMPTY=True")
 
 
 if __name__ == "__main__":

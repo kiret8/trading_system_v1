@@ -181,6 +181,11 @@ def main() -> None:
         help="Optional parquet path for non-causal GDELT daily macro context.",
     )
     parser.add_argument("--request-sleep-seconds", type=float, default=1.0)
+    parser.add_argument(
+        "--forexfactory-force-refresh",
+        action="store_true",
+        help="Refresh requested ForexFactory months using current currency/impact filters.",
+    )
     args = parser.parse_args()
 
     if args.breaking_source == "gdelt_daily_context" and args.gdelt_daily_context_output is None:
@@ -207,7 +212,11 @@ def main() -> None:
 
     if args.calendar_source in {"forexfactory", "both"}:
         try:
-            population = ensure_forexfactory_calendar_months(start, end)
+            population = ensure_forexfactory_calendar_months(
+                start,
+                end,
+                force_refresh=args.forexfactory_force_refresh,
+            )
             print(
                 "FOREXFACTORY_POPULATE="
                 f"missing={population['missing']:,};"

@@ -13,6 +13,7 @@ from .david_paul_reverse import build_reverse_divergence_setups, find_confirmati
 from .smc_rules import generate_smc_setups
 from .context import context_snapshot, context_compatibility
 from ..fundamental.replay import prepare_news_events, setup_reading_allowed, snapshot_at
+from ..analysis.confluence_score import _family_fundamental
 
 
 class _BarIndex:
@@ -432,6 +433,58 @@ class StrategyOrchestratorV33:
             rank={stage:i for i,stage in enumerate(STAGES)}
             lf=lf.drop_duplicates(["setup_id","stage"],keep="last").assign(_stage_rank=lambda z:z["stage"].map(rank).fillna(-1)).sort_values(["origin_time","setup_id","_stage_rank"]).drop(columns="_stage_rank").reset_index(drop=True)
         if not tp.empty: tp=tp.drop_duplicates("setup_id",keep="last").sort_values("entry_time").reset_index(drop=True)
+
+        # Soft historical fundamental evaluation for SMC. Fundamentals never
+        # invalidate an SMC setup; they provide directional context/score.
+        if not tp.empty and not lf.empty and (fundamental_events is not None or daily_context is not None):
+            news_events = prepare_news_events(fundamental_events)
+            origin_map = (
+                lf.loc[lf["strategy"].eq("smc"), ["setup_id", "origin_time"]]
+                .drop_duplicates("setup_id", keep="last")
+                .set_index("setup_id")
+            )
+            f_rows = []
+            for sid, direction in zip(tp["setup_id"], tp["direction"]):
+                if sid not in origin_map.index:
+                    f_rows.append({})
+                    continue
+                origin = pd.Timestamp(origin_map.loc[sid, "origin_time"])
+                snap = snapshot_at(news_events, origin, daily_context=daily_context)
+                direction_bias = "bullish" if direction == "bullish" else "bearish" if direction == "bearish" else "neutral"
+                fdf = pd.DataFrame([{
+                    "timestamp": origin,
+                    "direction_bias": direction_bias,
+                    "macro_confidence": snap.macro_confidence,
+                    "gold_bias": snap.gold_bias,
+                    "macro_conflict": snap.macro_conflict,
+                }])
+                fscore, _ = _family_fundamental(fdf)
+                f_rows.append({
+                    "fundamental_score": float(fscore.iloc[0]),
+                    "fundamental_available": bool(snap.available),
+                    "gold_bias": snap.gold_bias,
+                    "usd_bias": snap.usd_bias,
+                    "geopolitical_risk": snap.geopolitical_risk,
+                    "inflation_pressure": snap.inflation_pressure,
+                    "monetary_policy_bias": snap.monetary_policy_bias,
+                    "energy_pressure": snap.energy_pressure,
+                    "macro_confidence": float(snap.macro_confidence),
+                    "macro_conflict": bool(snap.macro_conflict),
+                    "fundamental_alignment": (
+                        "supportive" if (
+                            (direction == "bullish" and snap.gold_bias == "bullish")
+                            or (direction == "bearish" and snap.gold_bias == "bearish")
+                        ) else
+                        "conflicting" if (
+                            (direction == "bullish" and snap.gold_bias == "bearish")
+                            or (direction == "bearish" and snap.gold_bias == "bullish")
+                        ) else "neutral"
+                    ),
+                })
+            if f_rows:
+                ff = pd.DataFrame(f_rows, index=tp.index)
+                for col in ff.columns:
+                    tp[col] = ff[col]
 
         # Universal V33.20+ session/news gate. Strategy-specific setup logic stays
         # unchanged, but no new setup or entry is allowed during the daily rollover,

@@ -190,3 +190,21 @@ def test_daily_gdelt_context_never_creates_news_lock():
     )
     assert snap.gold_bias == "bullish"
     assert snap.news_lock_active is False
+
+
+def test_daily_gdelt_context_handles_missing_scalar_columns():
+    from trading_system.fundamental.replay import prepare_daily_context
+
+    daily = pd.DataFrame([{
+        "day": "2025-01-06",
+        "available_at": "2025-01-07T00:00:00Z",
+        "gold_bias": "bullish",
+        "gold_relevance": 0.9,
+        "usd_relevance": 0.2,
+        "confidence": 0.8,
+    }])
+    out = prepare_daily_context(daily)
+    assert len(out) == 1
+    assert out.iloc[0]["impact"] == "medium"
+    assert out.iloc[0]["scheduled"] is False
+    assert out.iloc[0]["source"] == "GDELT_DAILY_CONTEXT"

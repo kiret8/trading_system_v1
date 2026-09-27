@@ -338,6 +338,72 @@ GDELT_GOLD_CRISIS_TERMS = {
 }
 
 
+def _gdelt_asset_context(
+    actor1: object,
+    actor2: object,
+    title: str,
+    classification,
+) -> tuple[float, float, str, str, set[str]]:
+    """Adjust GDELT classifier output using structured geopolitical actors/context."""
+    entity_text = f"{actor1 or ''} {actor2 or ''} {title}".upper()
+    usd_relevance = float(classification.usd_relevance)
+    gold_relevance = float(classification.gold_relevance)
+    gold_bias = classification.gold_bias
+    usd_bias = classification.usd_bias
+
+    us_actor = any(term in entity_text for term in GDELT_USD_ACTOR_TERMS)
+    major_gold_actor = any(
+        term in entity_text for term in GDELT_MAJOR_GOLD_ACTOR_TERMS
+    )
+    other_major_actor = any(
+        term in entity_text
+        for term in GDELT_MAJOR_GOLD_ACTOR_TERMS
+        if term not in GDELT_USD_ACTOR_TERMS
+    )
+    crisis_context = any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS)
+    usd_macro_context = any(
+        term in entity_text
+        for term in {
+            "SANCTION", "TARIFF", "DOLLAR", "TREASURY", "FEDERAL RESERVE",
+            "INTEREST RATE", "RATE HIKE", "RATE CUT", "YIELD",
+        }
+    )
+
+    if us_actor and other_major_actor:
+        usd_relevance = max(usd_relevance, 0.45)
+        if usd_bias == "neutral":
+            usd_bias = "bullish"
+    elif us_actor:
+        usd_relevance = max(usd_relevance, 0.20)
+        if usd_bias == "neutral" and crisis_context:
+            usd_bias = "bullish"
+    if usd_macro_context:
+        usd_relevance = max(usd_relevance, 0.60)
+
+    if major_gold_actor and crisis_context:
+        gold_relevance = max(gold_relevance, 0.70)
+    elif major_gold_actor:
+        gold_relevance = max(gold_relevance, 0.25)
+    elif crisis_context:
+        gold_relevance = max(gold_relevance, 0.30)
+
+    if crisis_context and gold_bias == "neutral":
+        gold_bias = "bullish"
+
+    topics = set(classification.topics) | {"geopolitics"}
+    if crisis_context:
+        topics.add("global_risk")
+    if us_actor:
+        topics.add("usd_relevant")
+    return (
+        float(min(1.0, usd_relevance)),
+        float(min(1.0, gold_relevance)),
+        gold_bias,
+        usd_bias,
+        topics,
+    )
+
+
 # Currencies and impacts requested from the Forex Factory cache.  The upstream
 # package normalizes currencies to upper case and impacts to lower case.
 FOREXFACTORY_CURRENCIES = ["USD"]
@@ -1147,50 +1213,13 @@ def gdelt_breaking_events_from_candidates(
             f"dateadded={_gdelt_clean_text(row.DATEADDED)}."
         )
         classification = classify_text(title, "")
-        entity_text = f"{actor1} {actor2} {title}".upper()
-
-        usd_relevance = float(classification.usd_relevance)
-        gold_relevance = float(classification.gold_relevance)
-
-        # GDELT event labels are intentionally sparse. Actor presence alone is
-        # weak evidence; stronger relevance requires a macro/geopolitical
-        # relationship or a crisis term. This keeps local incidents from being
-        # mistaken for major USD/Gold drivers.
-        us_actor = any(term in entity_text for term in GDELT_USD_ACTOR_TERMS)
-        major_gold_actor = any(term in entity_text for term in GDELT_MAJOR_GOLD_ACTOR_TERMS)
-        other_major_actor = any(
-            term in entity_text
-            for term in GDELT_MAJOR_GOLD_ACTOR_TERMS
-            if term not in GDELT_USD_ACTOR_TERMS
-        )
-        crisis_context = any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS)
-        usd_macro_context = any(
-            term in entity_text
-            for term in {
-                "SANCTION", "TARIFF", "DOLLAR", "TREASURY", "FEDERAL RESERVE",
-                "INTEREST RATE", "RATE HIKE", "RATE CUT", "YIELD",
-            }
-        )
-
-        if us_actor and other_major_actor:
-            usd_relevance = max(usd_relevance, 0.45)
-        elif us_actor:
-            usd_relevance = max(usd_relevance, 0.20)
-        if usd_macro_context:
-            usd_relevance = max(usd_relevance, 0.60)
-
-        if major_gold_actor and crisis_context:
-            gold_relevance = max(gold_relevance, 0.70)
-        elif major_gold_actor:
-            gold_relevance = max(gold_relevance, 0.25)
-        elif crisis_context:
-            gold_relevance = max(gold_relevance, 0.30)
-
-        topics = set(classification.topics) | {"geopolitics"}
-        if any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS):
-            topics.add("global_risk")
-        if any(term in entity_text for term in GDELT_USD_ACTOR_TERMS):
-            topics.add("usd_relevant")
+        (
+            usd_relevance,
+            gold_relevance,
+            gold_bias,
+            usd_bias,
+            topics,
+        ) = _gdelt_asset_context(actor1, actor2, title, classification)
 
         events.append(
             NewsEvent(
@@ -1205,8 +1234,8 @@ def gdelt_breaking_events_from_candidates(
                 importance_stars=None,
                 usd_relevance=float(min(1.0, usd_relevance)),
                 gold_relevance=float(min(1.0, gold_relevance)),
-                gold_bias=classification.gold_bias,
-                usd_bias=classification.usd_bias,
+                gold_bias=gold_bias,
+                usd_bias=usd_bias,
                 confidence=min(
                     0.98,
                     max(
@@ -1237,6 +1266,11 @@ class GdeltDailyContext:
     max_num_articles: int
     dateadded_width: int
     dateadded_intraday: bool
+    gold_relevance: float = 0.0
+    usd_relevance: float = 0.0
+    gold_bias: str = "neutral"
+    usd_bias: str = "neutral"
+    confidence: float = 0.0
     causal: bool = False
 
     @property
@@ -1263,6 +1297,11 @@ class GdeltDailyContext:
             "raw_rows": self.raw_rows,
             "candidate_rows": self.candidate_rows,
             "candidate_ratio": self.candidate_ratio,
+            "gold_relevance": self.gold_relevance,
+            "usd_relevance": self.usd_relevance,
+            "gold_bias": self.gold_bias,
+            "usd_bias": self.usd_bias,
+            "confidence": self.confidence,
             "top_roots": ";".join(f"{root}={count}" for root, count in self.top_roots),
             "max_num_sources": self.max_num_sources,
             "max_num_articles": self.max_num_articles,
@@ -1309,6 +1348,54 @@ def fetch_gdelt_daily_context(
     sources = pd.to_numeric(frame["NumSources"], errors="coerce").fillna(0)
     articles = pd.to_numeric(frame["NumArticles"], errors="coerce").fillna(0)
     dateadded_raw = _gdelt_clean_text(frame["DATEADDED"].iloc[0]) if len(frame) else ""
+
+    gold_den = 0.0
+    usd_den = 0.0
+    gold_signed = 0.0
+    usd_signed = 0.0
+    evidence = 0.0
+    for row in candidates.itertuples(index=False):
+        actor1 = row.Actor1Name or row.Actor1Code
+        actor2 = row.Actor2Name or row.Actor2Code
+        title = f"{actor1} {_gdelt_event_label(str(row.EventRootCode))} {actor2}".strip()
+        cls = classify_text(title, "")
+        usd_rel, gold_rel, gold_bias, usd_bias, _ = _gdelt_asset_context(
+            actor1, actor2, title, cls
+        )
+        impact_weight = {"high": 3.0, "medium": 1.5, "low": 0.5}.get(cls.impact, 0.5)
+        quality = cls.confidence * (
+            1.0
+            + 0.08 * min(10, int(row.NumSources))
+            + 0.03 * min(20, int(row.NumArticles))
+        )
+        weight = impact_weight * quality
+        gold_base = weight * gold_rel
+        usd_base = weight * usd_rel
+        gold_den += gold_base
+        usd_den += usd_base
+        if gold_bias == "bullish":
+            gold_signed += gold_base
+        elif gold_bias == "bearish":
+            gold_signed -= gold_base
+        if usd_bias == "bullish":
+            usd_signed += usd_base
+        elif usd_bias == "bearish":
+            usd_signed -= usd_base
+        evidence += weight
+
+    gold_score = gold_signed / max(gold_den, 1e-9)
+    usd_score = usd_signed / max(usd_den, 1e-9)
+    directional = (abs(gold_score) + abs(usd_score)) / 2.0
+    relevance_strength = min(1.0, (gold_den + usd_den) / 12.0)
+    evidence_strength = min(1.0, evidence / 12.0)
+    confidence = min(
+        1.0,
+        0.20
+        + 0.40 * relevance_strength
+        + 0.20 * directional
+        + 0.20 * evidence_strength,
+    )
+    dateadded_intraday = len(dateadded_raw) == 14
     return GdeltDailyContext(
         day=day,
         raw_rows=len(frame),
@@ -1317,6 +1404,20 @@ def fetch_gdelt_daily_context(
         max_num_sources=int(sources.max()) if len(sources) else 0,
         max_num_articles=int(articles.max()) if len(articles) else 0,
         dateadded_width=len(dateadded_raw),
-        dateadded_intraday=len(dateadded_raw) == 14,
+        dateadded_intraday=dateadded_intraday,
+        gold_relevance=float(min(1.0, gold_den / max(evidence, 1e-9))),
+        usd_relevance=float(min(1.0, usd_den / max(evidence, 1e-9))),
+        gold_bias=(
+            "bullish" if gold_score > 0.15 else
+            "bearish" if gold_score < -0.15 else
+            "neutral"
+        ),
+        usd_bias=(
+            "bullish" if usd_score > 0.15 else
+            "bearish" if usd_score < -0.15 else
+            "neutral"
+        ),
+        confidence=float(confidence),
+        causal=False,
     )
 

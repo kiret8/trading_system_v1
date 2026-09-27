@@ -91,7 +91,7 @@ def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
         "gold_relevance": 0.0,
         "usd_relevance": 0.0,
         "confidence": 0.0,
-        "topics": [["geopolitics", "gdelt_daily_context"]],
+        "topics": ("geopolitics", "gdelt_daily_context"),
         "source": "GDELT_DAILY_CONTEXT",
         "title": "GDELT daily geopolitical context",
     }

@@ -65,7 +65,7 @@ def test_reverse_requires_location_and_structure():
     assert out.loc[0, "setup_type"] == "reversal_candidate"
 
 
-def test_conflict_blocks_even_high_score():
+def test_conflict_does_not_block_high_score():
     out = qualify_frame(base(macro_conflict=True, confluence_score=99.0))
-    assert bool(out.loc[0, "setup_blocked"])
-    assert out.loc[0, "setup_qualification"] == "BLOCKED"
+    assert not bool(out.loc[0, "setup_blocked"])
+    assert out.loc[0, "setup_qualification"] == "QUALIFIED_REVIEW"

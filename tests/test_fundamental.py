@@ -5,7 +5,10 @@ import pandas as pd
 from trading_system.fundamental.classifier import classify_text
 from trading_system.fundamental.macro_state import build_macro_state
 from trading_system.fundamental.rules import evaluate_news_lock
-from trading_system.fundamental.providers import _normalize_gdelt_dateadded
+from trading_system.fundamental.providers import (
+    _normalize_gdelt_dateadded,
+    infer_usd_gold_bias_from_calendar_flag,
+)
 
 UTC = timezone.utc
 
@@ -57,6 +60,13 @@ def test_classifier_can_mark_conflicting_forces():
     assert c.gold_bias == "conflicted"
 
 
+
+
+def test_calendar_surprise_flag_maps_to_usd_and_gold_bias():
+    assert infer_usd_gold_bias_from_calendar_flag(1) == ("bullish", "bearish")
+    assert infer_usd_gold_bias_from_calendar_flag(2) == ("bearish", "bullish")
+    assert infer_usd_gold_bias_from_calendar_flag(0) == ("neutral", "neutral")
+    assert infer_usd_gold_bias_from_calendar_flag(None) == ("neutral", "neutral")
 
 
 def test_classifier_exposes_usd_direction():

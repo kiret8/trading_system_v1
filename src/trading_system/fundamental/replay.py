@@ -97,7 +97,7 @@ def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
     }
     for col, default in defaults.items():
         if col not in x.columns:
-            x[col] = default
+            x[col] = [default] * len(x)
 
     def topic_value(value):
         if isinstance(value, (list, tuple, set)):

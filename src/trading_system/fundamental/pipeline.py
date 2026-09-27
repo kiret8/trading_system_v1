@@ -12,7 +12,7 @@ from .schema import NewsEvent
 def events_to_frame(events: list[NewsEvent]) -> pd.DataFrame:
     cols = [
         "event_id", "published_at", "event_at", "source", "title", "event_type", "impact", "scheduled",
-        "importance_stars", "usd_relevance", "gold_relevance", "gold_bias", "usd_bias", "confidence", "topics", "summary", "source_url",
+        "importance_stars", "usd_relevance", "gold_relevance", "gold_bias", "usd_bias", "confidence", "topics", "summary", "source_url", "actual", "forecast", "previous",
     ]
     if not events:
         return pd.DataFrame(columns=cols)

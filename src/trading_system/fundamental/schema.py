@@ -37,6 +37,9 @@ class NewsEvent:
     topics: tuple[str, ...] = ()
     summary: str = ""
     source_url: str = ""
+    actual: float | None = None
+    forecast: float | None = None
+    previous: float | None = None
 
     def __post_init__(self) -> None:
         if self.event_type not in EVENT_TYPES:

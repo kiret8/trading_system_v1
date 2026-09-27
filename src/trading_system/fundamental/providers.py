@@ -1348,6 +1348,29 @@ def _gdelt_daily_context_from_frame(
 ) -> GdeltDailyContext:
     """Build date-level descriptive context from one GDELT daily-equivalent frame."""
     candidates = gdelt_candidate_rows(frame)
+    if source_kind == "intraday_fallback" and not candidates.empty:
+        # Intraday archives repeat the same GlobalEventID across later 15-minute
+        # snapshots. Deduplicate before aggregation so repeated sightings do not
+        # overweight the daily descriptive context.
+        ordered = candidates.sort_values(
+            ["DATEADDED", "GlobalEventID"], kind="stable"
+        )
+        first_seen = ordered.drop_duplicates("GlobalEventID", keep="first").copy()
+        totals = ordered.groupby("GlobalEventID", as_index=False).agg(
+            max_sources=("NumSources", "max"),
+            max_articles=("NumArticles", "max"),
+        )
+        candidates = first_seen.drop(
+            columns=["NumSources", "NumArticles"]
+        ).merge(
+            totals,
+            on="GlobalEventID",
+            how="left",
+        )
+        candidates["NumSources"] = candidates["max_sources"].astype(int)
+        candidates["NumArticles"] = candidates["max_articles"].astype(int)
+        candidates = candidates.drop(columns=["max_sources", "max_articles"])
+        candidates = candidates.reset_index(drop=True)
     roots = frame["EventRootCode"].map(_gdelt_root_code)
     top_roots = tuple(
         (str(root), int(count)) for root, count in roots.value_counts().head(5).items()

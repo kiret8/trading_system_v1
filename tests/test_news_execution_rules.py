@@ -138,3 +138,55 @@ def test_rollover_removes_and_restores_stop_loss():
     out = backtest_trade_plans(bars, plans, BacktestConfig())
     assert out.iloc[0].result == "LOSS"
     assert out.iloc[0].exit_timestamp == pd.Timestamp("2025-01-06T23:15:00Z")
+
+
+
+def test_daily_gdelt_context_is_unavailable_during_same_day():
+    from trading_system.fundamental.replay import snapshot_at
+
+    daily = pd.DataFrame([{
+        "day": "2025-01-06",
+        "available_at": "2025-01-07T00:00:00Z",
+        "gold_bias": "bullish",
+        "usd_bias": "neutral",
+        "gold_relevance": 0.9,
+        "usd_relevance": 0.2,
+        "confidence": 0.9,
+        "topics": ["geopolitics", "gdelt_daily_context"],
+    }])
+    same_day = snapshot_at(
+        pd.DataFrame(),
+        pd.Timestamp("2025-01-06T23:59:59Z"),
+        daily_context=daily,
+    )
+    next_day = snapshot_at(
+        pd.DataFrame(),
+        pd.Timestamp("2025-01-07T00:00:00Z"),
+        daily_context=daily,
+    )
+    assert not same_day.available
+    assert next_day.available
+    assert next_day.gold_bias == "bullish"
+    assert next_day.news_lock_active is False
+
+
+def test_daily_gdelt_context_never_creates_news_lock():
+    from trading_system.fundamental.replay import snapshot_at
+
+    daily = pd.DataFrame([{
+        "day": "2025-01-06",
+        "available_at": "2025-01-07T00:00:00Z",
+        "gold_bias": "bullish",
+        "usd_bias": "neutral",
+        "gold_relevance": 1.0,
+        "usd_relevance": 0.0,
+        "confidence": 1.0,
+        "topics": ["geopolitics", "gdelt_daily_context"],
+    }])
+    snap = snapshot_at(
+        pd.DataFrame(),
+        pd.Timestamp("2025-01-07T00:05:00Z"),
+        daily_context=daily,
+    )
+    assert snap.gold_bias == "bullish"
+    assert snap.news_lock_active is False

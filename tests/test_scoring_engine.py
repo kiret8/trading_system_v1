@@ -35,9 +35,9 @@ def test_incomplete_bar_is_hard_blocked():
     assert out.loc[0, "hard_block_reason"] == "incomplete_bar"
 
 
-def test_macro_conflict_is_hard_block():
+def test_macro_conflict_is_soft_context():
     ts = pd.date_range("2026-01-01", periods=1, freq="5min", tz="UTC")
     df = pd.DataFrame({"timestamp": ts, "is_complete": [True], "macro_conflict": [True]})
     out = score_frame(df)
-    assert out.loc[0, "hard_block"]
-    assert out.loc[0, "hard_block_reason"] == "macro_conflict"
+    assert not out.loc[0, "hard_block"]
+    assert out.loc[0, "hard_block_reason"] == ""

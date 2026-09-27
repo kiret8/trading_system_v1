@@ -1227,7 +1227,7 @@ def gdelt_breaking_events_from_candidates(
 
 @dataclass(frozen=True)
 class GdeltDailyContext:
-    """Date-level GDELT context.  NON-CAUSAL: never a breaking-news trigger."""
+    """Date-level GDELT geopolitical context with a one-day causal availability lag."""
 
     day: date
     raw_rows: int
@@ -1239,20 +1239,41 @@ class GdeltDailyContext:
     dateadded_intraday: bool
     causal: bool = False
 
+    @property
+    def available_at(self) -> datetime:
+        """Earliest safe UTC timestamp at which the daily context may be used."""
+        return datetime(
+            self.day.year,
+            self.day.month,
+            self.day.day,
+            tzinfo=timezone.utc,
+        ) + timedelta(days=1)
+
+    @property
+    def candidate_ratio(self) -> float:
+        """Share of daily GDELT rows that survive the geopolitical candidate filter."""
+        if self.raw_rows <= 0:
+            return 0.0
+        return float(self.candidate_rows / self.raw_rows)
+
     def to_dict(self) -> dict[str, object]:
         return {
             "day": self.day.isoformat(),
+            "available_at": self.available_at.isoformat(),
             "raw_rows": self.raw_rows,
             "candidate_rows": self.candidate_rows,
+            "candidate_ratio": self.candidate_ratio,
             "top_roots": ";".join(f"{root}={count}" for root, count in self.top_roots),
             "max_num_sources": self.max_num_sources,
             "max_num_articles": self.max_num_articles,
             "dateadded_width": self.dateadded_width,
             "dateadded_intraday": self.dateadded_intraday,
             "causal": self.causal,
+            "availability_lag_hours": 24,
             "note": (
-                "GDELT daily export DATEADDED is date-only: date-level context only, "
-                "not a publication timestamp and not a forced-exit trigger"
+                "GDELT daily export DATEADDED is date-only. The context becomes "
+                "causally usable only from the next UTC day; it is never a news-lock "
+                "or forced-exit trigger."
             ),
         }
 
@@ -1266,9 +1287,10 @@ def fetch_gdelt_daily_context(
     """Fetch date-level geopolitical context from the GDELT daily export.
 
     The daily export stores a date-only DATEADDED, so it cannot prove *when* an
-    event became available.  This function therefore returns explicit non-causal
-    context (``causal=False``) for descriptive macro use only; it must never feed
-    news locks or forced exits.
+    event became available during that day. The returned context therefore keeps
+    ``causal=False`` for the raw source artifact, while exposing ``available_at`` as
+    the next UTC midnight: only then may the historical replay consume this context.
+    It must never feed news locks or forced exits.
     """
     resolved_cache = gdelt_cache_dir() if cache_dir is None else cache_dir
     if resolved_cache is None:

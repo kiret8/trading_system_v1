@@ -1114,16 +1114,39 @@ def gdelt_breaking_events_from_candidates(
         usd_relevance = float(classification.usd_relevance)
         gold_relevance = float(classification.gold_relevance)
 
-        # GDELT event labels are intentionally sparse. Use actor/entity and
-        # crisis context to estimate relevance, without excluding any event.
-        if any(term in entity_text for term in GDELT_USD_ACTOR_TERMS):
+        # GDELT event labels are intentionally sparse. Actor presence alone is
+        # weak evidence; stronger relevance requires a macro/geopolitical
+        # relationship or a crisis term. This keeps local incidents from being
+        # mistaken for major USD/Gold drivers.
+        us_actor = any(term in entity_text for term in GDELT_USD_ACTOR_TERMS)
+        major_gold_actor = any(term in entity_text for term in GDELT_MAJOR_GOLD_ACTOR_TERMS)
+        other_major_actor = any(
+            term in entity_text
+            for term in GDELT_MAJOR_GOLD_ACTOR_TERMS
+            if term not in GDELT_USD_ACTOR_TERMS
+        )
+        crisis_context = any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS)
+        usd_macro_context = any(
+            term in entity_text
+            for term in {
+                "SANCTION", "TARIFF", "DOLLAR", "TREASURY", "FEDERAL RESERVE",
+                "INTEREST RATE", "RATE HIKE", "RATE CUT", "YIELD",
+            }
+        )
+
+        if us_actor and other_major_actor:
             usd_relevance = max(usd_relevance, 0.45)
-        if any(term in entity_text for term in GDELT_MAJOR_GOLD_ACTOR_TERMS):
-            gold_relevance = max(gold_relevance, 0.30)
-        if any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS):
+        elif us_actor:
+            usd_relevance = max(usd_relevance, 0.20)
+        if usd_macro_context:
+            usd_relevance = max(usd_relevance, 0.60)
+
+        if major_gold_actor and crisis_context:
             gold_relevance = max(gold_relevance, 0.70)
-        if "SANCTION" in entity_text or "TARIFF" in entity_text:
-            usd_relevance = max(usd_relevance, 0.50)
+        elif major_gold_actor:
+            gold_relevance = max(gold_relevance, 0.25)
+        elif crisis_context:
+            gold_relevance = max(gold_relevance, 0.30)
 
         topics = set(classification.topics) | {"geopolitics"}
         if any(term in entity_text for term in GDELT_GOLD_CRISIS_TERMS):

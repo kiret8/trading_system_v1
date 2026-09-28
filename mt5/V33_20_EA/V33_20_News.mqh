@@ -46,7 +46,8 @@ bool V33ParseUtcTimestamp(string text,datetime &out)
 {
    StringReplace(text,"T"," ");
    StringReplace(text,"Z","");
-   text=StringTrimLeft(StringTrimRight(text));
+   StringTrimLeft(text);
+   StringTrimRight(text);
 
    string date_part,time_part;
    int space=StringFind(text," ");

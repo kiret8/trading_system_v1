@@ -29,6 +29,7 @@ EVENT_COLUMNS = [
     "source",
     "title",
     "event_type",
+    "currency",
     "impact",
     "scheduled",
     "importance_stars",
@@ -212,11 +213,14 @@ def main() -> None:
 
     if args.calendar_source in {"forexfactory", "both"}:
         try:
-            population = ensure_forexfactory_calendar_months(
-                start,
-                end,
-                force_refresh=args.forexfactory_force_refresh,
-            )
+            if args.forexfactory_force_refresh:
+                population = ensure_forexfactory_calendar_months(
+                    start,
+                    end,
+                    force_refresh=True,
+                )
+            else:
+                population = ensure_forexfactory_calendar_months(start, end)
             print(
                 "FOREXFACTORY_POPULATE="
                 f"missing={population['missing']:,};"

@@ -244,3 +244,58 @@ bool V33NewsNextForceClose(datetime server_time,int pre_exit_minutes,datetime &c
    }
    return found;
 }
+
+
+void V33NewsSelfTest()
+{
+   if(!g_v33_news_loaded)
+   {
+      Print("V33.20 NEWS SELFTEST | FAIL | news not loaded");
+      return;
+   }
+
+   int checked=0;
+   for(int i=0;i<ArraySize(g_v33_news) && checked<3;i++)
+   {
+      if(!V33NewsIsHighImpactUSD(g_v33_news[i]))
+         continue;
+
+      datetime event_utc=g_v33_news[i].event_utc;
+      datetime event_server=V33UTCToServer(event_utc);
+
+      string reason="";
+      bool lock_m16=V33NewsLockActive(event_server-(16*60),15,15,reason);
+      bool lock_m15=V33NewsLockActive(event_server-(15*60),15,15,reason);
+      bool lock_t=V33NewsLockActive(event_server,15,15,reason);
+      bool lock_p15=V33NewsLockActive(event_server+(15*60),15,15,reason);
+      bool lock_p16=V33NewsLockActive(event_server+(16*60),15,15,reason);
+
+      bool force_m4=V33NewsForceCloseDue(event_server-(4*60),3);
+      bool force_m3=V33NewsForceCloseDue(event_server-(3*60),3);
+      bool force_m1=V33NewsForceCloseDue(event_server-(1*60),3);
+      bool force_t=V33NewsForceCloseDue(event_server,3);
+
+      bool ok=(
+         !lock_m16 && lock_m15 && lock_t && lock_p15 && !lock_p16 &&
+         !force_m4 && force_m3 && force_m1 && !force_t
+      );
+
+      PrintFormat(
+         "V33.20 NEWS SELFTEST | %s | event_utc=%s | skopje=%s | lock(-16,-15,0,+15,+16)=%s,%s,%s,%s,%s | force(-4,-3,-1,0)=%s,%s,%s,%s | result=%s",
+         g_v33_news[i].currency,
+         TimeToString(event_utc,TIME_DATE|TIME_SECONDS),
+         TimeToString(V33UTCToSkopje(event_utc),TIME_DATE|TIME_MINUTES),
+         lock_m16 ? "1":"0",
+         lock_m15 ? "1":"0",
+         lock_t ? "1":"0",
+         lock_p15 ? "1":"0",
+         lock_p16 ? "1":"0",
+         force_m4 ? "1":"0",
+         force_m3 ? "1":"0",
+         force_m1 ? "1":"0",
+         force_t ? "1":"0",
+         ok ? "PASS":"FAIL"
+      );
+      checked++;
+   }
+}

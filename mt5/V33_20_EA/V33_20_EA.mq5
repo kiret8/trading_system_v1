@@ -88,7 +88,7 @@ void OnTick()
    if(closed_m5_time <= 0)
       return;
 
-   V33SessionState state = V33GetSessionState(
+   V33SessionState state = V33GetSessionStateSkopje(
       TimeCurrent(),
       InpSessionStartHour,
       InpSessionStartMinute,
@@ -101,8 +101,9 @@ void OnTick()
    );
 
    PrintFormat(
-      "V33.20 BAR | %s | session=%s | entry_allowed=%s | rollover=%s",
+      "V33.20 BAR | server=%s | skopje=%s | %s | session=%s | entry_allowed=%s | rollover=%s",
       TimeToString(bar_time, TIME_DATE|TIME_MINUTES),
+      TimeToString(V33ServerToSkopje(TimeCurrent()), TIME_DATE|TIME_MINUTES),
       V33SessionStateToString(state),
       V33CanReadSetups(state) ? "YES" : "NO",
       V33IsRolloverWindow(state) ? "YES" : "NO"

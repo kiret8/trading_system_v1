@@ -6,6 +6,8 @@
 #include "V33_20_Config.mqh"
 #include "V33_20_Session.mqh"
 #include "V33_20_Risk.mqh"
+#include "V33_20_Data.mqh"
+#include "V33_20_Strategies.mqh"
 
 CTrade Trade;
 
@@ -78,10 +80,13 @@ void OnTick()
    static datetime last_bar = 0;
    datetime bar_time = iTime(_Symbol, PERIOD_M5, 0);
 
-   // The complete D1->H4->H1->M15->M5 lifecycle is added only after parity tests.
    if(bar_time == last_bar)
       return;
    last_bar = bar_time;
+
+   datetime closed_m5_time = iTime(_Symbol, PERIOD_M5, 1);
+   if(closed_m5_time <= 0)
+      return;
 
    V33SessionState state = V33GetSessionState(
       TimeCurrent(),
@@ -103,9 +108,51 @@ void OnTick()
       V33IsRolloverWindow(state) ? "YES" : "NO"
    );
 
+   // Stage 1 native signal diagnostics. No orders are sent yet.
+   // This lets us compile and inspect the native signal engine before parity validation.
+   MqlRates d1[], h4[], h1[], m15[], m5[];
+   if(!V33CopyClosedRates(PERIOD_D1, 300, d1) ||
+      !V33CopyClosedRates(PERIOD_H4, 400, h4) ||
+      !V33CopyClosedRates(PERIOD_H1, 800, h1) ||
+      !V33CopyClosedRates(PERIOD_M15, 1200, m15) ||
+      !V33CopyClosedRates(PERIOD_M5, 1600, m5))
+   {
+      Print("V33.20 DATA: waiting for sufficient MTF history");
+      return;
+   }
+
+   V33Signal signals[];
+   bool dp = V33DavidPaulSignal(d1,h4,h1,m15,m5,closed_m5_time,signals);
+   bool pa = V33PriceActionSignal(d1,ArraySize(d1),h4,ArraySize(h4),h1,ArraySize(h1),m15,ArraySize(m15),m5,ArraySize(m5),closed_m5_time,signals);
+   bool tl = V33TrendlineSignal(h1,ArraySize(h1),m15,ArraySize(m15),m5,ArraySize(m5),closed_m5_time,signals);
+
+   if(ArraySize(signals) == 0)
+   {
+      PrintFormat("V33.20 SIGNAL | %s | none", TimeToString(closed_m5_time,TIME_DATE|TIME_MINUTES));
+      return;
+   }
+
+   for(int i=0; i<ArraySize(signals); i++)
+   {
+      PrintFormat(
+         "V33.20 SIGNAL | %s | strategy=%s | direction=%s | setup_tf=%s | origin=%s | confirm=%s | trigger=%s | entry=%.3f | sl=%.3f | tp=%.3f | reason=%s | touches=%d",
+         TimeToString(closed_m5_time,TIME_DATE|TIME_MINUTES),
+         signals[i].strategy,
+         signals[i].direction,
+         signals[i].setup_tf,
+         TimeToString(signals[i].origin_time,TIME_DATE|TIME_MINUTES),
+         TimeToString(signals[i].confirmation_time,TIME_DATE|TIME_MINUTES),
+         TimeToString(signals[i].trigger_time,TIME_DATE|TIME_MINUTES),
+         signals[i].entry_price,
+         signals[i].stop_price,
+         signals[i].target_price,
+         signals[i].reason,
+         signals[i].touches
+      );
+   }
+
    if(!InpEnableTrading)
       return;
 
-   // Intentionally no orders in the bootstrap stage.
-   // Signal parity is implemented before test/live execution is enabled.
+   // Trading remains disabled until Python <-> MQL5 parity is validated.
 }

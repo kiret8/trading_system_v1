@@ -116,6 +116,18 @@ def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
     x["impact"] = x["impact"].astype(str).str.lower().replace({"nan": "medium", "none": "medium"})
     x["source"] = x["source"].astype(str)
     x["title"] = x["title"].astype(str)
+    if "availability_status" not in x.columns:
+        x["availability_status"] = "available"
+    else:
+        x["availability_status"] = (
+            x["availability_status"]
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .replace({"nan": "available", "none": "available", "": "available"})
+        )
+    if "availability_error" not in x.columns:
+        x["availability_error"] = ""
     return x.dropna(subset=["published_at"]).sort_values("published_at").reset_index(drop=True)
 
 
@@ -123,7 +135,10 @@ def _daily_context_events_at(events: pd.DataFrame | None, now: pd.Timestamp) -> 
     x = prepare_daily_context(events)
     if x.empty:
         return x
-    return x[x["published_at"] <= now].copy()
+    x = x[x["published_at"] <= now].copy()
+    if "availability_status" in x.columns:
+        x = x[x["availability_status"] == "available"].copy()
+    return x
 
 def news_lock_at(
     events: pd.DataFrame,

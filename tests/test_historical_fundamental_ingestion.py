@@ -71,6 +71,7 @@ def test_gdelt_intraday_schema_and_causal_timestamp():
     assert events[0].published_at == datetime(2025, 1, 6, 12, 30, tzinfo=timezone.utc)
     assert events[0].scheduled is False
     assert events[0].importance_stars is None
+    assert events[0].currency is None
 
 
 def test_gdelt_duplicate_event_keeps_earliest_timestamp_and_max_counts():

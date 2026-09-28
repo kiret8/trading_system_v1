@@ -27,7 +27,15 @@ def export_news(source: Path, output: Path) -> None:
     out["event_at"] = out["event_at"].where(out["event_at"].notna(), out["published_at"])
     out["currency"] = out["currency"].astype("string").str.strip().str.upper()
     out["impact"] = out["impact"].astype("string").str.strip().str.lower()
-    out["scheduled"] = out["scheduled"].fillna(False).astype(bool)
+    # Normalize both native booleans and string booleans safely. Plain
+    # astype(bool) would incorrectly treat the string "False" as True.
+    def as_bool(value) -> bool:
+        if pd.isna(value):
+            return False
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"1", "true", "yes", "y"}
+    out["scheduled"] = out["scheduled"].map(as_bool)
 
     # Preserve every source event row. Do not deduplicate here: multiple
     # calendar records at the same timestamp are distinct source events and

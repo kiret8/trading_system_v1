@@ -9,6 +9,7 @@
 #include "V33_20_Data.mqh"
 #include "V33_20_Strategies.mqh"
 #include "V33_20_News.mqh"
+#include "V33_20_Parity.mqh"
 
 CTrade Trade;
 
@@ -39,6 +40,8 @@ input int    InpNewsExitMinutes = 3;
 input string InpNewsCsvFile = "V33_20/news_events.csv";
 input bool   InpRequireNewsData = true;
 input bool   InpRunNewsSelfTest = true;
+input bool   InpEnableParityRecording = true;
+input string InpParityOutputCsv = "V33_20/native_signals.csv";
 
 int OnInit()
 {
@@ -66,6 +69,8 @@ int OnInit()
    V33LoadNewsCsv(InpNewsCsvFile, true);
    if(InpRunNewsSelfTest && g_v33_news_loaded)
       V33NewsSelfTest();
+   if(InpEnableParityRecording)
+      V33ParityOpen();
 
    PrintFormat(
       "V33.20 EA INIT | symbol=%s | risk=%.4f | trading=%s | slippage=%d",
@@ -80,6 +85,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+   V33ParityClose();
    PrintFormat("V33.20 EA DEINIT | reason=%d", reason);
 }
 
@@ -198,6 +204,7 @@ void OnTick()
 
    for(int i=0; i<signal_count; i++)
    {
+      V33ParityRecord(signals[i]);
       PrintFormat(
          "V33.20 SIGNAL | %s | strategy=%s | direction=%s | setup_tf=%s | origin=%s | confirm=%s | trigger=%s | entry=%.3f | sl=%.3f | tp=%.3f | reason=%s | touches=%d",
          TimeToString(closed_m5_time,TIME_DATE|TIME_MINUTES),

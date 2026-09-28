@@ -130,7 +130,7 @@ void OnTick()
    );
 
    PrintFormat(
-      "V33.20 BAR | server=%s | skopje=%s | %s | session=%s | entry_allowed=%s | rollover=%s",
+      "V33.20 BAR | server=%s | skopje=%s | state=%s | entry_allowed=%s | rollover=%s",
       TimeToString(bar_time, TIME_DATE|TIME_MINUTES),
       TimeToString(V33ServerToSkopje(TimeCurrent()), TIME_DATE|TIME_MINUTES),
       V33SessionStateToString(state),

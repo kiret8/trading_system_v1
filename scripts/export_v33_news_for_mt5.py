@@ -16,8 +16,15 @@ def export_news(source: Path, output: Path) -> None:
     if missing:
         raise ValueError(f"Missing required columns in {source}: {missing}")
 
-    out = df.loc[:, list(REQUIRED)].copy()
+    cols = list(REQUIRED)
+    if "published_at" not in df.columns:
+        raise ValueError("Source news_events.parquet must contain published_at for causal fallback")
+    out = df.loc[:, cols + ["published_at"]].copy()
     out["event_at"] = pd.to_datetime(out["event_at"], utc=True, errors="coerce")
+    out["published_at"] = pd.to_datetime(out["published_at"], utc=True, errors="coerce")
+    # Match Python replay semantics exactly: use scheduled event_at when present;
+    # otherwise use published_at as the causal timestamp fallback.
+    out["event_at"] = out["event_at"].where(out["event_at"].notna(), out["published_at"])
     out["currency"] = out["currency"].astype("string").str.strip().str.upper()
     out["impact"] = out["impact"].astype("string").str.strip().str.lower()
     out["scheduled"] = out["scheduled"].fillna(False).astype(bool)
@@ -36,6 +43,7 @@ def export_news(source: Path, output: Path) -> None:
     # Format is deliberately simple because the native MQL5 parser expects UTC
     # timestamps without a timezone suffix other than optional trailing Z.
     out["event_at"] = out["event_at"].dt.strftime("%Y-%m-%d %H:%M:%SZ")
+    out = out.loc[:, list(REQUIRED)]
     out.to_csv(output, index=False, encoding="utf-8", lineterminator="\n")
 
     usd_hi = (

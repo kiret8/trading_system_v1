@@ -42,6 +42,9 @@ def prepare_news_events(events: pd.DataFrame | None) -> pd.DataFrame:
         x["event_at"] = pd.NaT
     else:
         x["event_at"] = pd.to_datetime(x["event_at"], utc=True, errors="coerce")
+    if "currency" not in x.columns:
+        x["currency"] = None
+    x["currency"] = x["currency"].map(lambda value: str(value).strip().upper() if value else None)
     if "impact" not in x.columns:
         x["impact"] = "low"
     x["impact"] = x["impact"].astype(str).str.lower()
@@ -147,6 +150,7 @@ def news_lock_at(
             now.to_pydatetime(),
             event_time=pd.Timestamp(event_time).to_pydatetime(),
             impact=str(getattr(row, "impact", "low")),
+            currency=getattr(row, "currency", None),
             scheduled=scheduled,
             importance_stars=(
                 int(getattr(row, "importance_stars"))
@@ -240,7 +244,7 @@ def snapshot_at(
         if pd.isna(ref_time):
             continue
         delta = (pd.Timestamp(ref_time) - now).total_seconds()
-        if -post_minutes * 60 <= delta <= pre_minutes * 60 and str(getattr(row, "impact", "low")).lower() == "high":
+        if -post_minutes * 60 <= delta <= pre_minutes * 60 and str(getattr(row, "impact", "low")).lower() == "high" and str(getattr(row, "currency", "") or "").upper() == "USD" and scheduled:
             active += 1
 
     return FundamentalSnapshot(
@@ -326,6 +330,8 @@ def high_impact_exit_cutoffs(
         if not bool(getattr(row, "scheduled", False)):
             continue
         if impact != "high":
+            continue
+        if str(getattr(row, "currency", "") or "").upper() != "USD":
             continue
         event_at = getattr(row, "event_at", pd.NaT)
         event_time = event_at if pd.notna(event_at) else pd.NaT

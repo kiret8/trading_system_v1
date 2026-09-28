@@ -29,13 +29,12 @@ def export_news(source: Path, output: Path) -> None:
     out["impact"] = out["impact"].astype("string").str.strip().str.lower()
     out["scheduled"] = out["scheduled"].fillna(False).astype(bool)
 
-    # The native EA consumes only scheduled USD high-impact events as hard gates,
-    # but we intentionally export the complete historical calendar so the file
-    # remains a faithful source and future context logic can reuse it.
+    # Preserve every source event row. Do not deduplicate here: multiple
+    # calendar records at the same timestamp are distinct source events and
+    # must remain available for exact historical parity.
     out = (
         out.dropna(subset=["event_at"])
         .sort_values(["event_at", "currency", "impact"])
-        .drop_duplicates(["event_at", "currency", "impact", "scheduled"], keep="first")
         .reset_index(drop=True)
     )
 

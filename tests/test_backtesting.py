@@ -134,7 +134,7 @@ def test_news_force_close_uses_first_future_cutoff():
     news = pd.DataFrame({
         "published_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
         "event_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
-        "impact": ["high"], "scheduled": [True], "importance_stars": [3],
+        "impact": ["high"], "currency": ["USD"], "scheduled": [True], "importance_stars": [3],
     })
     out = backtest_trade_plans(bars, plans, BacktestConfig(news_events=news))
     assert out.iloc[0].resolution == "high_impact_news_force_close_scheduled"
@@ -178,7 +178,7 @@ def test_news_force_close_uses_m1_precision_bar_when_available():
     news = pd.DataFrame({
         "published_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
         "event_at": pd.to_datetime(["2025-01-01T00:10:00Z"]),
-        "impact": ["high"], "scheduled": [True], "importance_stars": [3],
+        "impact": ["high"], "currency": ["USD"], "scheduled": [True], "importance_stars": [3],
     })
     out = backtest_trade_plans(
         bars,

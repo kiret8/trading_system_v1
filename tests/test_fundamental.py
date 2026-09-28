@@ -29,8 +29,23 @@ def test_only_normalized_high_impact_calendar_event_locks():
         event, event_time=event, impact="medium", currency="USD", scheduled=True, importance_stars=2, relevance=1
     ).blocked
     assert evaluate_news_lock(
-        event, event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1
+        event, event_time=event, impact="high", currency="USD", scheduled=True, importance_stars=3, relevance=1
     ).blocked
+
+
+def test_non_usd_high_impact_calendar_event_is_context_only():
+    event = datetime(2026, 9, 16, 18, 0, tzinfo=UTC)
+    result = evaluate_news_lock(
+        event,
+        event_time=event,
+        impact="high",
+        currency="GBP",
+        scheduled=True,
+        importance_stars=3,
+        relevance=1.0,
+    )
+    assert not result.blocked
+    assert result.reason == "non_usd_high_impact_context_only"
 
 
 def test_breaking_high_relevance_event_is_context_only():

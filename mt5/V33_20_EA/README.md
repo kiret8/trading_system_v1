@@ -61,3 +61,34 @@ Do not enable live trading from the bootstrap build.
 For the definitive tester run, use the broker XAUUSD symbol and the Strategy Tester with Every tick based on real ticks where available. MetaTrader documents this mode as using broker-provided real tick history and notes that spread can vary within a minute.
 
 The current bootstrap EA does not place orders. It is the foundation for the parity implementation.
+
+
+## Historical news file for MT5 Strategy Tester
+
+The EA reads historical news from the MT5 **Common Files** directory.
+
+1. From the repository root, run:
+   \`\`\`powershell
+   python scripts/export_v33_news_for_mt5.py
+   \`\`\`
+   This reads \`data/processed/fundamental/news_events.parquet\` and creates:
+   \`mt5/V33_20_EA/news_events.csv\`.
+
+2. Copy that CSV into the MetaTrader **Common Files** folder as:
+   \`\`\`
+   V33_20\news_events.csv
+   \`\`\`
+
+   In MT5 you can open the exact location with:
+   **File -> Open Data Folder**, then navigate to the terminal's common-files location used by \`FILE_COMMON\`.
+   If the \`V33_20\` folder does not exist, create it.
+
+3. Keep:
+   \`InpNewsCsvFile = "V33_20/news_events.csv"\`
+
+The CSV header is:
+\`\`\`
+event_at,currency,impact,scheduled
+\`\`\`
+
+The exported timestamps are UTC. The native gate only hard-blocks scheduled USD high-impact events for T-15..T+15 and uses T-3 for the forced-close rule. Non-USD events remain available in the file but are not hard gates.

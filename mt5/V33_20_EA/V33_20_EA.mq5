@@ -38,6 +38,7 @@ input int    InpNewsPostMinutes = 15;
 input int    InpNewsExitMinutes = 3;
 input string InpNewsCsvFile = "V33_20/news_events.csv";
 input bool   InpRequireNewsData = true;
+input bool   InpRunNewsSelfTest = true;
 
 int OnInit()
 {
@@ -63,6 +64,8 @@ int OnInit()
    Trade.SetDeviationInPoints(InpSlippagePoints);
 
    V33LoadNewsCsv(InpNewsCsvFile, true);
+   if(InpRunNewsSelfTest && g_v33_news_loaded)
+      V33NewsSelfTest();
 
    PrintFormat(
       "V33.20 EA INIT | symbol=%s | risk=%.4f | trading=%s | slippage=%d",

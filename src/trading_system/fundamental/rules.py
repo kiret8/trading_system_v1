@@ -17,6 +17,7 @@ def evaluate_news_lock(
     *,
     event_time: datetime | None,
     impact: str,
+    currency: str | None = None,
     scheduled: bool,
     importance_stars: int | None,
     relevance: float,
@@ -42,6 +43,7 @@ def evaluate_news_lock(
     event_time = event_time if event_time.tzinfo else event_time.replace(tzinfo=timezone.utc)
     delta = (now - event_time).total_seconds() / 60.0
     impact = str(impact).strip().lower()
+    currency = str(currency or "").strip().upper()
 
     if not scheduled:
         return NewsLock(
@@ -58,6 +60,9 @@ def evaluate_news_lock(
             event_time + timedelta(minutes=post_minutes),
             delta,
         )
+
+    if currency != "USD":
+        return NewsLock(False, "non_usd_high_impact_context_only", event_time + timedelta(minutes=post_minutes), delta)
 
     if scheduled:
         start = event_time - timedelta(minutes=pre_minutes)

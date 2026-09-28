@@ -101,7 +101,12 @@ bool V33LoadNewsCsv(string filename,bool common_folder=true)
 
    // Skip header.
    if(!FileIsEnding(handle))
+   {
       FileReadString(handle);
+      FileReadString(handle);
+      FileReadString(handle);
+      FileReadString(handle);
+   }
 
    while(!FileIsEnding(handle))
    {
@@ -120,9 +125,20 @@ bool V33LoadNewsCsv(string filename,bool common_folder=true)
       int n=ArraySize(g_v33_news);
       ArrayResize(g_v33_news,n+1);
       g_v33_news[n].event_utc=event_utc;
-      g_v33_news[n].currency=StringToUpper(StringTrimLeft(StringTrimRight(currency)));
-      g_v33_news[n].impact=StringToLower(StringTrimLeft(StringTrimRight(impact)));
-      string s=StringToLower(StringTrimLeft(StringTrimRight(scheduled_text)));
+      StringTrimLeft(currency);
+      StringTrimRight(currency);
+      StringToUpper(currency);
+
+      StringTrimLeft(impact);
+      StringTrimRight(impact);
+      StringToLower(impact);
+
+      string s=scheduled_text;
+      StringTrimLeft(s);
+      StringTrimRight(s);
+      StringToLower(s);
+      g_v33_news[n].currency=currency;
+      g_v33_news[n].impact=impact;
       g_v33_news[n].scheduled=(s=="1" || s=="true" || s=="yes");
 
       if(n>0 && event_utc<g_v33_news[n-1].event_utc)

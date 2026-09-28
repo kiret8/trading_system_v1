@@ -15,7 +15,7 @@ UTC = timezone.utc
 
 def test_three_star_calendar_lock_15_minutes_before_and_after():
     event = datetime(2026, 9, 16, 18, 0, tzinfo=UTC)
-    assert evaluate_news_lock(event - timedelta(minutes=15), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
+    assert evaluate_news_lock(event - timedelta(minutes=15), event_time=event, impact="high", currency="USD", scheduled=True, importance_stars=3, relevance=1).blocked
     assert evaluate_news_lock(event + timedelta(minutes=15), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
     assert not evaluate_news_lock(event - timedelta(minutes=15, seconds=1), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
 
@@ -23,10 +23,10 @@ def test_three_star_calendar_lock_15_minutes_before_and_after():
 def test_only_normalized_high_impact_calendar_event_locks():
     event = datetime(2026, 9, 16, 18, 0, tzinfo=UTC)
     assert not evaluate_news_lock(
-        event, event_time=event, impact="low", scheduled=True, importance_stars=1, relevance=1
+        event, event_time=event, impact="low", currency="USD", scheduled=True, importance_stars=1, relevance=1
     ).blocked
     assert not evaluate_news_lock(
-        event, event_time=event, impact="medium", scheduled=True, importance_stars=2, relevance=1
+        event, event_time=event, impact="medium", currency="USD", scheduled=True, importance_stars=2, relevance=1
     ).blocked
     assert evaluate_news_lock(
         event, event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1

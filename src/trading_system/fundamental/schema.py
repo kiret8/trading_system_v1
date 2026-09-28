@@ -27,13 +27,13 @@ class NewsEvent:
     title: str
     event_type: str
     impact: str
-    currency: str | None
     scheduled: bool
     importance_stars: int | None
     usd_relevance: float
     gold_relevance: float
     gold_bias: str
     confidence: float
+    currency: str | None = None
     usd_bias: str = "neutral"
     topics: tuple[str, ...] = ()
     summary: str = ""

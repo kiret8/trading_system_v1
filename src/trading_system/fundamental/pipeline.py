@@ -11,7 +11,7 @@ from .schema import NewsEvent
 
 def events_to_frame(events: list[NewsEvent]) -> pd.DataFrame:
     cols = [
-        "event_id", "published_at", "event_at", "source", "title", "event_type", "impact", "scheduled",
+        "event_id", "published_at", "event_at", "source", "title", "event_type", "currency", "impact", "scheduled",
         "importance_stars", "usd_relevance", "gold_relevance", "gold_bias", "usd_bias", "confidence", "topics", "summary", "source_url", "actual", "forecast", "previous",
     ]
     if not events:
@@ -50,6 +50,7 @@ def build_snapshot(events: pd.DataFrame, timestamp: pd.Timestamp) -> pd.DataFram
                 scheduled=bool(row.scheduled),
                 importance_stars=int(row.importance_stars) if pd.notna(row.importance_stars) else None,
                 relevance=float(max(row.usd_relevance, row.gold_relevance)),
+                currency=getattr(row, "currency", None),
             )
             active_locks += int(lock.blocked)
     return pd.DataFrame([{

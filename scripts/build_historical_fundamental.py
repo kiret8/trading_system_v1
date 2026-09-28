@@ -121,9 +121,42 @@ def _build_macro_context(
         for day, row, error in pool.map(load, days):
             print(f"GDELT_DAILY_CONTEXT {day}")
             if row is not None:
+                row["availability_status"] = "available"
+                row["availability_error"] = ""
                 rows.append(row)
             if error is not None:
                 errors.append(error)
+                rows.append(
+                    {
+                        "day": day.isoformat(),
+                        "available_at": (
+                            datetime(day.year, day.month, day.day)
+                            + timedelta(days=1)
+                        ).isoformat() + "+00:00",
+                        "raw_rows": 0,
+                        "candidate_rows": 0,
+                        "candidate_ratio": 0.0,
+                        "gold_relevance": 0.0,
+                        "usd_relevance": 0.0,
+                        "gold_bias": "neutral",
+                        "usd_bias": "neutral",
+                        "confidence": 0.0,
+                        "top_roots": "",
+                        "max_num_sources": 0,
+                        "max_num_articles": 0,
+                        "dateadded_width": 0,
+                        "dateadded_intraday": False,
+                        "causal": False,
+                        "source_kind": "unavailable",
+                        "availability_lag_hours": 24,
+                        "availability_status": "unavailable",
+                        "availability_error": error,
+                        "note": (
+                            "GDELT source unavailable for this day. "
+                            "No geopolitical context is inferred from the gap."
+                        ),
+                    }
+                )
                 print(f"  ERROR: {error}")
 
     rows.sort(key=lambda row: str(row.get("day", "")))

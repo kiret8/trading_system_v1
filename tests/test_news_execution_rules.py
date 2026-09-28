@@ -26,12 +26,28 @@ def test_news_lock_uses_15_minute_windows_for_scheduled_high_impact():
         "published_at": event,
         "event_at": event,
         "impact": "high",
+        "currency": "USD",
         "scheduled": True,
         "importance_stars": 3,
     }])
     assert news_lock_at(events, pd.Timestamp("2025-01-06T11:45:00Z"))[0]
     assert not news_lock_at(events, pd.Timestamp("2025-01-06T11:44:59Z"))[0]
     assert news_lock_at(events, pd.Timestamp("2025-01-06T12:15:00Z"))[0]
+
+
+def test_non_usd_high_impact_calendar_event_does_not_lock():
+    event = datetime(2025, 1, 6, 12, 0, tzinfo=UTC)
+    events = pd.DataFrame([{
+        "published_at": event,
+        "event_at": event,
+        "impact": "high",
+        "currency": "GBP",
+        "scheduled": True,
+        "importance_stars": 3,
+    }])
+    assert not news_lock_at(events, pd.Timestamp("2025-01-06T11:45:00Z"))[0]
+    assert not news_lock_at(events, pd.Timestamp("2025-01-06T12:00:00Z"))[0]
+    assert not news_lock_at(events, pd.Timestamp("2025-01-06T12:15:00Z"))[0]
 
 
 def test_breaking_news_is_context_only_and_never_locks():

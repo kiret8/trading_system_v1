@@ -105,6 +105,14 @@ datetime V33ServerToSkopje(datetime server_time)
    return V33UTCToSkopje(V33ServerToUTC(server_time));
 }
 
+datetime V33UTCToServer(datetime utc_time)
+{
+   MqlDateTime dt={};
+   TimeToStruct(utc_time,dt);
+   int offset_min=120+(V33USDServerDST(dt.year,dt.mon,dt.day) ? 60 : 0);
+   return utc_time+(offset_min*60);
+}
+
 string V33FormatOffsetText(datetime server_time)
 {
    MqlDateTime dt={};

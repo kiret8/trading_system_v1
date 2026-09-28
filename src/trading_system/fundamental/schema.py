@@ -26,8 +26,8 @@ class NewsEvent:
     source: str
     title: str
     event_type: str
-    currency: str | None = None
     impact: str
+    currency: str | None
     scheduled: bool
     importance_stars: int | None
     usd_relevance: float

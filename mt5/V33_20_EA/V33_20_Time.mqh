@@ -27,7 +27,10 @@ int V33DayOfWeek(int year,int month,int day)
    dt.hour=0;
    dt.min=0;
    dt.sec=0;
-   return TimeDayOfWeek(StructToTime(dt));
+   datetime t=StructToTime(dt);
+   MqlDateTime out={};
+   TimeToStruct(t,out);
+   return out.day_of_week;
 }
 
 int V33NthSunday(int year,int month,int nth)

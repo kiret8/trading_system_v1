@@ -98,6 +98,53 @@ def test_builder_separates_scheduled_and_breaking_layers(tmp_path, monkeypatch):
     assert set(frame["usd_bias"]) == {"bullish", "neutral"}
 
 
+def test_builder_records_gdelt_unavailable_day_in_daily_context_status(tmp_path, monkeypatch):
+    context_output = tmp_path / "macro_context.parquet"
+    events_output = tmp_path / "news_events.parquet"
+
+    def fail_context(day):
+        raise RuntimeError("synthetic GDELT outage")
+
+    monkeypatch.setattr(builder, "fetch_gdelt_daily_context", fail_context)
+    monkeypatch.setattr(
+        builder,
+        "fetch_forexfactory_calendar_range",
+        lambda start, end, auto_populate=False: [],
+    )
+    monkeypatch.setattr(
+        builder,
+        "ensure_forexfactory_calendar_months",
+        lambda start, end: {"missing": 0, "fetched": 0, "failed": 0},
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_historical_fundamental.py",
+            "--start",
+            "2025-06-15",
+            "--end",
+            "2025-06-15",
+            "--output",
+            str(events_output),
+            "--calendar-source",
+            "none",
+            "--breaking-source",
+            "gdelt_daily_context",
+            "--gdelt-daily-context-output",
+            str(context_output),
+        ],
+    )
+
+    builder.main()
+
+    context = pd.read_parquet(context_output)
+    assert len(context) == 1
+    assert context.iloc[0]["availability_status"] == "unavailable"
+    assert context.iloc[0]["source_kind"] == "unavailable"
+    assert "synthetic GDELT outage" in context.iloc[0]["availability_error"]
+
+
 def test_builder_does_not_write_empty_parquet(tmp_path, monkeypatch):
     output = tmp_path / "empty.parquet"
     monkeypatch.setattr(

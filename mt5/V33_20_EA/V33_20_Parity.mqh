@@ -4,9 +4,6 @@
 // The EA writes one row for every native signal it detects on a closed M5 bar.
 // The comparison is performed offline against the Python trade-plan reference.
 
-input string InpParityOutputCsv = "V33_20/native_signals.csv";
-input bool   InpEnableParityRecording = true;
-
 int g_v33_parity_handle = INVALID_HANDLE;
 
 bool V33ParityOpen()

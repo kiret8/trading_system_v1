@@ -8,6 +8,7 @@
 #include "V33_20_Risk.mqh"
 #include "V33_20_Data.mqh"
 #include "V33_20_Strategies.mqh"
+#include "V33_20_News.mqh"
 
 CTrade Trade;
 
@@ -35,6 +36,8 @@ input group "V33.20 News"
 input int    InpNewsPreMinutes = 15;
 input int    InpNewsPostMinutes = 15;
 input int    InpNewsExitMinutes = 3;
+input string InpNewsCsvFile = "V33_20/news_events.csv";
+input bool   InpRequireNewsData = true;
 
 int OnInit()
 {
@@ -59,6 +62,8 @@ int OnInit()
    Trade.SetExpertMagicNumber(InpMagic);
    Trade.SetDeviationInPoints(InpSlippagePoints);
 
+   V33LoadNewsCsv(InpNewsCsvFile, true);
+
    PrintFormat(
       "V33.20 EA INIT | symbol=%s | risk=%.4f | trading=%s | slippage=%d",
       _Symbol,
@@ -78,8 +83,32 @@ void OnDeinit(const int reason)
 void OnTick()
 {
    static datetime last_bar = 0;
-   datetime bar_time = iTime(_Symbol, PERIOD_M5, 0);
+   datetime server_now = TimeCurrent();
 
+   // News force-close is tick-driven so T-3 does not wait for the next M5 bar.
+   if(V33NewsForceCloseDue(server_now, InpNewsExitMinutes))
+   {
+      for(int i=PositionsTotal()-1; i>=0; i--)
+      {
+         ulong ticket=PositionGetTicket(i);
+         if(ticket==0)
+            continue;
+         if(!PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL)!=_Symbol)
+            continue;
+         if((long)PositionGetInteger(POSITION_MAGIC)!=InpMagic)
+            continue;
+
+         if(Trade.PositionClose(ticket))
+            PrintFormat("V33.20 NEWS FORCE CLOSE | ticket=%I64u",ticket);
+         else
+            PrintFormat("V33.20 NEWS FORCE CLOSE FAILED | ticket=%I64u | retcode=%u",
+                        ticket,Trade.ResultRetcode());
+      }
+   }
+
+   datetime bar_time = iTime(_Symbol, PERIOD_M5, 0);
    if(bar_time == last_bar)
       return;
    last_bar = bar_time;
@@ -108,6 +137,20 @@ void OnTick()
       V33CanReadSetups(state) ? "YES" : "NO",
       V33IsRolloverWindow(state) ? "YES" : "NO"
    );
+
+   string news_reason="";
+   bool news_lock=V33NewsLockActive(server_now,InpNewsPreMinutes,InpNewsPostMinutes,news_reason);
+   if(news_lock)
+   {
+      PrintFormat("V33.20 NEWS GATE | blocked | reason=%s",news_reason);
+      return;
+   }
+
+   if(InpRequireNewsData && !g_v33_news_loaded)
+   {
+      Print("V33.20 NEWS GATE | blocked | required news CSV not loaded");
+      return;
+   }
 
    if(!V33CanReadSetups(state))
       return;

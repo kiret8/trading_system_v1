@@ -1,4 +1,5 @@
 #property strict
+#include "V33_20_Time.mqh"
 
 enum V33SessionState
 {
@@ -71,4 +72,31 @@ string V33SessionStateToString(V33SessionState state)
       case V33_SESSION_WEEKEND:  return "WEEKEND";
       default:                   return "CLOSED";
    }
+}
+
+
+V33SessionState V33GetSessionStateSkopje(
+   datetime server_time,
+   int start_hour,
+   int start_minute,
+   int end_hour,
+   int end_minute,
+   int rollover_hour,
+   int rollover_minute,
+   int restore_hour,
+   int restore_minute
+)
+{
+   datetime skopje_time=V33ServerToSkopje(server_time);
+   return V33GetSessionState(
+      skopje_time,
+      start_hour,
+      start_minute,
+      end_hour,
+      end_minute,
+      rollover_hour,
+      rollover_minute,
+      restore_hour,
+      restore_minute
+   );
 }

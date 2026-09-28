@@ -384,7 +384,7 @@ bool V33DavidPaulSignal(
 
    double target=bullish ? entry+2.0*risk : entry-2.0*risk;
 
-   V33AddSignal(out,"david_paul_reverse_divergence",bullish ? "bullish":"bearish",
+   V33SetSignal(out,"david_paul_reverse_divergence",bullish ? "bullish":"bearish",
                 best_time,m15[conf15].time,m5[trig].time,entry,stop,target,reason,best_tf,0);
    return true;
 }
@@ -518,7 +518,7 @@ bool V33PriceActionSignal(
       return false;
    double target=bullish ? entry+2.0*risk : entry-2.0*risk;
 
-   V33AddSignal(out,"price_action",bullish?"bullish":"bearish",
+   V33SetSignal(out,"price_action",bullish?"bullish":"bearish",
                 origin_time,m15[conf].time,m5[trig].time,entry,stop,target,reason,"H1",0);
    return true;
 }
@@ -701,7 +701,7 @@ bool V33TrendlineSignal(
          continue;
       double target=bull ? entry+2.0*risk : entry-2.0*risk;
 
-      V33AddSignal(out,"trendline_break",bull?"bullish":"bearish",origin,m15[conf].time,
+      V33SetSignal(out,"trendline_break",bull?"bullish":"bearish",origin,m15[conf].time,
                    m5[trig].time,entry,stop,target,why2,"H1",tc);
       return true;
    }
@@ -748,7 +748,7 @@ bool V33TrendlineSignal(
          continue;
       double target=bull ? entry+2.0*risk : entry-2.0*risk;
 
-      V33AddSignal(out,"trendline_break",bull?"bullish":"bearish",m15[i].time,m15[conf2].time,
+      V33SetSignal(out,"trendline_break",bull?"bullish":"bearish",m15[i].time,m15[conf2].time,
                    m5[trig].time,entry,stop,target,why2,"M15",tc);
       return true;
    }

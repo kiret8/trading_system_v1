@@ -73,11 +73,11 @@ void V33ParityRecord(V33Signal &s)
 
    FileWrite(
       g_v33_parity_handle,
-      TimeToString(s.trigger_time,TIME_DATE|TIME_SECONDS),
+      TimeToString(V33ServerToUTC(s.trigger_time),TIME_DATE|TIME_SECONDS),
       s.strategy,
       s.direction,
-      TimeToString(s.origin_time,TIME_DATE|TIME_SECONDS),
-      TimeToString(s.confirmation_time,TIME_DATE|TIME_SECONDS),
+      TimeToString(V33ServerToUTC(s.origin_time),TIME_DATE|TIME_SECONDS),
+      TimeToString(V33ServerToUTC(s.confirmation_time),TIME_DATE|TIME_SECONDS),
       DoubleToString(s.entry_price,_Digits),
       DoubleToString(s.stop_price,_Digits),
       DoubleToString(s.target_price,_Digits),

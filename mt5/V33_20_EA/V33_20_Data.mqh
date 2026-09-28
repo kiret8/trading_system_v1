@@ -98,6 +98,28 @@ bool V33IsPivotLow(const MqlRates &rates[], int count, int i, int left=2, int ri
    return true;
 }
 
+double V33RawStochK(const MqlRates &rates[], int count, int idx, int period=14)
+{
+   if(idx < period-1)
+      return EMPTY_VALUE;
+
+   double hi = -DBL_MAX;
+   double lo = DBL_MAX;
+   for(int i=idx-period+1; i<=idx; i++)
+   {
+      if(rates[i].high > hi)
+         hi = rates[i].high;
+      if(rates[i].low < lo)
+         lo = rates[i].low;
+   }
+
+   double span = hi - lo;
+   if(span <= 0.0)
+      return EMPTY_VALUE;
+
+   return 100.0 * (rates[idx].close - lo) / span;
+}
+
 bool V33StochKDAt(
    const MqlRates &rates[],
    int count,
@@ -109,75 +131,62 @@ bool V33StochKDAt(
    double &d_out
 )
 {
-   k_out = 0.0;
-   d_out = 0.0;
-   if(idx < k_period + smooth_k + smooth_d - 3)
+   k_out = EMPTY_VALUE;
+   d_out = EMPTY_VALUE;
+
+   int first = idx - smooth_k - smooth_d + 2;
+   if(first < k_period-1)
       return false;
 
-   double raw[];
-   ArrayResize(raw, smooth_k + smooth_d + 8);
-   int raw_needed = smooth_k + smooth_d + 4;
-   if(idx - raw_needed + 1 < 0)
-      return false;
+   double k_values[];
+   ArrayResize(k_values, smooth_k + smooth_d - 1);
 
-   double smooth[];
-   ArrayResize(smooth, smooth_d + 8);
-
-   int raw_start = idx - (smooth_k + smooth_d + 2);
-   int raw_end = idx;
-   int raw_count = raw_end - raw_start + 1;
-   if(raw_start < 0 || raw_count < raw_needed)
-      return false;
-
-   for(int j=0; j<raw_count; j++)
+   int needed = ArraySize(k_values);
+   for(int j=0; j<needed; j++)
    {
-      int at = raw_start + j;
-      double hi = V33Highest(rates, at-k_period+1, at);
-      double lo = V33Lowest(rates, at-k_period+1, at);
-      double span = hi - lo;
-      raw[j] = (span > 0.0 ? 100.0 * (rates[at].close - lo) / span : 0.0);
+      double raw = V33RawStochK(rates, count, first+j);
+      if(raw == EMPTY_VALUE)
+         return false;
+      k_values[j] = raw;
    }
 
-   int smooth_count = raw_count - smooth_k + 1;
-   if(smooth_count < smooth_d)
+   // Smoothed %K at idx = SMA(smooth_k) of the last smooth_k raw values.
+   int k3_last = needed-1;
+   double sum_k = 0.0;
+   for(int j=k3_last-smooth_k+1; j<=k3_last; j++)
+      sum_k += k_values[j];
+   k_out = sum_k / smooth_k;
+
+   // %D = SMA(smooth_d) of the most recent smooth_k-smoothed values.
+   if(needed < smooth_k + smooth_d - 1)
       return false;
 
-   int sbase = smooth_count - (smooth_d + 1);
-   if(sbase < 0)
-      sbase = 0;
-
-   for(int s=sbase; s<smooth_count; s++)
+   double dsum = 0.0;
+   for(int n=0; n<smooth_d; n++)
    {
-      double sum = 0.0;
-      for(int q=0; q<smooth_k; q++)
-         sum += raw[s+q];
-      smooth[s] = sum / smooth_k;
+      int end_raw = k3_last-n;
+      int start_raw = end_raw-smooth_k+1;
+      double ks = 0.0;
+      for(int j=start_raw; j<=end_raw; j++)
+         ks += k_values[j];
+      dsum += ks / smooth_k;
    }
-
-   int last_s = smooth_count - 1;
-   if(last_s < smooth_d - 1)
-      return false;
-
-   double sum_d = 0.0;
-   for(int q=0; q<smooth_d; q++)
-      sum_d += smooth[last_s-q];
-
-   double k_last = smooth[last_s];
-   k_out = k_last;
-   d_out = sum_d / smooth_d;
+   d_out = dsum / smooth_d;
    return true;
 }
 
 double V33EMAAt(const MqlRates &rates[], int count, int idx, int period=89)
 {
    if(idx < 0 || idx >= count)
-      return 0.0;
+      return EMPTY_VALUE;
+   if(idx < period-1)
+      return EMPTY_VALUE;
 
    double alpha = 2.0 / (period + 1.0);
    double ema = rates[0].close;
 
    for(int i=1; i<=idx; i++)
-      ema = alpha * rates[i].close + (1.0 - alpha) * ema;
+      ema = alpha * rates[i].close + (1.0-alpha) * ema;
 
    return ema;
 }
@@ -185,25 +194,21 @@ double V33EMAAt(const MqlRates &rates[], int count, int idx, int period=89)
 double V33ATRAt(const MqlRates &rates[], int count, int idx, int period=14)
 {
    if(idx < period)
-      return 0.0;
+      return EMPTY_VALUE;
 
    double sum = 0.0;
-   int start = idx - period + 1;
+   int start = idx-period+1;
 
    for(int i=start; i<=idx; i++)
    {
-      double prev = i > 0 ? rates[i-1].close : rates[i].close;
-      double tr1 = rates[i].high - rates[i].low;
-      double tr2 = MathAbs(rates[i].high - prev);
-      double tr3 = MathAbs(rates[i].low - prev);
-      sum += MathMax(tr1, MathMax(tr2, tr3));
+      double prev_close = (i > 0 ? rates[i-1].close : rates[i].close);
+      double tr = MathMax(
+         rates[i].high-rates[i].low,
+         MathMax(MathAbs(rates[i].high-prev_close), MathAbs(rates[i].low-prev_close))
+      );
+      sum += tr;
    }
    return sum / period;
-}
-
-string V33DirectionToString(bool bullish)
-{
-   return bullish ? "bullish" : "bearish";
 }
 
 void V33AddSignal(

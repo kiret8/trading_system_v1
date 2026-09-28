@@ -72,6 +72,7 @@ def test_high_impact_exit_cutoffs_only_include_scheduled_news():
             "published_at": scheduled,
             "event_at": scheduled,
             "impact": "high",
+            "currency": "USD",
             "scheduled": True,
             "importance_stars": 3,
         },
@@ -87,6 +88,19 @@ def test_high_impact_exit_cutoffs_only_include_scheduled_news():
     assert cutoffs == [
         (pd.Timestamp("2025-01-06T11:57:00Z"), "high_impact_news_force_close_scheduled")
     ]
+
+
+def test_non_usd_high_impact_event_does_not_create_force_close_cutoff():
+    event = datetime(2025, 1, 6, 12, 0, tzinfo=UTC)
+    events = pd.DataFrame([{
+        "published_at": event,
+        "event_at": event,
+        "impact": "high",
+        "currency": "GBP",
+        "scheduled": True,
+        "importance_stars": 3,
+    }])
+    assert high_impact_exit_cutoffs(events) == []
 
 
 def test_breaking_news_does_not_force_close_at_publication_path():

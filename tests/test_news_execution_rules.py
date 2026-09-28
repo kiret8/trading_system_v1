@@ -200,6 +200,33 @@ def test_daily_gdelt_context_is_unavailable_during_same_day():
     assert next_day.news_lock_active is False
 
 
+def test_unavailable_daily_gdelt_context_is_ignored_by_replay():
+    from trading_system.fundamental.replay import snapshot_at
+
+    daily = pd.DataFrame([{
+        "day": "2025-06-15",
+        "available_at": "2025-06-16T00:00:00Z",
+        "availability_status": "unavailable",
+        "source_kind": "unavailable",
+        "availability_error": "GDELT outage",
+        "gold_bias": "bullish",
+        "usd_bias": "bullish",
+        "gold_relevance": 1.0,
+        "usd_relevance": 1.0,
+        "confidence": 1.0,
+        "topics": ["geopolitics"],
+    }])
+    snap = snapshot_at(
+        pd.DataFrame(),
+        pd.Timestamp("2025-06-16T00:05:00Z"),
+        daily_context=daily,
+    )
+    assert not snap.available
+    assert snap.news_lock_active is False
+    assert snap.gold_bias == "neutral"
+    assert snap.usd_bias == "neutral"
+
+
 def test_daily_gdelt_context_never_creates_news_lock():
     from trading_system.fundamental.replay import snapshot_at
 

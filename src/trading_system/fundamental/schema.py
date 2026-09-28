@@ -26,6 +26,7 @@ class NewsEvent:
     source: str
     title: str
     event_type: str
+    currency: str | None = None
     impact: str
     scheduled: bool
     importance_stars: int | None
@@ -42,6 +43,9 @@ class NewsEvent:
     previous: float | None = None
 
     def __post_init__(self) -> None:
+        if self.currency is not None:
+            normalized_currency = str(self.currency).strip().upper()
+            object.__setattr__(self, "currency", normalized_currency or None)
         if self.event_type not in EVENT_TYPES:
             raise ValueError(f"Unsupported event_type: {self.event_type}")
         if self.impact not in IMPACT_LEVELS:

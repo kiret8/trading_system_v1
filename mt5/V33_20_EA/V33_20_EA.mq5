@@ -108,6 +108,9 @@ void OnTick()
       V33IsRolloverWindow(state) ? "YES" : "NO"
    );
 
+   if(!V33CanReadSetups(state))
+      return;
+
    // Stage 1 native signal diagnostics. No orders are sent yet.
    // This lets us compile and inspect the native signal engine before parity validation.
    MqlRates d1[], h4[], h1[], m15[], m5[];

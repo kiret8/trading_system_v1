@@ -659,11 +659,6 @@ bool V33TrendlineSignal(
 {
    // We scan only the recent causal origin window. H1 origins have up to 16 M15
    // confirmation bars; M15 origins use the same downstream confirmation role.
-   for(int tf=0;tf<2;tf++)
-   {
-      const MqlRates *frame = NULL; // placeholder to keep this function branch-free in the source layout
-   }
-
    int max_h1=MathMin(n1-1,90);
    for(int i=MathMax(10,n1-max_h1);i<n1;i++)
    {

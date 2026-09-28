@@ -34,6 +34,8 @@ class FundamentalSnapshot:
 def prepare_news_events(events: pd.DataFrame | None) -> pd.DataFrame:
     if events is None or events.empty:
         return pd.DataFrame()
+    if events.attrs.get("_prepared_news_events") is True:
+        return events
     x = events.copy()
     if "published_at" not in x.columns:
         return pd.DataFrame()
@@ -62,7 +64,9 @@ def prepare_news_events(events: pd.DataFrame | None) -> pd.DataFrame:
     ):
         if col not in x.columns:
             x[col] = default
-    return x.dropna(subset=["published_at"]).sort_values("published_at").reset_index(drop=True)
+    out = x.dropna(subset=["published_at"]).sort_values("published_at").reset_index(drop=True)
+    out.attrs["_prepared_news_events"] = True
+    return out
 
 
 def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
@@ -75,6 +79,8 @@ def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
     """
     if events is None or events.empty:
         return pd.DataFrame()
+    if events.attrs.get("_prepared_daily_context") is True:
+        return events
     x = events.copy()
     if "available_at" in x.columns:
         x["published_at"] = pd.to_datetime(x["available_at"], utc=True, errors="coerce")
@@ -128,7 +134,9 @@ def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
         )
     if "availability_error" not in x.columns:
         x["availability_error"] = ""
-    return x.dropna(subset=["published_at"]).sort_values("published_at").reset_index(drop=True)
+    out = x.dropna(subset=["published_at"]).sort_values("published_at").reset_index(drop=True)
+    out.attrs["_prepared_daily_context"] = True
+    return out
 
 
 def _daily_context_events_at(events: pd.DataFrame | None, now: pd.Timestamp) -> pd.DataFrame:
@@ -147,43 +155,55 @@ def news_lock_at(
     pre_minutes: int = 15,
     post_minutes: int = 15,
 ) -> tuple[bool, str]:
-    if events.empty:
+    """Vectorized scheduled-news lock check.
+
+    Only scheduled USD high-impact events can block setup reading. The previous
+    row-by-row evaluator was correct but extremely expensive when replaying
+    thousands of historical setup timestamps.
+    """
+    if events is None or events.empty:
         return False, "no_news_data"
+
     now = pd.Timestamp(now)
     if now.tzinfo is None:
         now = now.tz_localize("UTC")
     else:
         now = now.tz_convert("UTC")
-    for row in events.itertuples(index=False):
-        published = getattr(row, "published_at")
-        scheduled = bool(getattr(row, "scheduled", False))
-        event_at = getattr(row, "event_at", pd.NaT)
-        event_time = event_at if scheduled and pd.notna(event_at) else published
-        if pd.isna(event_time):
-            continue
-        lock = evaluate_news_lock(
-            now.to_pydatetime(),
-            event_time=pd.Timestamp(event_time).to_pydatetime(),
-            impact=str(getattr(row, "impact", "low")),
-            currency=getattr(row, "currency", None),
-            scheduled=scheduled,
-            importance_stars=(
-                int(getattr(row, "importance_stars"))
-                if getattr(row, "importance_stars", pd.NA) is not pd.NA
-                and pd.notna(getattr(row, "importance_stars"))
-                else None
-            ),
-            relevance=float(max(
-                pd.to_numeric(getattr(row, "usd_relevance", 0.0), errors="coerce") or 0.0,
-                pd.to_numeric(getattr(row, "gold_relevance", 0.0), errors="coerce") or 0.0,
-            )),
-            pre_minutes=pre_minutes,
-            post_minutes=post_minutes,
-            breaking_pre_minutes=0,
-            breaking_post_minutes=post_minutes,
-        )
-        if lock.blocked:
-            return True, lock.reason
+
+    scheduled = (
+        events["scheduled"].fillna(False).astype(bool)
+        if "scheduled" in events.columns
+        else events["event_at"].notna() if "event_at" in events.columns else pd.Series(False, index=events.index)
+    )
+    impact = (
+        events["impact"].astype("string").str.strip().str.lower()
+        if "impact" in events.columns
+        else pd.Series("low", index=events.index, dtype="string")
+    )
+    currency = (
+        events["currency"].astype("string").str.strip().str.upper()
+        if "currency" in events.columns
+        else pd.Series(pd.NA, index=events.index, dtype="string")
+    )
+
+    candidates = events.index[scheduled & impact.eq("high") & currency.eq("USD")]
+    if len(candidates) == 0:
+        return False, "outside_news_window"
+
+    if "event_at" in events.columns:
+        event_times = pd.to_datetime(events.loc[candidates, "event_at"], utc=True, errors="coerce")
+    else:
+        event_times = pd.Series(pd.NaT, index=candidates, dtype="datetime64[ns, UTC]")
+
+    if "published_at" in events.columns:
+        published = pd.to_datetime(events.loc[candidates, "published_at"], utc=True, errors="coerce")
+        event_times = event_times.where(event_times.notna(), published)
+
+    start = now - pd.Timedelta(minutes=pre_minutes)
+    end = now + pd.Timedelta(minutes=post_minutes)
+    blocked = event_times.notna() & event_times.ge(start) & event_times.le(end)
+    if bool(blocked.any()):
+        return True, "high_impact_news_window"
     return False, "outside_news_window"
 
 
@@ -251,16 +271,36 @@ def snapshot_at(
 
     state = build_macro_state(available, now, lookback_hours=lookback_hours)
     blocked, lock_reason = news_lock_at(x, now, pre_minutes=pre_minutes, post_minutes=post_minutes)
-    active = 0
-    for row in x.itertuples(index=False):
-        event_time = getattr(row, "event_at", pd.NaT)
-        scheduled = bool(getattr(row, "scheduled", False))
-        ref_time = event_time if scheduled and pd.notna(event_time) else getattr(row, "published_at")
-        if pd.isna(ref_time):
-            continue
-        delta = (pd.Timestamp(ref_time) - now).total_seconds()
-        if -post_minutes * 60 <= delta <= pre_minutes * 60 and str(getattr(row, "impact", "low")).lower() == "high" and str(getattr(row, "currency", "") or "").upper() == "USD" and scheduled:
-            active += 1
+
+    scheduled = (
+        x["scheduled"].fillna(False).astype(bool)
+        if "scheduled" in x.columns
+        else x["event_at"].notna() if "event_at" in x.columns else pd.Series(False, index=x.index)
+    )
+    impact = (
+        x["impact"].astype("string").str.strip().str.lower()
+        if "impact" in x.columns
+        else pd.Series("low", index=x.index, dtype="string")
+    )
+    currency = (
+        x["currency"].astype("string").str.strip().str.upper()
+        if "currency" in x.columns
+        else pd.Series(pd.NA, index=x.index, dtype="string")
+    )
+    candidate_mask = scheduled & impact.eq("high") & currency.eq("USD")
+    if "event_at" in x.columns:
+        active_times = pd.to_datetime(x.loc[candidate_mask, "event_at"], utc=True, errors="coerce")
+    else:
+        active_times = pd.Series(pd.NaT, index=x.index[candidate_mask], dtype="datetime64[ns, UTC]")
+    published_active = pd.to_datetime(x.loc[candidate_mask, "published_at"], utc=True, errors="coerce")
+    active_times = active_times.where(active_times.notna(), published_active)
+    active = int(
+        (
+            active_times.notna()
+            & active_times.ge(now - pd.Timedelta(minutes=post_minutes))
+            & active_times.le(now + pd.Timedelta(minutes=pre_minutes))
+        ).sum()
+    )
 
     return FundamentalSnapshot(
         timestamp=now,

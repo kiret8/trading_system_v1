@@ -124,18 +124,32 @@ void OnTick()
       return;
    }
 
-   V33Signal signals[];
-   bool dp = V33DavidPaulSignal(d1,h4,h1,m15,m5,closed_m5_time,signals);
-   bool pa = V33PriceActionSignal(d1,ArraySize(d1),h4,ArraySize(h4),h1,ArraySize(h1),m15,ArraySize(m15),m5,ArraySize(m5),closed_m5_time,signals);
-   bool tl = V33TrendlineSignal(h1,ArraySize(h1),m15,ArraySize(m15),m5,ArraySize(m5),closed_m5_time,signals);
+   V33Signal signals[3];
+   int signal_count=0;
+   V33Signal s;
+   if(V33DavidPaulSignal(h4,ArraySize(h4),h1,ArraySize(h1),m15,ArraySize(m15),m5,ArraySize(m5),closed_m5_time,s))
+   {
+      signals[signal_count]=s;
+      signal_count++;
+   }
+   if(V33PriceActionSignal(d1,ArraySize(d1),h4,ArraySize(h4),h1,ArraySize(h1),m15,ArraySize(m15),m5,ArraySize(m5),closed_m5_time,s))
+   {
+      signals[signal_count]=s;
+      signal_count++;
+   }
+   if(V33TrendlineSignal(h1,ArraySize(h1),m15,ArraySize(m15),m5,ArraySize(m5),closed_m5_time,s))
+   {
+      signals[signal_count]=s;
+      signal_count++;
+   }
 
-   if(ArraySize(signals) == 0)
+   if(signal_count == 0)
    {
       PrintFormat("V33.20 SIGNAL | %s | none", TimeToString(closed_m5_time,TIME_DATE|TIME_MINUTES));
       return;
    }
 
-   for(int i=0; i<ArraySize(signals); i++)
+   for(int i=0; i<signal_count; i++)
    {
       PrintFormat(
          "V33.20 SIGNAL | %s | strategy=%s | direction=%s | setup_tf=%s | origin=%s | confirm=%s | trigger=%s | entry=%.3f | sl=%.3f | tp=%.3f | reason=%s | touches=%d",

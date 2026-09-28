@@ -16,7 +16,7 @@ UTC = timezone.utc
 def test_three_star_calendar_lock_15_minutes_before_and_after():
     event = datetime(2026, 9, 16, 18, 0, tzinfo=UTC)
     assert evaluate_news_lock(event - timedelta(minutes=15), event_time=event, impact="high", currency="USD", scheduled=True, importance_stars=3, relevance=1).blocked
-    assert evaluate_news_lock(event + timedelta(minutes=15), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
+    assert evaluate_news_lock(event + timedelta(minutes=15), event_time=event, impact="high", currency="USD", scheduled=True, importance_stars=3, relevance=1).blocked
     assert not evaluate_news_lock(event - timedelta(minutes=15, seconds=1), event_time=event, impact="high", scheduled=True, importance_stars=3, relevance=1).blocked
 
 

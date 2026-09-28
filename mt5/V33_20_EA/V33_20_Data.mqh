@@ -240,3 +240,32 @@ void V33AddSignal(
    signals[n].setup_tf = setup_tf;
    signals[n].touches = touches;
 }
+
+
+void V33SetSignal(
+   V33Signal &out,
+   string strategy,
+   string direction,
+   datetime origin_time,
+   datetime confirmation_time,
+   datetime trigger_time,
+   double entry,
+   double stop,
+   double target,
+   string reason,
+   string setup_tf,
+   int touches=0
+)
+{
+   out.strategy = strategy;
+   out.direction = direction;
+   out.origin_time = origin_time;
+   out.confirmation_time = confirmation_time;
+   out.trigger_time = trigger_time;
+   out.entry_price = entry;
+   out.stop_price = stop;
+   out.target_price = target;
+   out.reason = reason;
+   out.setup_tf = setup_tf;
+   out.touches = touches;
+}

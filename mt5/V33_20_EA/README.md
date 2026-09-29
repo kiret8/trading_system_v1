@@ -1,94 +1,71 @@
 # V33.20 native MT5 EA
 
-This directory is the native MQL5 execution/test implementation of the Python V33.20 reference system.
+Native MQL5 implementation of the V33.20 three-strategy execution system.
 
-## Architecture
-
-Reference system:
-
-D1 -> H4 -> H1 -> M15 -> M5
-
-Strategies:
+## Enabled strategies
 
 - David Paul reverse divergence
 - Price Action
 - Trendline Break
 
-Execution and risk rules to preserve:
+SMC is intentionally excluded from this EA build.
 
-- 0.5% default risk, hard capped at 1%
-- daily setup-reading window: 00:45-22:45 Europe/Skopje
-- weekends closed
-- rollover handling for open positions
-- scheduled USD high-impact news: T-15/T+15 setup lock
-- scheduled USD high-impact news: T-3 forced-close
-- multi-target/partial handling where present
-- broker-native spread and execution
-- account-aware position sizing
+## Full lifecycle
 
-## Fundamentals
+The EA now runs a persistent causal state machine:
 
-The Python V33.20 pipeline reads historical scheduled calendar events plus GDELT daily geopolitical context.
+D1/H4 context -> H4/H1/M15 strategy origin -> M15 confirmation -> M5 trigger -> broker-native order.
 
-Important distinction:
+Pending origins survive across bars instead of recomputing only the latest setup.
 
-- Fundamental context is a SOFT factor in the current Python implementation.
-- It is attached to SMC trade plans as descriptive macro context and score.
-- It does NOT hard-block a valid SMC setup because of macro conflict.
-- The HARD historical news gate is scheduled USD high-impact news only.
-- Non-USD high-impact events are context-only and do not create the setup lock or T-3 forced close.
+## Execution and protection
 
-For MT5 parity, the fundamental data path is split into:
-1. native scheduled-news gating for the hard USD high-impact rule;
-2. optional imported fundamental-context records for audit and soft context.
+- Default risk: 0.5% per trade
+- Hard risk cap: 1%
+- Maximum open V33 positions: 7
+- Broker-native volume sizing
+- Market execution with configurable deviation
+- TP = 2R for all three enabled strategies
+- Scheduled USD high-impact news: T-15/T+15 new-entry lock
+- Scheduled USD high-impact news: T-3 force-close
+- Setup-reading session: 00:45-22:45 Europe/Skopje weekdays
+- Weekend: no new setups
+- 22:45 Europe/Skopje: remove SL from open V33 positions and persist the original SL
+- 00:15 Europe/Skopje: restore the original SL
+- If the stored SL is already breached when restoration is due, the EA closes the position rather than restoring an invalid stop
+- Position management remains tick-driven even when setup generation is blocked
 
-## Development rule
+## Parity
 
-The EA is intentionally shipped with trading disabled (InpEnableTrading=false) until Python/MQL5 signal parity is verified.
+The previous bootstrap used a single latest-origin calculation and reached only 26 native David Paul signals versus 525 Python reference plans in the supplied historical comparison, while Price Action and Trendline were much closer. This build replaces that architecture with persistent pending lifecycles.
 
-Migration order:
-1. session/risk/execution primitives;
-2. exact signal parity for each strategy;
-3. historical parity harness;
-4. MT5 Strategy Tester on broker real ticks;
-5. demo forward test;
-6. small live capital.
+The native EA is intentionally causal for live trading: pivot-based origins are only recognized after the right-side bars close. Therefore exact historical row-for-row equality with the Python backfill is not guaranteed.
 
-Do not enable live trading from the bootstrap build.
+## News file
 
-## MT5 testing
+The EA reads:
 
-For the definitive tester run, use the broker XAUUSD symbol and the Strategy Tester with Every tick based on real ticks where available. MetaTrader documents this mode as using broker-provided real tick history and notes that spread can vary within a minute.
+Common\Files\V33_20\news_events.csv
 
-The current bootstrap EA does not place orders. It is the foundation for the parity implementation.
+Header:
 
-
-## Historical news file for MT5 Strategy Tester
-
-The EA reads historical news from the MT5 **Common Files** directory.
-
-1. From the repository root, run:
-   \`\`\`powershell
-   python scripts/export_v33_news_for_mt5.py
-   \`\`\`
-   This reads \`data/processed/fundamental/news_events.parquet\` and creates:
-   \`mt5/V33_20_EA/news_events.csv\`.
-
-2. Copy that CSV into the MetaTrader **Common Files** folder as:
-   \`\`\`
-   V33_20\news_events.csv
-   \`\`\`
-
-   In MT5 you can open the exact location with:
-   **File -> Open Data Folder**, then navigate to the terminal's common-files location used by \`FILE_COMMON\`.
-   If the \`V33_20\` folder does not exist, create it.
-
-3. Keep:
-   \`InpNewsCsvFile = "V33_20/news_events.csv"\`
-
-The CSV header is:
-\`\`\`
 event_at,currency,impact,scheduled
-\`\`\`
 
-The exported timestamps are UTC. The native gate only hard-blocks scheduled USD high-impact events for T-15..T+15 and uses T-3 for the forced-close rule. Non-USD events remain available in the file but are not hard gates.
+Only scheduled USD high-impact events create the hard lock and T-3 force close.
+
+## Tester
+
+Execution validation settings:
+
+- Symbol: XAUUSD
+- Period: M5
+- Model: Every tick based on real ticks
+- InpRiskFraction=0.005
+- InpEnableTrading=true
+- InpRequireNewsData=true
+- InpRunNewsSelfTest=false
+- InpEnableParityRecording=true
+
+Use a short execution-validation period first. The objective is to verify market orders, SL/TP, news force-close and rollover SL handling before a long historical run.
+
+Keep InpEnableTrading=false for unattended live operation until demo validation is complete.

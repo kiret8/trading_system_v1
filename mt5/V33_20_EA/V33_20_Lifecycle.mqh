@@ -574,6 +574,35 @@ bool V33XPatternEvent(
    return false;
 }
 
+double V33XMedianPriorRanges(
+   const MqlRates &rates[],int count,int i,int lookback=20
+)
+{
+   if(i<lookback || i>=count)
+      return EMPTY_VALUE;
+
+   double v[];
+   ArrayResize(v,lookback);
+   for(int j=0;j<lookback;j++)
+      v[j]=MathMax(rates[i-lookback+j].high-rates[i-lookback+j].low,0.0);
+
+   for(int a=1;a<lookback;a++)
+   {
+      double key=v[a];
+      int b=a-1;
+      while(b>=0 && v[b]>key)
+      {
+         v[b+1]=v[b];
+         b--;
+      }
+      v[b+1]=key;
+   }
+
+   return ((lookback%2)!=0)
+      ? v[lookback/2]
+      : 0.5*(v[lookback/2-1]+v[lookback/2]);
+}
+
 // ---------- H1 supply/demand zone engine used by PA level confluence ----------
 
 bool V33XZoneOverlap(

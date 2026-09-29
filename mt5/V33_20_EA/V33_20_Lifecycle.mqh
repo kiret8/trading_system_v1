@@ -1737,6 +1737,51 @@ void V33XBootstrapTF(
 
 
 
+void V33InitializeEngine(
+   const MqlRates &d1[],int nd1,
+   const MqlRates &h4[],int n4,
+   const MqlRates &h1[],int n1,
+   const MqlRates &m15[],int n15,
+   const MqlRates &m5[],int n5
+)
+{
+   ArrayFree(g_v33_pending);
+      ArrayFree(g_v33_zones_h1);
+      g_v33_pa_last_bull_rejection=0;
+      g_v33_pa_last_bear_rejection=0;
+      g_v33_pa_last_bull_outside=0;
+      g_v33_pa_last_bear_outside=0;
+      g_v33_pa_last_bull_engulf=0;
+      g_v33_pa_last_bear_engulf=0;
+      g_v33_pa_last_bull_pinbar=0;
+      g_v33_pa_last_bear_pinbar=0;
+      g_v33_pa_last_bull_inside_break=0;
+      g_v33_pa_last_bear_inside_break=0;
+      g_v33_pa_last_bull_break_retest=0;
+      g_v33_pa_last_bear_break_retest=0;
+   
+      // Bootstrap H1 zones over the available causal history.
+      for(int i=5;i<n1;i++)
+      {
+         MqlRates tmp[];
+         ArrayResize(tmp,i+1);
+         for(int k=0;k<=i;k++)
+            tmp[k]=h1[k];
+         V33XDetectNewH1Zone(tmp,i+1);
+      }
+   
+      V33XBootstrapTF(h4,n4,g_v33_state_h4,"H4");
+      V33XBootstrapTF(h1,n1,g_v33_state_h1,"H1");
+      V33XBootstrapTF(m15,n15,g_v33_state_m15,"M15");
+      V33XBootstrapTF(m5,n5,g_v33_state_m5,"M5");
+   
+      g_v33_last_d1=nd1>0 ? d1[nd1-1].time : 0;
+      g_v33_last_h4=n4>0 ? h4[n4-1].time : 0;
+      g_v33_last_h1=n1>0 ? h1[n1-1].time : 0;
+      g_v33_last_m15=n15>0 ? m15[n15-1].time : 0;
+      g_v33_last_m5=n5>0 ? m5[n5-1].time : 0;
+}
+
 // ---------- Public engine entry ----------
 
 void V33InitializeLifecycle()
@@ -1768,42 +1813,10 @@ void V33RunLifecycle()
 
    if(!g_v33_engine_initialized)
    {
-      // Inline initialization of the causal strategy engine.
-      ArrayFree(g_v33_pending);
-         ArrayFree(g_v33_zones_h1);
-         g_v33_pa_last_bull_rejection=0;
-         g_v33_pa_last_bear_rejection=0;
-         g_v33_pa_last_bull_outside=0;
-         g_v33_pa_last_bear_outside=0;
-         g_v33_pa_last_bull_engulf=0;
-         g_v33_pa_last_bear_engulf=0;
-         g_v33_pa_last_bull_pinbar=0;
-         g_v33_pa_last_bear_pinbar=0;
-         g_v33_pa_last_bull_inside_break=0;
-         g_v33_pa_last_bear_inside_break=0;
-         g_v33_pa_last_bull_break_retest=0;
-         g_v33_pa_last_bear_break_retest=0;
-      
-         // Bootstrap H1 zones over the available causal history.
-         for(int i=5;i<n1;i++)
-         {
-            MqlRates tmp[];
-            ArrayResize(tmp,i+1);
-            for(int k=0;k<=i;k++)
-               tmp[k]=h1[k];
-            V33XDetectNewH1Zone(tmp,i+1);
-         }
-      
-         V33XBootstrapTF(h4,n4,g_v33_state_h4,"H4");
-         V33XBootstrapTF(h1,n1,g_v33_state_h1,"H1");
-         V33XBootstrapTF(m15,n15,g_v33_state_m15,"M15");
-         V33XBootstrapTF(m5,n5,g_v33_state_m5,"M5");
-      
-         g_v33_last_d1=nd1>0 ? d1[nd1-1].time : 0;
-         g_v33_last_h4=n4>0 ? h4[n4-1].time : 0;
-         g_v33_last_h1=n1>0 ? h1[n1-1].time : 0;
-         g_v33_last_m15=n15>0 ? m15[n15-1].time : 0;
-         g_v33_last_m5=n5>0 ? m5[n5-1].time : 0;
+      V33InitializeEngine(
+         d1,ArraySize(d1),h4,ArraySize(h4),h1,ArraySize(h1),
+         m15,ArraySize(m15),m5,ArraySize(m5)
+      );
       g_v33_engine_initialized=true;
 
       // Process the currently closed bars once so a strategy signal that is

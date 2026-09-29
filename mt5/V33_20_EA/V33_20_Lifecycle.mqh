@@ -1035,7 +1035,7 @@ void V33RunLifecycle()
       return;
    }
 
-   if(new_h4 || new_h1)
+   if(new_h4 || new_h1 || new_m15)
       V33DetectStrategyOrigins(d1,ArraySize(d1),h4,ArraySize(h4),h1,ArraySize(h1),m15,ArraySize(m15));
 
    if(new_h4)  g_v33_last_h4=newest_h4;

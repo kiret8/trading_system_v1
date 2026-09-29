@@ -1780,6 +1780,14 @@ void V33XInitializeEngine(
    g_v33_last_m5=n5>0 ? m5[n5-1].time : 0;
 }
 
+void V33XInitializeEngine(
+   const MqlRates &d1[],int nd1,
+   const MqlRates &h4[],int n4,
+   const MqlRates &h1[],int n1,
+   const MqlRates &m15[],int n15,
+   const MqlRates &m5[],int n5
+);
+
 // ---------- Public engine entry ----------
 
 void V33InitializeLifecycle()

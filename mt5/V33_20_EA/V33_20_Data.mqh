@@ -78,7 +78,7 @@ bool V33IsPivotHigh(const MqlRates &rates[], int count, int i, int left=2, int r
       if(v < rates[i-k].high)
          return false;
    for(int k=1; k<=right; k++)
-      if(v <= rates[i+k].high)
+      if(v < rates[i+k].high)
          return false;
    return true;
 }
@@ -93,7 +93,7 @@ bool V33IsPivotLow(const MqlRates &rates[], int count, int i, int left=2, int ri
       if(v > rates[i-k].low)
          return false;
    for(int k=1; k<=right; k++)
-      if(v >= rates[i+k].low)
+      if(v > rates[i+k].low)
          return false;
    return true;
 }

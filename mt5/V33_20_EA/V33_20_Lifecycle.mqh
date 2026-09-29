@@ -13,8 +13,7 @@
 //
 // Python feature layers used by these strategies are reproduced here from their
 // source rules: OHLC price-action flags, 3/3 confirmed structure, 3-touch
-// trendlines with 0.15% tolerance, H1 supply/demand zones, SMC event primitives,
-// stochastic 14/3/3 and EMA89. Fundamentals remain soft context; scheduled
+// trendlines with 0.15% tolerance, H1 supply/demand zones, stochastic 14/3/3 and EMA89. Fundamentals remain soft context; scheduled
 // USD high-impact news is the hard entry/exit gate.
 
 struct V33PendingSetup
@@ -59,11 +58,6 @@ struct V33XTFState
    double   active_low_price;
    bool     broken_low;
    string   trend;
-
-   datetime sweep_high_time;
-   double   sweep_high_price;
-   datetime sweep_low_time;
-   double   sweep_low_price;
 
    V33XLine resistance_line;
    V33XLine support_line;
@@ -180,10 +174,6 @@ void V33XResetTFState(V33XTFState &s)
    s.active_low_price=0.0;
    s.broken_low=false;
    s.trend="";
-   s.sweep_high_time=0;
-   s.sweep_high_price=0.0;
-   s.sweep_low_time=0;
-   s.sweep_low_price=0.0;
    V33XResetLine(s.resistance_line);
    V33XResetLine(s.support_line);
    s.prev_res_start=0;
@@ -306,9 +296,9 @@ bool V33XBestLine(
    return true;
 }
 
-// ---------- Stateful structure + SMC state ----------
+// ---------- Stateful market-structure state ----------
 
-void V33XUpdateStructureAndSweep(
+void V33XUpdateStructure(
    MqlRates &rates[],int count,V33XTFState &s
 )
 {
@@ -316,7 +306,7 @@ void V33XUpdateStructureAndSweep(
    if(i<0)
       return;
 
-   // A 3/3 swing becomes confirmed on the current bar.
+   // Python market_structure.py: 3-left / 3-right unique confirmed swings.
    int p=i-3;
    if(p>=3)
    {
@@ -325,52 +315,27 @@ void V33XUpdateStructureAndSweep(
          s.active_high_time=rates[p].time;
          s.active_high_price=rates[p].high;
          s.broken_high=false;
-
-         s.sweep_high_time=rates[p].time;
-         s.sweep_high_price=rates[p].high;
       }
-
       if(V33XIsUniquePivotLow(rates,count,p,3,3))
       {
          s.active_low_time=rates[p].time;
          s.active_low_price=rates[p].low;
          s.broken_low=false;
-
-         s.sweep_low_time=rates[p].time;
-         s.sweep_low_price=rates[p].low;
       }
    }
 
-   // Structure detector: latest active swing only, each source swing breaks once.
-   if(s.active_high_time>0 && !s.broken_high && rates[i].close>s.active_high_price)
+   if(s.active_high_time>0 && !s.broken_high &&
+      rates[i].close>s.active_high_price)
    {
-      s.trend=(s.trend=="bearish" ? "bullish" : "bullish");
+      s.trend="bullish";
       s.broken_high=true;
    }
 
-   if(s.active_low_time>0 && !s.broken_low && rates[i].close<s.active_low_price)
+   if(s.active_low_time>0 && !s.broken_low &&
+      rates[i].close<s.active_low_price)
    {
-      s.trend=(s.trend=="bullish" ? "bearish" : "bearish");
+      s.trend="bearish";
       s.broken_low=true;
-   }
-
-   // Separate liquidity-sweep active levels, matching analysis.smc.
-   if(s.sweep_high_time>0 &&
-      rates[i].time>s.sweep_high_time &&
-      rates[i].high>s.sweep_high_price &&
-      rates[i].close<s.sweep_high_price)
-   {
-      s.sweep_high_time=0;
-      s.sweep_high_price=0.0;
-   }
-
-   if(s.sweep_low_time>0 &&
-      rates[i].time>s.sweep_low_time &&
-      rates[i].low<s.sweep_low_price &&
-      rates[i].close>s.sweep_low_price)
-   {
-      s.sweep_low_time=0;
-      s.sweep_low_price=0.0;
    }
 }
 
@@ -381,9 +346,6 @@ bool V33XStructureBullishEvent(
    int i=count-1;
    if(i<7)
       return false;
-
-   // Reconstruct event at the current bar without consuming the state twice:
-   // active source is already stored; broken=false means this bar can be first break.
    return s.active_high_time>0 &&
           !s.broken_high &&
           rates[i].close>s.active_high_price;
@@ -399,109 +361,6 @@ bool V33XStructureBearishEvent(
    return s.active_low_time>0 &&
           !s.broken_low &&
           rates[i].close<s.active_low_price;
-}
-
-bool V33XLiquiditySweepBullish(
-   const MqlRates &rates[],int count,V33XTFState &s
-)
-{
-   int i=count-1;
-   if(i<7)
-      return false;
-   return s.sweep_low_time>0 &&
-          rates[i].time>s.sweep_low_time &&
-          rates[i].low<s.sweep_low_price &&
-          rates[i].close>s.sweep_low_price;
-}
-
-bool V33XLiquiditySweepBearish(
-   const MqlRates &rates[],int count,V33XTFState &s
-)
-{
-   int i=count-1;
-   if(i<7)
-      return false;
-   return s.sweep_high_time>0 &&
-          rates[i].time>s.sweep_high_time &&
-          rates[i].high>s.sweep_high_price &&
-          rates[i].close<s.sweep_high_price;
-}
-
-double V33XMedianPriorRanges(
-   const MqlRates &rates[],int count,int i,int lookback=20
-)
-{
-   if(i<lookback || i>=count)
-      return EMPTY_VALUE;
-
-   double v[];
-   ArrayResize(v,lookback);
-   for(int j=0;j<lookback;j++)
-      v[j]=MathMax(
-         rates[i-lookback+j].high-rates[i-lookback+j].low,0.0
-      );
-
-   for(int a=1;a<lookback;a++)
-   {
-      double key=v[a];
-      int b=a-1;
-      while(b>=0 && v[b]>key)
-      {
-         v[b+1]=v[b];
-         b--;
-      }
-      v[b+1]=key;
-   }
-
-   return ((lookback%2)!=0)
-      ? v[lookback/2]
-      : 0.5*(v[lookback/2-1]+v[lookback/2]);
-}
-
-bool V33XDisplacement(
-   const MqlRates &rates[],int count,int i,bool bullish
-)
-{
-   if(i<20 || i>=count)
-      return false;
-
-   double med=V33XMedianPriorRanges(rates,count,i,20);
-   if(med==EMPTY_VALUE || med<=0.0)
-      return false;
-
-   double range=rates[i].high-rates[i].low;
-   double body=MathAbs(rates[i].close-rates[i].open);
-   if(range<=0.0)
-      return false;
-
-   bool dir=bullish
-      ? rates[i].close>rates[i].open
-      : rates[i].close<rates[i].open;
-
-   return dir && range>=1.50*med && body/range>=0.60;
-}
-
-bool V33XFVG(
-   const MqlRates &rates[],int count,int i,bool bullish
-)
-{
-   if(i<2 || i>=count)
-      return false;
-   return bullish
-      ? rates[i].low>rates[i-2].high
-      : rates[i].high<rates[i-2].low;
-}
-
-bool V33XOrderBlock(
-   const MqlRates &rates[],int count,int i,bool bullish
-)
-{
-   if(i<=0 || !V33XDisplacement(rates,count,i,bullish))
-      return false;
-
-   return bullish
-      ? rates[i-1].close<rates[i-1].open
-      : rates[i-1].close>rates[i-1].open;
 }
 
 // ---------- Exact price-action feature semantics ----------
@@ -1263,39 +1122,8 @@ bool V33XGenericConfirmation(
       return true;
    }
 
-   if(V33XLiquiditySweepBullish(m15,n15,g_v33_state_m15) && bullish)
-   {
-      reason="m15_smc_event";
-      return true;
-   }
-   if(V33XLiquiditySweepBearish(m15,n15,g_v33_state_m15) && !bullish)
-   {
-      reason="m15_smc_event";
-      return true;
-   }
-
-   if(V33XDisplacement(m15,n15,i,bullish))
-   {
-      reason="m15_smc_event";
-      return true;
-   }
-   if(V33XFVG(m15,n15,i,bullish))
-   {
-      reason="m15_smc_event";
-      return true;
-   }
-   if(V33XOrderBlock(m15,n15,i,bullish))
-   {
-      reason="m15_smc_event";
-      return true;
-   }
-
-   if(V33XStructureBullishEvent(m15,n15,g_v33_state_m15) && bullish)
-   {
-      reason="m15_structure_event";
-      return true;
-   }
-   if(V33XStructureBearishEvent(m15,n15,g_v33_state_m15) && !bullish)
+   if((bullish && V33XStructureBullishEvent(m15,n15,g_v33_state_m15)) ||
+      (!bullish && V33XStructureBearishEvent(m15,n15,g_v33_state_m15)))
    {
       reason="m15_structure_event";
       return true;
@@ -1364,37 +1192,8 @@ bool V33XGenericTrigger(
       return true;
    }
 
-   if(bullish && V33XLiquiditySweepBullish(m5,n5,g_v33_state_m5))
-   {
-      reason="m5_smc_event";
-      return true;
-   }
-   if(!bullish && V33XLiquiditySweepBearish(m5,n5,g_v33_state_m5))
-   {
-      reason="m5_smc_event";
-      return true;
-   }
-   if(V33XDisplacement(m5,n5,i,bullish))
-   {
-      reason="m5_smc_event";
-      return true;
-   }
-   if(V33XFVG(m5,n5,i,bullish))
-   {
-      reason="m5_smc_event";
-      return true;
-   }
-   if(V33XOrderBlock(m5,n5,i,bullish))
-   {
-      reason="m5_smc_event";
-      return true;
-   }
-   if(bullish && V33XStructureBullishEvent(m5,n5,g_v33_state_m5))
-   {
-      reason="m5_structure_event";
-      return true;
-   }
-   if(!bullish && V33XStructureBearishEvent(m5,n5,g_v33_state_m5))
+   if((bullish && V33XStructureBullishEvent(m5,n5,g_v33_state_m5)) ||
+      (!bullish && V33XStructureBearishEvent(m5,n5,g_v33_state_m5)))
    {
       reason="m5_structure_event";
       return true;
@@ -1785,7 +1584,7 @@ void V33XProcessM15Bar(const MqlRates &m15[],int n15)
    }
 
    // Now advance structure/sweep state so this bar's event is available to future bars.
-   V33XUpdateStructureAndSweep((MqlRates&)m15,n15,g_v33_state_m15);
+   V33XUpdateStructure((MqlRates&)m15,n15,g_v33_state_m15);
 }
 
 void V33XProcessM5Bar(
@@ -1862,7 +1661,7 @@ void V33XProcessM5Bar(
    }
 
    // Advance M5 event state after all pending setups inspected.
-   V33XUpdateStructureAndSweep((MqlRates&)m5,n5,g_v33_state_m5);
+   V33XUpdateStructure((MqlRates&)m5,n5,g_v33_state_m5);
 }
 
 // ---------- State initialization ----------
@@ -1889,7 +1688,7 @@ void V33XBootstrapTF(
       ArrayResize(tmp,n-from);
       for(int k=from;k<=i;k++)
          tmp[k-from]=rates[k];
-      V33XUpdateStructureAndSweep(tmp,n-from,s);
+      V33XUpdateStructure(tmp,n-from,s);
    }
 
    // Reconstruct current trendline candidates from recent confirmed pivots.
@@ -2006,7 +1805,7 @@ void V33RunLifecycle()
 
    if(new_h4)
    {
-      V33XUpdateStructureAndSweep(h4,ArraySize(h4),g_v33_state_h4);
+      V33XUpdateStructure(h4,ArraySize(h4),g_v33_state_h4);
       V33XProcessDPOrigin(h4,ArraySize(h4),"H4");
       g_v33_last_h4=h4[ArraySize(h4)-1].time;
    }
@@ -2014,7 +1813,7 @@ void V33RunLifecycle()
    if(new_h1)
    {
       V33XUpdateTrendlineState(h1,ArraySize(h1),g_v33_state_h1,"H1",true);
-      V33XUpdateStructureAndSweep(h1,ArraySize(h1),g_v33_state_h1);
+      V33XUpdateStructure(h1,ArraySize(h1),g_v33_state_h1);
       V33XDetectNewH1Zone(h1,ArraySize(h1));
       V33XProcessDPOrigin(h1,ArraySize(h1),"H1");
       V33XProcessPAOrigin(d1,ArraySize(d1),h4,ArraySize(h4),h1,ArraySize(h1));

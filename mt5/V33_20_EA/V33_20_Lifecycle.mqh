@@ -65,7 +65,7 @@ double V33MedianPriorRanges(const MqlRates &rates[],int count,int i,int lookback
       while(b>=0 && v[b]>key){v[b+1]=v[b];b--;}
       v[b+1]=key;
    }
-   return (lookback%2) ? v[lookback/2] : 0.5*(v[lookback/2-1]+v[lookback/2]);
+   return ((lookback%2)!=0) ? v[lookback/2] : 0.5*(v[lookback/2-1]+v[lookback/2]);
 }
 
 bool V33SMCFairValueGapAt(const MqlRates &rates[],int count,int i,bool bullish)

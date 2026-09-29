@@ -54,63 +54,6 @@ double V33LoadInitialSL(ulong ticket,double fallback)
    return fallback;
 }
 
-double V33MedianPriorRanges(const MqlRates &rates[],int count,int i,int lookback=20)
-{
-   if(i<lookback || i>=count) return EMPTY_VALUE;
-   double v[]; ArrayResize(v,lookback);
-   for(int j=0;j<lookback;j++) v[j]=MathMax(rates[i-lookback+j].high-rates[i-lookback+j].low,0.0);
-   for(int a=1;a<lookback;a++)
-   {
-      double key=v[a]; int b=a-1;
-      while(b>=0 && v[b]>key){v[b+1]=v[b];b--;}
-      v[b+1]=key;
-   }
-   return ((lookback%2)!=0) ? v[lookback/2] : 0.5*(v[lookback/2-1]+v[lookback/2]);
-}
-
-bool V33SMCFairValueGapAt(const MqlRates &rates[],int count,int i,bool bullish)
-{
-   if(i<2 || i>=count) return false;
-   return bullish ? rates[i].low>rates[i-2].high : rates[i].high<rates[i-2].low;
-}
-
-bool V33SMCDisplacementAt(const MqlRates &rates[],int count,int i,bool bullish)
-{
-   if(i<20 || i>=count) return false;
-   double range=rates[i].high-rates[i].low;
-   if(range<=0.0) return false;
-   double body=MathAbs(rates[i].close-rates[i].open);
-   double med=V33MedianPriorRanges(rates,count,i,20);
-   if(med==EMPTY_VALUE || med<=0.0) return false;
-   bool dir=bullish ? rates[i].close>rates[i].open : rates[i].close<rates[i].open;
-   return dir && range>=1.50*med && body/range>=0.60;
-}
-
-bool V33SMCOrderBlockCandidateAt(const MqlRates &rates[],int count,int i,bool bullish)
-{
-   if(i<=0 || i>=count || !V33SMCDisplacementAt(rates,count,i,bullish)) return false;
-   return bullish ? rates[i-1].close<rates[i-1].open : rates[i-1].close>rates[i-1].open;
-}
-
-bool V33SMCLiquiditySweepAt(const MqlRates &rates[],int count,int i,bool bullish)
-{
-   if(i<8 || i>=count) return false;
-   int pivot=-1;
-   if(bullish)
-   {
-      for(int p=i-1;p>=6;p--) if(V33IsPivotLow(rates,count,p,3,3)){pivot=p;break;}
-      if(pivot<0 || pivot+3>=i || rates[i].low>=rates[pivot].low) return false;
-      for(int j=pivot+3;j<i;j++)
-         if(rates[j].low<rates[pivot].low && rates[j].close>rates[pivot].low) return false;
-      return rates[i].close>rates[pivot].low;
-   }
-   for(int p=i-1;p>=6;p--) if(V33IsPivotHigh(rates,count,p,3,3)){pivot=p;break;}
-   if(pivot<0 || pivot+3>=i || rates[i].high<=rates[pivot].high) return false;
-   for(int j=pivot+3;j<i;j++)
-      if(rates[j].high>rates[pivot].high && rates[j].close<rates[pivot].high) return false;
-   return rates[i].close<rates[pivot].high;
-}
-
 bool V33IsEntryTimeAllowed(datetime server_time)
 {
    V33SessionState state=V33GetSessionStateSkopje(

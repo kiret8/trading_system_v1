@@ -1132,7 +1132,7 @@ void V33XProcessTrendlineOriginAt(
 }
 
 void V33XUpdateTrendlineState(
-   MqlRates &rates[],int count,V33XTFState &s,bool emit_origin
+   MqlRates &rates[],int count,V33XTFState &s,string tf,bool emit_origin
 )
 {
    int i=count-1;
@@ -1162,16 +1162,16 @@ void V33XUpdateTrendlineState(
    {
       if(V33XIsUniquePivotHigh(rates,count,p,3,3))
       {
-         if(&s==&g_v33_state_h1)
+         if(tf=="H1")
             V33XPushRecentPivot(h1_res_times,h1_res_prices,h1_nr,rates[p].time,rates[p].high);
-         else if(&s==&g_v33_state_m15)
+         else if(tf=="M15")
             V33XPushRecentPivot(m15_res_times,m15_res_prices,m15_nr,rates[p].time,rates[p].high);
       }
       if(V33XIsUniquePivotLow(rates,count,p,3,3))
       {
-         if(&s==&g_v33_state_h1)
+         if(tf=="H1")
             V33XPushRecentPivot(h1_sup_times,h1_sup_prices,h1_ns,rates[p].time,rates[p].low);
-         else if(&s==&g_v33_state_m15)
+         else if(tf=="M15")
             V33XPushRecentPivot(m15_sup_times,m15_sup_prices,m15_ns,rates[p].time,rates[p].low);
       }
    }
@@ -1188,8 +1188,7 @@ void V33XUpdateTrendlineState(
    }
 
    if(emit_origin)
-      V33XProcessTrendlineOriginAt(rates,count,
-                                   (&s==&g_v33_state_h1 ? "H1":"M15"),s);
+      V33XProcessTrendlineOriginAt(rates,count,tf,s);
 }
 
 // ---------- Exact confirmation ----------
@@ -1484,6 +1483,266 @@ bool V33XBuildSignal(
    return true;
 }
 
+// ---------- Entry/session/execution + protection ----------
+
+bool V33IsEntryTimeAllowed(datetime server_time)
+{
+   V33SessionState state=V33GetSessionStateSkopje(
+      server_time,
+      InpSessionStartHour,InpSessionStartMinute,
+      InpSessionEndHour,InpSessionEndMinute,
+      InpRolloverStartHour,InpRolloverStartMinute,
+      InpRolloverRestoreHour,InpRolloverRestoreMinute
+   );
+   if(!V33CanReadSetups(state))
+      return false;
+
+   string why="";
+   return !V33NewsLockActive(server_time,InpNewsPreMinutes,InpNewsPostMinutes,why);
+}
+
+string V33GVName(ulong ticket)
+{
+   return StringFormat("V33.20.SL.%I64u",ticket);
+}
+
+void V33StoreInitialSL(ulong ticket,double sl)
+{
+   if(ticket>0 && sl>0.0)
+      GlobalVariableSet(V33GVName(ticket),sl);
+}
+
+double V33LoadInitialSL(ulong ticket,double fallback)
+{
+   string name=V33GVName(ticket);
+   if(GlobalVariableCheck(name))
+      return GlobalVariableGet(name);
+   return fallback;
+}
+
+int V33CountPositions()
+{
+   int n=0;
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || !PositionSelectByTicket(ticket))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL)==_Symbol &&
+         (long)PositionGetInteger(POSITION_MAGIC)==InpMagic)
+         n++;
+   }
+   return n;
+}
+
+bool V33MarginSufficient(ENUM_ORDER_TYPE order_type,double volume,double price)
+{
+   double margin=0.0;
+   if(!OrderCalcMargin(order_type,_Symbol,volume,price,margin))
+      return true;
+   return AccountInfoDouble(ACCOUNT_MARGIN_FREE)>margin;
+}
+
+bool V33ExecuteSignal(const V33Signal &signal)
+{
+   if(!InpEnableTrading || V33CountPositions()>=InpMaxPositions)
+      return false;
+
+   if(!V33IsEntryTimeAllowed(TimeCurrent()))
+      return false;
+
+   MqlTick tick={};
+   if(!SymbolInfoTick(_Symbol,tick))
+      return false;
+
+   bool bull=(signal.direction=="bullish");
+   double entry=bull ? tick.ask : tick.bid;
+   double stop=signal.stop_price;
+
+   if(entry<=0.0 || stop<=0.0)
+      return false;
+   if(bull && stop>=entry)
+      return false;
+   if(!bull && stop<=entry)
+      return false;
+
+   double risk_distance=MathAbs(entry-stop);
+   double target=bull ? entry+2.0*risk_distance : entry-2.0*risk_distance;
+
+   int digits=(int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS);
+   stop=NormalizeDouble(stop,digits);
+   target=NormalizeDouble(target,digits);
+
+   double volume=V33VolumeForRisk(entry,stop,InpRiskFraction);
+   if(volume<=0.0)
+      return false;
+   if(!V33RiskWithinHardCap(entry,stop,volume))
+      return false;
+
+   ENUM_ORDER_TYPE type=bull ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   if(!V33MarginSufficient(type,volume,entry))
+      return false;
+
+   Trade.SetExpertMagicNumber(InpMagic);
+   Trade.SetDeviationInPoints(InpSlippagePoints);
+
+   string comment=StringFormat("V33.20|%s|%s",signal.strategy,signal.setup_tf);
+   bool sent=bull
+      ? Trade.Buy(volume,_Symbol,0.0,stop,target,comment)
+      : Trade.Sell(volume,_Symbol,0.0,stop,target,comment);
+
+   if(!sent)
+   {
+      PrintFormat("V33.20 ORDER FAILED | strategy=%s | direction=%s | retcode=%u",
+                  signal.strategy,signal.direction,Trade.ResultRetcode());
+      return false;
+   }
+
+   ulong ticket=0;
+   long best_time_msc=-1;
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      ulong candidate=PositionGetTicket(i);
+      if(candidate==0 || !PositionSelectByTicket(candidate))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+         (long)PositionGetInteger(POSITION_MAGIC)!=InpMagic)
+         continue;
+      long t=PositionGetInteger(POSITION_TIME_MSC);
+      if(t>best_time_msc)
+      {
+         best_time_msc=t;
+         ticket=candidate;
+      }
+   }
+   if(ticket>0)
+      V33StoreInitialSL(ticket,stop);
+
+   PrintFormat("V33.20 ORDER OPEN | strategy=%s | direction=%s | ticket=%I64u | volume=%.8f | entry=%.3f | sl=%.3f | tp=%.3f",
+               signal.strategy,signal.direction,ticket,volume,entry,stop,target);
+   return true;
+}
+
+bool V33ModifySL(ulong ticket,double sl,double tp)
+{
+   if(!PositionSelectByTicket(ticket))
+      return false;
+
+   if(Trade.PositionModify(ticket,sl,tp))
+      return true;
+
+   PrintFormat("V33.20 POSITION MODIFY FAILED | ticket=%I64u | retcode=%u",
+               ticket,Trade.ResultRetcode());
+   return false;
+}
+
+void V33ManageOpenPositions()
+{
+   datetime server_now=TimeCurrent();
+   datetime skopje=V33ServerToSkopje(server_now);
+
+   MqlDateTime dt={};
+   TimeToStruct(skopje,dt);
+   int day_key=dt.year*10000+dt.mon*100+dt.day;
+   int minute=dt.hour*60+dt.min;
+
+   // Mandatory USD high-impact T-3 force close.
+   if(V33NewsForceCloseDue(server_now,InpNewsExitMinutes))
+   {
+      for(int i=PositionsTotal()-1;i>=0;i--)
+      {
+         ulong ticket=PositionGetTicket(i);
+         if(ticket==0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+            (long)PositionGetInteger(POSITION_MAGIC)!=InpMagic)
+            continue;
+         if(Trade.PositionClose(ticket))
+            PrintFormat("V33.20 NEWS FORCE CLOSE | ticket=%I64u",ticket);
+         else
+            PrintFormat("V33.20 NEWS FORCE CLOSE FAILED | ticket=%I64u | retcode=%u",
+                        ticket,Trade.ResultRetcode());
+      }
+   }
+
+   // 22:45 Skopje: remove SL but keep TP.
+   static int rollover_key=-1;
+   if(minute>=InpRolloverStartHour*60+InpRolloverStartMinute &&
+      rollover_key!=day_key)
+   {
+      rollover_key=day_key;
+      for(int i=PositionsTotal()-1;i>=0;i--)
+      {
+         ulong ticket=PositionGetTicket(i);
+         if(ticket==0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+            (long)PositionGetInteger(POSITION_MAGIC)!=InpMagic)
+            continue;
+
+         double sl=PositionGetDouble(POSITION_SL);
+         double tp=PositionGetDouble(POSITION_TP);
+         if(sl>0.0)
+            V33StoreInitialSL(ticket,sl);
+
+         if(V33ModifySL(ticket,0.0,tp))
+            PrintFormat("V33.20 ROLLOVER | SL REMOVED | ticket=%I64u",ticket);
+      }
+   }
+
+   // 00:15 Skopje: restore the original SL on surviving positions.
+   static int restore_key=-1;
+   if(minute>=InpRolloverRestoreHour*60+InpRolloverRestoreMinute &&
+      minute<InpRolloverStartHour*60+InpRolloverStartMinute &&
+      restore_key!=day_key)
+   {
+      restore_key=day_key;
+
+      for(int i=PositionsTotal()-1;i>=0;i--)
+      {
+         ulong ticket=PositionGetTicket(i);
+         if(ticket==0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+            (long)PositionGetInteger(POSITION_MAGIC)!=InpMagic)
+            continue;
+
+         if(PositionGetDouble(POSITION_SL)>0.0)
+            continue;
+
+         double entry=PositionGetDouble(POSITION_PRICE_OPEN);
+         double tp=PositionGetDouble(POSITION_TP);
+         ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+         double fallback=0.0;
+         if(entry>0.0 && tp>0.0)
+         {
+            double risk=MathAbs(tp-entry)/2.0;
+            fallback=(type==POSITION_TYPE_BUY ? entry-risk : entry+risk);
+         }
+
+         double desired=V33LoadInitialSL(ticket,fallback);
+         if(desired<=0.0)
+            continue;
+
+         MqlTick tick={};
+         if(!SymbolInfoTick(_Symbol,tick))
+            continue;
+
+         bool breached=(type==POSITION_TYPE_BUY && desired>=tick.bid) ||
+                       (type==POSITION_TYPE_SELL && desired<=tick.ask);
+         if(breached)
+         {
+            Trade.PositionClose(ticket);
+            continue;
+         }
+
+         if(V33ModifySL(ticket,desired,tp))
+            PrintFormat("V33.20 ROLLOVER | SL RESTORED | ticket=%I64u | sl=%.3f",ticket,desired);
+      }
+   }
+}
+
 // ---------- Lifecycle processing ----------
 
 void V33XProcessM15Bar(const MqlRates &m15[],int n15)
@@ -1609,23 +1868,38 @@ void V33XProcessM5Bar(
 // ---------- State initialization ----------
 
 void V33XBootstrapTF(
-   const MqlRates &rates[],int count,V33XTFState &s
+   MqlRates &rates[],int count,V33XTFState &s,string tf
 )
 {
    V33XResetTFState(s);
    if(count<10)
       return;
 
-   for(int i=0;i<count-1;i++)
+   // Rebuild only the recent causal state needed by the live engine. The
+   // strategy windows are bounded (30 pivots / 120 bars), so older history
+   // cannot affect the currently active trendline/structure state.
+   int from=MathMax(0,count-220);
+   for(int i=from;i<count;i++)
    {
-      MqlRates tmp[];
-      // To preserve rolling-window-independent state, operate using the same
-      // full history and temporarily expose the prefix [0..i].
       int n=i+1;
-      ArrayResize(tmp,n);
-      for(int k=0;k<n;k++)
-         tmp[k]=rates[k];
-      V33XUpdateStructureAndSweep(tmp,n,s);
+      // Reuse the full array and temporarily treat i as the current bar by
+      // updating a one-bar view through local static references is not safe;
+      // therefore use a bounded temporary prefix. 220 bars keeps startup cheap.
+      MqlRates tmp[];
+      ArrayResize(tmp,n-from);
+      for(int k=from;k<=i;k++)
+         tmp[k-from]=rates[k];
+      V33XUpdateStructureAndSweep(tmp,n-from,s);
+   }
+
+   // Reconstruct current trendline candidates from recent confirmed pivots.
+   // They will be updated causally on the next new bar.
+   if(tf=="H1" || tf=="M15")
+   {
+      if(count>0)
+      {
+         V33XUpdateTrendlineState(rates,count,s,tf,false);
+      }
    }
 }
 
@@ -1662,10 +1936,10 @@ void V33XInitializeEngine(
       V33XDetectNewH1Zone(tmp,i+1);
    }
 
-   V33XBootstrapTF(h4,n4,g_v33_state_h4);
-   V33XBootstrapTF(h1,n1,g_v33_state_h1);
-   V33XBootstrapTF(m15,n15,g_v33_state_m15);
-   V33XBootstrapTF(m5,n5,g_v33_state_m5);
+   V33XBootstrapTF(h4,n4,g_v33_state_h4,"H4");
+   V33XBootstrapTF(h1,n1,g_v33_state_h1,"H1");
+   V33XBootstrapTF(m15,n15,g_v33_state_m15,"M15");
+   V33XBootstrapTF(m5,n5,g_v33_state_m5,"M5");
 
    g_v33_last_d1=nd1>0 ? d1[nd1-1].time : 0;
    g_v33_last_h4=n4>0 ? h4[n4-1].time : 0;
@@ -1713,8 +1987,8 @@ void V33RunLifecycle()
 
       // Process the currently closed bars once so a strategy signal that is
       // already causally available at tester start is not silently lost.
-      V33XUpdateTrendlineState(h1,ArraySize(h1),g_v33_state_h1,true);
-      V33XUpdateTrendlineState(m15,ArraySize(m15),g_v33_state_m15,true);
+      V33XUpdateTrendlineState(h1,ArraySize(h1),g_v33_state_h1,"H1",true);
+      V33XUpdateTrendlineState(m15,ArraySize(m15),g_v33_state_m15,"M15",true);
 
       V33XProcessDPOrigin(h4,ArraySize(h4),"H4");
       V33XProcessDPOrigin(h1,ArraySize(h1),"H1");
@@ -1739,7 +2013,7 @@ void V33RunLifecycle()
 
    if(new_h1)
    {
-      V33XUpdateTrendlineState(h1,ArraySize(h1),g_v33_state_h1,true);
+      V33XUpdateTrendlineState(h1,ArraySize(h1),g_v33_state_h1,"H1",true);
       V33XUpdateStructureAndSweep(h1,ArraySize(h1),g_v33_state_h1);
       V33XDetectNewH1Zone(h1,ArraySize(h1));
       V33XProcessDPOrigin(h1,ArraySize(h1),"H1");
@@ -1750,7 +2024,7 @@ void V33RunLifecycle()
    if(new_m15)
    {
       V33XProcessM15Bar(m15,ArraySize(m15));
-      V33XUpdateTrendlineState(m15,ArraySize(m15),g_v33_state_m15,true);
+      V33XUpdateTrendlineState(m15,ArraySize(m15),g_v33_state_m15,"M15",true);
       g_v33_last_m15=m15[ArraySize(m15)-1].time;
    }
 

@@ -299,7 +299,7 @@ bool V33XBestLine(
 // ---------- Stateful market-structure state ----------
 
 void V33XUpdateStructure(
-   MqlRates &rates[],int count,V33XTFState &s
+   const MqlRates &rates[],int count,V33XTFState &s
 )
 {
    int i=count-1;
@@ -736,10 +736,8 @@ bool V33XNearKeyLevel(
    return found && best<=tol;
 }
 
-datetime &V33XLastPatternTimestamp(string direction,string pattern)
+datetime V33XLastPatternTimestamp(string direction,string pattern)
 {
-   // MQL5 cannot return a reference to a local selected by string cleanly,
-   // so this helper is intentionally not used by the hot path.
    if(direction=="bullish" && pattern=="REJECTION") return g_v33_pa_last_bull_rejection;
    if(direction=="bearish" && pattern=="REJECTION") return g_v33_pa_last_bear_rejection;
    if(direction=="bullish" && pattern=="OUTSIDE") return g_v33_pa_last_bull_outside;
@@ -751,7 +749,8 @@ datetime &V33XLastPatternTimestamp(string direction,string pattern)
    if(direction=="bullish" && pattern=="INSIDE_BREAK") return g_v33_pa_last_bull_inside_break;
    if(direction=="bearish" && pattern=="INSIDE_BREAK") return g_v33_pa_last_bear_inside_break;
    if(direction=="bullish" && pattern=="BREAK_RETEST") return g_v33_pa_last_bull_break_retest;
-   return g_v33_pa_last_bear_break_retest;
+   if(direction=="bearish" && pattern=="BREAK_RETEST") return g_v33_pa_last_bear_break_retest;
+   return 0;
 }
 
 bool V33XCooldownOK(string direction,string pattern,datetime ts)
@@ -991,7 +990,7 @@ void V33XProcessTrendlineOriginAt(
 }
 
 void V33XUpdateTrendlineState(
-   MqlRates &rates[],int count,V33XTFState &s,string tf,bool emit_origin
+   const MqlRates &rates[],int count,V33XTFState &s,string tf,bool emit_origin
 )
 {
    int i=count-1;
@@ -1035,12 +1034,12 @@ void V33XUpdateTrendlineState(
       }
    }
 
-   if(&s==&g_v33_state_h1)
+   if(tf=="H1")
    {
       V33XBestLine(rates,count,i,h1_res_times,h1_res_prices,h1_nr,s.resistance_line);
       V33XBestLine(rates,count,i,h1_sup_times,h1_sup_prices,h1_ns,s.support_line);
    }
-   else if(&s==&g_v33_state_m15)
+   else if(tf=="M15")
    {
       V33XBestLine(rates,count,i,m15_res_times,m15_res_prices,m15_nr,s.resistance_line);
       V33XBestLine(rates,count,i,m15_sup_times,m15_sup_prices,m15_ns,s.support_line);
@@ -1211,9 +1210,14 @@ bool V33XConfirmForPending(
       return V33XDPConfirmation(m15,n15,i,p.direction=="bullish",reason);
 
    if(p.strategy=="price_action")
-      return V33XPatternEvent(m15,n15,i,p.direction=="bullish")
-             ? (reason="m15_price_action",true)
-             : false;
+   {
+      if(V33XPatternEvent(m15,n15,i,p.direction=="bullish"))
+      {
+         reason="m15_price_action";
+         return true;
+      }
+      return false;
+   }
 
    return V33XGenericConfirmation(m15,n15,i,p.direction=="bullish",reason);
 }
@@ -1584,7 +1588,7 @@ void V33XProcessM15Bar(const MqlRates &m15[],int n15)
    }
 
    // Now advance structure/sweep state so this bar's event is available to future bars.
-   V33XUpdateStructure((MqlRates&)m15,n15,g_v33_state_m15);
+   V33XUpdateStructure(m15,n15,g_v33_state_m15);
 }
 
 void V33XProcessM5Bar(
@@ -1661,13 +1665,13 @@ void V33XProcessM5Bar(
    }
 
    // Advance M5 event state after all pending setups inspected.
-   V33XUpdateStructure((MqlRates&)m5,n5,g_v33_state_m5);
+   V33XUpdateStructure(m5,n5,g_v33_state_m5);
 }
 
 // ---------- State initialization ----------
 
 void V33XBootstrapTF(
-   MqlRates &rates[],int count,V33XTFState &s,string tf
+   const MqlRates &rates[],int count,V33XTFState &s,string tf
 )
 {
    V33XResetTFState(s);

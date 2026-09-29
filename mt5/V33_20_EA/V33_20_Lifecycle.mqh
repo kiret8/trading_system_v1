@@ -750,8 +750,23 @@ bool V33ExecuteSignal(const V33Signal &signal)
    }
 
    ulong ticket=0;
-   if(PositionSelect(_Symbol))
-      ticket=(ulong)PositionGetInteger(POSITION_TICKET);
+   long best_time_msc=-1;
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      ulong candidate=PositionGetTicket(i);
+      if(candidate==0 || !PositionSelectByTicket(candidate))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol)
+         continue;
+      if((long)PositionGetInteger(POSITION_MAGIC)!=InpMagic)
+         continue;
+      long tmsc=PositionGetInteger(POSITION_TIME_MSC);
+      if(tmsc>best_time_msc)
+      {
+         best_time_msc=tmsc;
+         ticket=candidate;
+      }
+   }
 
    if(ticket>0)
       V33StoreInitialSL(ticket,stop);
@@ -822,7 +837,7 @@ void V33ManageOpenPositions()
 
    // 00:15 Europe/Skopje: restore original SL.
    if(minute>=InpRolloverRestoreHour*60+InpRolloverRestoreMinute &&
-      minute<InpRolloverRestoreHour*60+InpRolloverRestoreMinute+5 &&
+      minute<InpRolloverStartHour*60+InpRolloverStartMinute &&
       g_v33_day_restore_key!=day_key)
    {
       g_v33_day_restore_key=day_key;

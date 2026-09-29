@@ -54,6 +54,63 @@ double V33LoadInitialSL(ulong ticket,double fallback)
    return fallback;
 }
 
+double V33MedianPriorRanges(const MqlRates &rates[],int count,int i,int lookback=20)
+{
+   if(i<lookback || i>=count) return EMPTY_VALUE;
+   double v[]; ArrayResize(v,lookback);
+   for(int j=0;j<lookback;j++) v[j]=MathMax(rates[i-lookback+j].high-rates[i-lookback+j].low,0.0);
+   for(int a=1;a<lookback;a++)
+   {
+      double key=v[a]; int b=a-1;
+      while(b>=0 && v[b]>key){v[b+1]=v[b];b--;}
+      v[b+1]=key;
+   }
+   return (lookback%2) ? v[lookback/2] : 0.5*(v[lookback/2-1]+v[lookback/2]);
+}
+
+bool V33SMCFairValueGapAt(const MqlRates &rates[],int count,int i,bool bullish)
+{
+   if(i<2 || i>=count) return false;
+   return bullish ? rates[i].low>rates[i-2].high : rates[i].high<rates[i-2].low;
+}
+
+bool V33SMCDisplacementAt(const MqlRates &rates[],int count,int i,bool bullish)
+{
+   if(i<20 || i>=count) return false;
+   double range=rates[i].high-rates[i].low;
+   if(range<=0.0) return false;
+   double body=MathAbs(rates[i].close-rates[i].open);
+   double med=V33MedianPriorRanges(rates,count,i,20);
+   if(med==EMPTY_VALUE || med<=0.0) return false;
+   bool dir=bullish ? rates[i].close>rates[i].open : rates[i].close<rates[i].open;
+   return dir && range>=1.50*med && body/range>=0.60;
+}
+
+bool V33SMCOrderBlockCandidateAt(const MqlRates &rates[],int count,int i,bool bullish)
+{
+   if(i<=0 || i>=count || !V33SMCDisplacementAt(rates,count,i,bullish)) return false;
+   return bullish ? rates[i-1].close<rates[i-1].open : rates[i-1].close>rates[i-1].open;
+}
+
+bool V33SMCLiquiditySweepAt(const MqlRates &rates[],int count,int i,bool bullish)
+{
+   if(i<8 || i>=count) return false;
+   int pivot=-1;
+   if(bullish)
+   {
+      for(int p=i-1;p>=6;p--) if(V33IsPivotLow(rates,count,p,3,3)){pivot=p;break;}
+      if(pivot<0 || pivot+3>=i || rates[i].low>=rates[pivot].low) return false;
+      for(int j=pivot+3;j<i;j++)
+         if(rates[j].low<rates[pivot].low && rates[j].close>rates[pivot].low) return false;
+      return rates[i].close>rates[pivot].low;
+   }
+   for(int p=i-1;p>=6;p--) if(V33IsPivotHigh(rates,count,p,3,3)){pivot=p;break;}
+   if(pivot<0 || pivot+3>=i || rates[i].high<=rates[pivot].high) return false;
+   for(int j=pivot+3;j<i;j++)
+      if(rates[j].high>rates[pivot].high && rates[j].close<rates[pivot].high) return false;
+   return rates[i].close<rates[pivot].high;
+}
+
 bool V33IsEntryTimeAllowed(datetime server_time)
 {
    V33SessionState state=V33GetSessionStateSkopje(
@@ -221,88 +278,34 @@ bool V33DetectDPAtLatest(
    return false;
 }
 
-bool V33PatternDirectionAt(
-   const MqlRates &rates[],int count,int i,bool bullish,string &reason
-)
+bool V33PatternDirectionAt(const MqlRates &rates[],int count,int i,bool bullish,string &reason)
 {
    reason="";
-   if(i<=0 || i>=count)
-      return false;
-
+   if(i<=0 || i>=count) return false;
    if(bullish)
    {
-      if(V33BullishEngulf(rates[i-1],rates[i]))
-      {
-         reason="price_action_engulfing";
-         return true;
-      }
-      if(V33BullishReject(rates[i]))
-      {
-         reason="price_action_rejection";
-         return true;
-      }
+      if(V33BullishEngulf(rates[i-1],rates[i])) {reason="price_action_engulfing";return true;}
+      if(V33BullishPinbar(rates[i])) {reason="price_action_pinbar";return true;}
+      if(V33BullishReject(rates[i])) {reason="price_action_rejection";return true;}
    }
    else
    {
-      if(V33BearishEngulf(rates[i-1],rates[i]))
-      {
-         reason="price_action_engulfing";
-         return true;
-      }
-      if(V33BearishReject(rates[i]))
-      {
-         reason="price_action_rejection";
-         return true;
-      }
+      if(V33BearishEngulf(rates[i-1],rates[i])) {reason="price_action_engulfing";return true;}
+      if(V33BearishPinbar(rates[i])) {reason="price_action_pinbar";return true;}
+      if(V33BearishReject(rates[i])) {reason="price_action_rejection";return true;}
    }
-
    if(V33OutsideBar(rates[i-1],rates[i]))
    {
       double range=rates[i].high-rates[i].low;
       if(range>0.0)
       {
          double loc=(rates[i].close-rates[i].low)/range;
-         if(bullish && loc>=0.60)
-         {
-            reason="price_action_outside";
-            return true;
-         }
-         if(!bullish && loc<=0.40)
-         {
-            reason="price_action_outside";
-            return true;
-         }
+         if((bullish && loc>=0.60) || (!bullish && loc<=0.40))
+         {reason="price_action_outside";return true;}
       }
    }
-
-   if(i>=2 && V33InsideBreak(rates[i-2],rates[i-1],rates[i],bullish))
-   {
-      reason="price_action_inside_break";
-      return true;
-   }
-
-   if(i>=3)
-   {
-      int from=MathMax(0,i-22);
-      int to=i-1;
-      double hi=V33Highest(rates,from,to);
-      double lo=V33Lowest(rates,from,to);
-
-      if(bullish && rates[i-1].close>hi && rates[i].low<=hi && rates[i].close>hi)
-      {
-         reason="price_action_break_retest";
-         return true;
-      }
-      if(!bullish && rates[i-1].close<lo && rates[i].high>=lo && rates[i].close<lo)
-      {
-         reason="price_action_break_retest";
-         return true;
-      }
-   }
-
    return false;
 }
-
 bool V33FindLatestPAOrigin(
    const MqlRates &d1[],int nd1,
    const MqlRates &h4[],int n4,
@@ -465,20 +468,22 @@ bool V33ConfirmPAAt(
 {
    return V33PatternDirectionAt(m15,n15,i,bullish,reason);
 }
-
 bool V33ConfirmTrendlineAt(
    const MqlRates &m15[],int n15,int i,bool bullish,string &reason
 )
 {
    if(V33PatternDirectionAt(m15,n15,i,bullish,reason))
       return true;
-
-   if(V33StructureEventAt(m15,n15,i,bullish,reason))
-      return true;
-
-   return false;
+   if(V33SMCLiquiditySweepAt(m15,n15,i,bullish))
+   {reason="m15_smc_liquidity_sweep";return true;}
+   if(V33SMCDisplacementAt(m15,n15,i,bullish))
+   {reason="m15_smc_displacement";return true;}
+   if(V33SMCFairValueGapAt(m15,n15,i,bullish))
+   {reason="m15_smc_fvg";return true;}
+   if(V33SMCOrderBlockCandidateAt(m15,n15,i,bullish))
+   {reason="m15_smc_order_block_candidate";return true;}
+   return V33StructureEventAt(m15,n15,i,bullish,reason);
 }
-
 bool V33TriggerDPAt(
    const MqlRates &m5[],int n5,int i,bool bullish,string &reason
 )
@@ -608,7 +613,17 @@ bool V33CheckTrigger(
    if(p.strategy=="david_paul_reverse_divergence")
       return V33TriggerDPAt(m5,n5,i,p.direction=="bullish",reason);
 
-   return V33TriggerGenericAt(m5,n5,i,p.direction=="bullish",reason);
+   if(V33PatternDirectionAt(m5,n5,i,p.direction=="bullish",reason))
+      return true;
+   if(V33SMCLiquiditySweepAt(m5,n5,i,p.direction=="bullish"))
+   {reason="m5_smc_liquidity_sweep";return true;}
+   if(V33SMCDisplacementAt(m5,n5,i,p.direction=="bullish"))
+   {reason="m5_smc_displacement";return true;}
+   if(V33SMCFairValueGapAt(m5,n5,i,p.direction=="bullish"))
+   {reason="m5_smc_fvg";return true;}
+   if(V33SMCOrderBlockCandidateAt(m5,n5,i,p.direction=="bullish"))
+   {reason="m5_smc_order_block_candidate";return true;}
+   return V33StructureEventAt(m5,n5,i,p.direction=="bullish",reason);
 }
 
 double V33StopForTrigger(

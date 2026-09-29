@@ -15,7 +15,7 @@ bool V33ParityOpen()
 
    g_v33_parity_handle = FileOpen(
       InpParityOutputCsv,
-      FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_COMMON,
+      FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_COMMON,
       ','
    );
 
@@ -25,10 +25,8 @@ bool V33ParityOpen()
       return false;
    }
 
-   if(FileSize(g_v33_parity_handle) == 0)
-   {
-      FileWrite(
-         g_v33_parity_handle,
+   FileWrite(
+      g_v33_parity_handle,
          "trigger_time_utc",
          "strategy",
          "direction",
@@ -40,13 +38,8 @@ bool V33ParityOpen()
          "reason",
          "setup_tf",
          "touches"
-      );
-      FileFlush(g_v33_parity_handle);
-   }
-   else
-   {
-      FileSeek(g_v33_parity_handle,0,SEEK_END);
-   }
+   );
+   FileFlush(g_v33_parity_handle);
 
    return true;
 }

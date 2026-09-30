@@ -120,7 +120,7 @@ class FakeMT5:
         )
 
     def symbol_info_tick(self, symbol):
-        return SimpleNamespace(bid=2000.0, ask=2000.2)
+        return SimpleNamespace(bid=2000.0, ask=2000.0)
 
     def positions_get(self, symbol=None, ticket=None):
         if ticket is not None:

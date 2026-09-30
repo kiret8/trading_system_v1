@@ -22,25 +22,38 @@ class LiveNewsFeed:
     def __post_init__(self) -> None:
         self._events = pd.DataFrame()
         self._loaded_mtime_ns: int | None = None
+        self._valid = False
 
     def refresh(self, now: pd.Timestamp) -> pd.DataFrame:
         del now
         if not self.path.exists():
             self._events = pd.DataFrame()
             self._loaded_mtime_ns = None
+            self._valid = False
             return self._events
 
         stat = self.path.stat()
         if self._loaded_mtime_ns != stat.st_mtime_ns:
-            self._events = prepare_news_events(pd.read_parquet(self.path))
+            try:
+                raw = pd.read_parquet(self.path)
+                required = {"published_at", "event_at", "impact", "currency", "scheduled"}
+                self._valid = required.issubset(raw.columns)
+                self._events = prepare_news_events(raw) if self._valid else pd.DataFrame()
+            except Exception:
+                self._events = pd.DataFrame()
+                self._valid = False
             self._loaded_mtime_ns = stat.st_mtime_ns
         return self._events
 
     def is_fresh(self, now: pd.Timestamp) -> bool:
-        if not self.path.exists():
+        if not self.path.exists() or not self._valid:
             return False
         age = max(0.0, now.to_pydatetime().timestamp() - self.path.stat().st_mtime)
         return age <= max(1, self.max_age_minutes) * 60
+
+    def is_ready(self, now: pd.Timestamp) -> bool:
+        self.refresh(now)
+        return self.is_fresh(now)
 
     def events(self, now: pd.Timestamp) -> pd.DataFrame:
         return self.refresh(now)

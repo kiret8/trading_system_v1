@@ -28,6 +28,11 @@ def main() -> None:
         "data/processed/fundamental/news_events.parquet"
     ))
     parser.add_argument("--news-max-age-minutes", type=int, default=30)
+    parser.add_argument(
+        "--daily-context",
+        type=Path,
+        default=Path("data/processed/fundamental/gdelt_daily_context.parquet"),
+    )
     parser.add_argument("--state-path", type=Path, default=Path(
         "data/live_mt5/state.json"
     ))
@@ -61,6 +66,7 @@ def main() -> None:
         poll_seconds=args.poll_seconds,
         news_events_path=args.news_events,
         news_max_age_minutes=args.news_max_age_minutes,
+        daily_context_path=args.daily_context,
         state_path=args.state_path,
         audit_path=args.audit_path,
         dry_run=not args.live,

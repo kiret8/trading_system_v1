@@ -97,7 +97,7 @@ Then validate the actual terminal link in dry-run mode for one cycle:
 
     python -m trading_system.live_mt5.cli --once
 
-Inspect data/live_mt5/audit.jsonl and verify a complete cycle reaches market-data acquisition, strategy-cycle evaluation, risk decisions for any generated plan, and a DRY_RUN order request.
+The first startup intentionally seeds the latest completed M5 timestamp and does not trade an already-existing signal. After the next completed M5 bar, run the dry-run cycle again (or run without --once) and inspect data/live_mt5/audit.jsonl. A signal-producing cycle should reach market-data acquisition, strategy-cycle evaluation, risk decisions for any generated plan, and a DRY_RUN order request.
 
 Only after that should a demo-account execution test be made with:
 

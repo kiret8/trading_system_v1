@@ -623,6 +623,22 @@ class LiveMT5Runner:
             )
             return
 
+        # Do not even evaluate strategy/setup generation while the repository
+        # session/news gate says reading is blocked. This keeps the live
+        # semantics aligned with "setup reading disabled", not merely
+        # "order submission disabled".
+        reading_allowed, reading_reason = setup_reading_allowed(
+            now,
+            news_events,
+        )
+        if not reading_allowed:
+            self.audit.write(
+                "strategy_reading_blocked",
+                reason=reading_reason,
+                timestamp=now,
+            )
+            return
+
         frames = market_data.fetch_all()
         latest_m5 = MT5MarketData.latest_timestamp(frames["M5"])
         if (

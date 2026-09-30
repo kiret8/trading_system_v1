@@ -11,8 +11,6 @@ from trading_system.fundamental.replay import (
     high_impact_exit_cutoffs,
     prepare_news_events,
     setup_reading_allowed,
-    snapshot_at,
-)
 from trading_system.strategy_v33.orchestrator import StrategyOrchestratorV33
 from trading_system.strategy_v33.schema import TradePlanV33
 
@@ -47,6 +45,9 @@ class LiveConfig:
         "data/processed/fundamental/news_events.parquet"
     )
     news_max_age_minutes: int = 30
+    daily_context_path: Path = Path(
+        "data/processed/fundamental/gdelt_daily_context.parquet"
+    )
     state_path: Path = Path("data/live_mt5/state.json")
     audit_path: Path = Path("data/live_mt5/audit.jsonl")
     dry_run: bool = True
@@ -74,6 +75,7 @@ class LiveMT5Runner:
         self.news = LiveNewsFeed(
             self.config.news_events_path,
             self.config.news_max_age_minutes,
+            self.config.daily_context_path,
         )
         self._last_news_refresh: pd.Timestamp | None = None
         self._started = False
@@ -484,10 +486,7 @@ class LiveMT5Runner:
         if not decision.allowed:
             return
 
-        snapshot = snapshot_at(
-            prepare_news_events(news_events),
-            now,
-        )
+        snapshot = self.news.fundamental_snapshot(now)
         self.audit.write(
             "fundamental_context",
             setup_id=plan.setup_id,

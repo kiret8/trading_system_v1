@@ -69,7 +69,7 @@ Open positions are handled separately from setup reading:
 
 Unscheduled breaking news remains descriptive fundamental context only.
 
-The normalized news_events.parquet file must be fresh enough for new entries. A stale or missing file causes the bridge to skip new strategy evaluation rather than bypass the news guard.
+The normalized news_events.parquet file must be fresh enough for new entries. A stale, missing, or structurally invalid file causes the bridge to skip new strategy evaluation rather than bypass the news guard. The existing GDELT daily-context file is also loaded into the same fundamental snapshot as descriptive global context.
 
 ## Restart safety
 

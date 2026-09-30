@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pandas as pd
+
+from trading_system.fundamental.replay import setup_reading_allowed
+from trading_system.live_mt5.features import build_live_feature_layers
+from trading_system.live_mt5.execution import MT5Executor
+from trading_system.live_mt5.risk import LiveRiskManager
+from trading_system.live_mt5.state import ManagedPositionState, StateStore
+
+
+def _bars(n: int = 140) -> pd.DataFrame:
+    ts = pd.date_range(
+        "2026-09-01",
+        periods=n,
+        freq="5min",
+        tz="UTC",
+    )
+    close = pd.Series(range(n), dtype=float) + 2000.0
+    return pd.DataFrame(
+        {
+            "timestamp": ts,
+            "open": close,
+            "high": close + 1.0,
+            "low": close - 1.0,
+            "close": close,
+            "tick_volume": 100,
+            "spread": 10,
+            "real_volume": 0,
+            "is_complete": True,
+        }
+    )
+
+
+def test_live_feature_builder_uses_only_event_layers_for_smc() -> None:
+    frames = {
+        "D1": _bars(140),
+        "H4": _bars(140),
+        "H1": _bars(140),
+        "M15": _bars(180),
+        "M5": _bars(240),
+    }
+    features = build_live_feature_layers(frames)
+    assert "smc_M5" in features
+    assert "smc_setup" not in features
+    assert "trade_plans" not in features
+
+
+def test_live_feature_layers_have_expected_names() -> None:
+    frames = {
+        "D1": _bars(140),
+        "H4": _bars(140),
+        "H1": _bars(140),
+        "M15": _bars(180),
+        "M5": _bars(240),
+    }
+    features = build_live_feature_layers(frames)
+    expected = {
+        "price_action_H1",
+        "price_action_M15",
+        "price_action_M5",
+        "structure_M15",
+        "structure_M5",
+        "smc_M15",
+        "smc_M5",
+        "trendlines_H1",
+        "trendlines_M15",
+        "supply_demand_H1",
+    }
+    assert expected.issubset(features)
+
+
+def test_live_session_gate_reuses_repository_rule() -> None:
+    allowed, _ = setup_reading_allowed(
+        pd.Timestamp("2026-09-30 10:00:00+00:00")
+    )
+    assert allowed is True
+
+    # 21:30 UTC = 23:30 Europe/Skopje on 2026-09-30.
+    blocked, reason = setup_reading_allowed(
+        pd.Timestamp("2026-09-30 21:30:00+00:00")
+    )
+    assert blocked is False
+    assert reason == "outside_daily_session_or_weekend"
+
+
+class FakeMT5:
+    ORDER_TYPE_BUY = 0
+    ORDER_TYPE_SELL = 1
+    ORDER_FILLING_FOK = 0
+    ORDER_FILLING_IOC = 1
+    ORDER_FILLING_RETURN = 2
+    TRADE_ACTION_DEAL = 1
+    TRADE_ACTION_SLTP = 6
+    ORDER_TIME_GTC = 0
+    TRADE_RETCODE_DONE = 10009
+    TRADE_RETCODE_PLACED = 10008
+    TRADE_RETCODE_DONE_PARTIAL = 10010
+    POSITION_TYPE_BUY = 0
+    POSITION_TYPE_SELL = 1
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self._position = None
+
+    def account_info(self):
+        return SimpleNamespace(equity=10_000.0)
+
+    def symbol_info(self, symbol):
+        return SimpleNamespace(
+            visible=True,
+            digits=2,
+            volume_min=0.01,
+            volume_max=100.0,
+            volume_step=0.01,
+            filling_mode=1,
+        )
+
+    def symbol_info_tick(self, symbol):
+        return SimpleNamespace(bid=2000.0, ask=2000.2)
+
+    def positions_get(self, symbol=None, ticket=None):
+        if ticket is not None:
+            return [] if self._position is None else [self._position]
+        return [] if self._position is None else [self._position]
+
+    def order_calc_profit(self, position_type, symbol, volume, entry, stop):
+        # $100 per XAUUSD price unit per lot in the deterministic fake.
+        return (stop - entry) * volume * 100.0
+
+    def order_check(self, request):
+        self.requests.append(dict(request))
+        return SimpleNamespace(retcode=0, comment="check_ok")
+
+    def order_send(self, request):
+        self.requests.append(dict(request))
+        return SimpleNamespace(
+            retcode=10009,
+            order=1234,
+            deal=5678,
+            comment="done",
+        )
+
+    def last_error(self):
+        return (0, "ok")
+
+    def terminal_info(self):
+        return SimpleNamespace()
+
+    def shutdown(self):
+        pass
+
+
+def test_risk_sizes_from_live_symbol_profit_model() -> None:
+    mt5 = FakeMT5()
+    risk = LiveRiskManager(
+        mt5,
+        "XAUUSD",
+        risk_fraction=0.005,
+    )
+    decision = risk.decide(
+        entry_price=2000.0,
+        stop_price=1990.0,
+        direction="bullish",
+        positions=[],
+    )
+
+    assert decision.allowed is True
+    assert decision.risk_amount == 50.0
+    assert decision.volume == 0.05
+    assert decision.estimated_total_open_risk == 0.005
+
+
+def test_execution_runs_check_then_send_and_records_tickets() -> None:
+    mt5 = FakeMT5()
+    executor = MT5Executor(
+        mt5,
+        symbol="XAUUSD",
+        magic=332000,
+        dry_run=False,
+    )
+    result = executor.market_entry(
+        setup_id="abc123",
+        strategy="price_action",
+        direction="bullish",
+        volume=0.05,
+        stop_price=1990.0,
+        target_price=2020.0,
+    )
+
+    assert result.success is True
+    assert result.order_ticket == 1234
+    assert result.deal_ticket == 5678
+    assert len(mt5.requests) == 2
+    assert mt5.requests[0]["action"] == mt5.TRADE_ACTION_DEAL
+    assert mt5.requests[1]["action"] == mt5.TRADE_ACTION_DEAL
+    assert mt5.requests[1]["sl"] == 1990.0
+    assert mt5.requests[1]["tp"] == 2020.0
+
+
+def test_state_store_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    store.state.last_processed_m5 = "2026-09-30T10:00:00+00:00"
+    store.register_position(
+        ManagedPositionState(
+            ticket=123,
+            setup_id="setup-1",
+            strategy="price_action",
+            direction="bullish",
+            entry_time="2026-09-30T10:05:00+00:00",
+            entry_price=4000.0,
+            volume=0.10,
+            stop_price=3990.0,
+            target_price=4020.0,
+            last_seen_sl=3990.0,
+            last_seen_tp=4020.0,
+        )
+    )
+    store.mark_setup_executed("setup-1", {"order_ticket": 456})
+    store.save()
+
+    restored = StateStore(path)
+    restored.load()
+
+    assert (
+        restored.state.last_processed_m5
+        == "2026-09-30T10:00:00+00:00"
+    )
+    assert restored.state.positions["123"].setup_id == "setup-1"
+    assert (
+        restored.state.executed_setups["setup-1"]["order_ticket"]
+        == 456
+    )

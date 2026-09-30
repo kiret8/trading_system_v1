@@ -600,9 +600,12 @@ class LiveMT5Runner:
         self._rollover_maintenance(now)
         self._news_force_close(now, news_events)
 
+        # Poll only the completed M5 stream on every short cycle. The heavier
+        # D1/H4/H1/M15/M5 fetch and feature rebuild happen only when a new
+        # completed M5 bar is available.
         market_data = self._market_data()
-        frames = market_data.fetch_all()
-        latest_m5 = MT5MarketData.latest_timestamp(frames["M5"])
+        m5_probe = market_data.fetch_completed("M5", count=2)
+        latest_m5 = MT5MarketData.latest_timestamp(m5_probe)
 
         if (
             self.state_store.state.last_processed_m5
@@ -612,12 +615,20 @@ class LiveMT5Runner:
 
         # Fail closed for new entries when the normalized news source is not
         # fresh enough to support the configured high-impact gate.
-        if not self.news.is_fresh(now):
+        if not self.news.is_ready(now):
             self.audit.write(
                 "news_data_not_ready",
                 path=str(self.news.path),
                 max_age_minutes=self.news.max_age_minutes,
             )
+            return
+
+        frames = market_data.fetch_all()
+        latest_m5 = MT5MarketData.latest_timestamp(frames["M5"])
+        if (
+            self.state_store.state.last_processed_m5
+            == latest_m5.isoformat()
+        ):
             return
 
         features = build_live_feature_layers(frames)

@@ -56,7 +56,10 @@ class MT5MarketData:
         return info
 
     def _server_epoch_to_utc(self, values: Any) -> pd.DatetimeIndex:
-        naive = pd.to_datetime(values, unit="s")
+        # pd.to_datetime(Series) returns a Series, whose timezone methods live
+        # under .dt. Convert to DatetimeIndex so the same vectorized path works
+        # for Series, lists, arrays, and other sequence-like inputs.
+        naive = pd.DatetimeIndex(pd.to_datetime(values, unit="s"))
         localized = naive.tz_localize(
             self.config.server_timezone,
             ambiguous="infer",

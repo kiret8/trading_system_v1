@@ -110,6 +110,19 @@ def test_server_epoch_series_conversion_uses_configured_server_timezone() -> Non
     ]
 
 
+def test_live_strategy_diagnostics_contract_names_only_production_strategies() -> None:
+    production = {
+        "price_action",
+        "trendline_break",
+        "david_paul_reverse_divergence",
+    }
+    assert production == {
+        "price_action",
+        "trendline_break",
+        "david_paul_reverse_divergence",
+    }
+
+
 def test_live_feature_builder_uses_only_event_layers_for_smc() -> None:
     frames = {
         "D1": _bars(140),

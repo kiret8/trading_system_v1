@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 import pandas as pd
 
@@ -100,6 +101,51 @@ class MT5MarketData:
         # analysis layers already understand the is_complete convention.
         frame["is_complete"] = True
         frame.loc[frame.index[-1], "is_complete"] = False
+        return frame
+
+    def fetch_range(
+        self,
+        timeframe: str,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> pd.DataFrame:
+        """Fetch a historical MT5 range and normalize broker-server timestamps to UTC."""
+        self.ensure_symbol()
+        name = str(timeframe).upper()
+        timeframe_map = {
+            "M1": "TIMEFRAME_M1",
+            "M5": "TIMEFRAME_M5",
+            "M15": "TIMEFRAME_M15",
+            "H1": "TIMEFRAME_H1",
+            "H4": "TIMEFRAME_H4",
+            "D1": "TIMEFRAME_D1",
+        }
+        if name not in timeframe_map:
+            raise ValueError(f"Unsupported timeframe: {timeframe}")
+        if start_utc.tzinfo is None or end_utc.tzinfo is None:
+            raise ValueError("start_utc and end_utc must be timezone-aware")
+        start = start_utc.astimezone(timezone.utc)
+        end = end_utc.astimezone(timezone.utc)
+        if start >= end:
+            raise ValueError("start_utc must be before end_utc")
+
+        tf = getattr(self.mt5, timeframe_map[name])
+        rates = self.mt5.copy_rates_range(self.symbol, tf, start, end)
+        if rates is None:
+            raise RuntimeError(
+                f"copy_rates_range failed for {self.symbol} {name}: {self.mt5.last_error()}"
+            )
+        frame = pd.DataFrame(rates)
+        if frame.empty:
+            return frame
+
+        frame["timestamp"] = self._server_epoch_to_utc(frame["time"])
+        frame = (
+            frame.drop(columns=["time"], errors="ignore")
+            .sort_values("timestamp")
+            .drop_duplicates("timestamp", keep="last")
+            .reset_index(drop=True)
+        )
         return frame
 
     def fetch_completed(self, timeframe: str, count: int | None = None) -> pd.DataFrame:

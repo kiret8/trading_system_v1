@@ -9,6 +9,7 @@ from trading_system.fundamental.replay import setup_reading_allowed
 from trading_system.live_mt5.features import build_live_feature_layers
 from trading_system.live_mt5.execution import MT5Executor
 from trading_system.live_mt5.market_data import MT5MarketData
+from trading_system.live_mt5.news import LiveNewsFeed
 from trading_system.live_mt5.risk import LiveRiskManager
 from trading_system.live_mt5.state import ManagedPositionState, StateStore
 
@@ -34,6 +35,54 @@ def _bars(n: int = 140) -> pd.DataFrame:
             "is_complete": True,
         }
     )
+
+
+def test_live_news_feed_refresh_uses_existing_forexfactory_provider(tmp_path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    from trading_system.fundamental.schema import NewsEvent
+
+    event = NewsEvent(
+        event_id="ff-test",
+        published_at=datetime(2026, 10, 1, 12, 30, tzinfo=timezone.utc),
+        event_at=datetime(2026, 10, 1, 12, 30, tzinfo=timezone.utc),
+        source="ForexFactory",
+        title="US Unemployment Claims",
+        event_type="economic_calendar",
+        currency="USD",
+        impact="high",
+        scheduled=True,
+        importance_stars=3,
+        usd_relevance=0.85,
+        gold_relevance=0.45,
+        gold_bias="neutral",
+        usd_bias="neutral",
+        confidence=0.75,
+        topics=("calendar", "currency_usd"),
+        summary="USD scheduled calendar event.",
+        source_url="https://www.forexfactory.com/calendar",
+    )
+
+    monkeypatch.setattr(
+        "trading_system.live_mt5.news.fetch_forexfactory_calendar_range",
+        lambda start, end, auto_populate=True: [event],
+    )
+
+    path = tmp_path / "news_events.parquet"
+    feed = LiveNewsFeed(
+        path=path,
+        max_age_minutes=30,
+        daily_context_path=tmp_path / "gdelt.parquet",
+    )
+    now = pd.Timestamp("2026-10-01 11:45:00+00:00")
+    events = feed.refresh(now)
+
+    assert path.exists()
+    assert len(events) == 1
+    assert str(events.iloc[0]["currency"]) == "USD"
+    assert str(events.iloc[0]["impact"]) == "high"
+    assert bool(events.iloc[0]["scheduled"]) is True
+    assert feed.is_ready(now) is True
 
 
 def test_ic_markets_mt5_server_timestamp_is_normalized_to_utc() -> None:

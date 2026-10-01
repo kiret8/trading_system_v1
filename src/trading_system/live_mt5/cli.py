@@ -67,6 +67,7 @@ def main() -> None:
         news_events_path=args.news_events,
         news_max_age_minutes=args.news_max_age_minutes,
         daily_context_path=args.daily_context,
+        mt5_server_timezone=args.mt5_server_timezone,
         state_path=args.state_path,
         audit_path=args.audit_path,
         dry_run=not args.live,

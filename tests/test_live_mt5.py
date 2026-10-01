@@ -96,6 +96,22 @@ def test_mt5_epoch_timestamp_is_normalized_from_ic_markets_server_time() -> None
     assert utc == pd.Timestamp("2026-10-01 08:00:00+00:00")
 
 
+def test_server_epoch_series_conversion_uses_configured_server_timezone() -> None:
+    market_data = MT5MarketData(
+        SimpleNamespace(),
+        config=__import__("trading_system.live_mt5.market_data", fromlist=["MarketDataConfig"]).MarketDataConfig(
+            server_timezone="Europe/Athens"
+        ),
+    )
+    values = pd.Series([1790852400, 1790852700])
+    converted = market_data._server_epoch_to_utc(values)
+
+    assert list(converted) == [
+        pd.Timestamp("2026-10-01 08:00:00+00:00"),
+        pd.Timestamp("2026-10-01 08:05:00+00:00"),
+    ]
+
+
 def test_live_feature_builder_uses_only_event_layers_for_smc() -> None:
     frames = {
         "D1": _bars(140),

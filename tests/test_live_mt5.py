@@ -85,11 +85,10 @@ def test_live_news_feed_refresh_uses_existing_forexfactory_provider(tmp_path, mo
     assert feed.is_ready(now) is True
 
 
-def test_ic_markets_mt5_server_timestamp_is_normalized_to_utc() -> None:
-    # On 2026-10-01 IC Markets server time is GMT+3. Raw 14:00 server time
-    # must therefore become 11:00 UTC for the Python strategy engine.
+def test_mt5_epoch_timestamp_is_interpreted_directly_as_utc() -> None:
+    # MT5 Python API epoch timestamps are interpreted directly as UTC.
     utc = MT5MarketData.mt5_time_to_utc(
-        1790863200,
+        1790852400,
         "Europe/Athens",
     )
     assert utc == pd.Timestamp("2026-10-01 11:00:00+00:00")

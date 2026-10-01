@@ -37,6 +37,13 @@ def _pairing(vals, max_gap=24):
             yield a, b
 
 
+def _pivot_pair_reference(timeframe, x, a, b, kind):
+    """Build a history-window-independent reference from pivot timestamps."""
+    ta = pd.Timestamp(x.timestamp.iat[a]).isoformat()
+    tb = pd.Timestamp(x.timestamp.iat[b]).isoformat()
+    return f"{timeframe}:{tb}:{kind}{ta}-{tb}"
+
+
 def _trend_ok(row):
     try:
         if row.direction == "bullish":
@@ -75,7 +82,7 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
                     "timestamp": r.timestamp,
                     "direction": "bullish",
                     "event": "david_paul_reverse_bullish",
-                    "reference": f"{timeframe}:{r.timestamp.isoformat()}:HL{a}-{b}",
+                    "reference": _pivot_pair_reference(timeframe, x, a, b, "HL"),
                     "setup_tf": timeframe,
                     "price_extreme": p2,
                     "previous_extreme": p1,
@@ -96,7 +103,7 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
                     "timestamp": r.timestamp,
                     "direction": "bearish",
                     "event": "david_paul_reverse_bearish",
-                    "reference": f"{timeframe}:{r.timestamp.isoformat()}:LH{a}-{b}",
+                    "reference": _pivot_pair_reference(timeframe, x, a, b, "LH"),
                     "setup_tf": timeframe,
                     "price_extreme": p2,
                     "previous_extreme": p1,

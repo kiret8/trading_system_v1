@@ -160,4 +160,4 @@ def test_price_action_receives_all_mtf_context(monkeypatch):
     assert context_rows
     assert context_rows[0].metadata["context_roles"] == "D1=macro_context;H4=directional_bias;H1=setup_context"
     assert plans
-}
+)

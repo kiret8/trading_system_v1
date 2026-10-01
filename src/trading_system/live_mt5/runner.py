@@ -357,12 +357,14 @@ class LiveMT5Runner:
         frames: dict[str, pd.DataFrame],
         features: dict[str, pd.DataFrame],
         latest_m5: pd.Timestamp,
+        diagnostics: dict[str, Any] | None = None,
     ) -> list[TradePlanV33]:
         orchestrator = StrategyOrchestratorV33(
             risk_fraction=self.config.risk_fraction,
             default_reward_r=2.0,
         )
         plans: list[TradePlanV33] = []
+        diag = diagnostics if diagnostics is not None else {}
 
         _, pa_plans = orchestrator.price_action(
             frames["H1"],
@@ -377,6 +379,7 @@ class LiveMT5Runner:
             zones_h1=features.get("supply_demand_H1"),
         )
         plans.extend(pa_plans)
+        diag["price_action_generated"] = len(pa_plans)
 
         _, tl_plans = orchestrator.trendline_break(
             frames["H1"],
@@ -394,6 +397,7 @@ class LiveMT5Runner:
             structure_m5=features.get("structure_M5"),
         )
         plans.extend(tl_plans)
+        diag["trendline_break_generated"] = len(tl_plans)
 
         _, dp_plans = orchestrator.david_paul(
             frames["M15"],
@@ -403,14 +407,28 @@ class LiveMT5Runner:
             h1=frames["H1"],
         )
         plans.extend(dp_plans)
+        diag["david_paul_reverse_divergence_generated"] = len(dp_plans)
+
+        filtered = [
+            plan
+            for plan in plans
+            if plan.strategy in STRATEGY_NAMES
+            and pd.Timestamp(plan.entry_time) == latest_m5
+        ]
+        diag["price_action_latest"] = sum(
+            p.strategy == "price_action" for p in filtered
+        )
+        diag["trendline_break_latest"] = sum(
+            p.strategy == "trendline_break" for p in filtered
+        )
+        diag["david_paul_reverse_divergence_latest"] = sum(
+            p.strategy == "david_paul_reverse_divergence" for p in filtered
+        )
+        diag["total_generated"] = len(plans)
+        diag["total_latest"] = len(filtered)
 
         return sorted(
-            [
-                plan
-                for plan in plans
-                if plan.strategy in STRATEGY_NAMES
-                and pd.Timestamp(plan.entry_time) == latest_m5
-            ],
+            filtered,
             key=lambda plan: (
                 pd.Timestamp(plan.entry_time),
                 plan.strategy,

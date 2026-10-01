@@ -49,6 +49,7 @@ class LiveConfig:
     daily_context_path: Path = Path(
         "data/processed/fundamental/gdelt_daily_context.parquet"
     )
+    mt5_server_timezone: str = "Europe/Athens"
     state_path: Path = Path("data/live_mt5/state.json")
     audit_path: Path = Path("data/live_mt5/audit.jsonl")
     dry_run: bool = True
@@ -86,7 +87,10 @@ class LiveMT5Runner:
         return MT5MarketData(
             self.connection.mt5,
             symbol=self.config.symbol,
-            config=MarketDataConfig(self.config.market_data_counts),
+            config=MarketDataConfig(
+                self.config.market_data_counts,
+                server_timezone=self.config.mt5_server_timezone,
+            ),
         )
 
     def _executor(self) -> MT5Executor:
@@ -555,10 +559,9 @@ class LiveMT5Runner:
 
                 if managed:
                     position = managed[-1]
-                    entry_time = pd.to_datetime(
+                    entry_time = MT5MarketData.mt5_time_to_utc(
                         int(position.time),
-                        unit="s",
-                        utc=True,
+                        self.config.mt5_server_timezone,
                     )
                     self.state_store.register_position(
                         ManagedPositionState(

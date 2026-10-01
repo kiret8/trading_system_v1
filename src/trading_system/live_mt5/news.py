@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from trading_system.fundamental.pipeline import events_to_frame
+from trading_system.fundamental.providers import fetch_forexfactory_calendar_range
 from trading_system.fundamental.replay import (
     prepare_daily_context,
     prepare_news_events,
@@ -31,7 +35,39 @@ class LiveNewsFeed:
         self._daily_loaded_mtime_ns: int | None = None
 
     def refresh(self, now: pd.Timestamp) -> pd.DataFrame:
-        del now
+        now = pd.Timestamp(now)
+        if now.tzinfo is None:
+            now = now.tz_localize("UTC")
+        else:
+            now = now.tz_convert("UTC")
+
+        # The historical V33 fundamental builder uses Forex Factory as the
+        # scheduled calendar source. Refresh a rolling local-date window with
+        # that exact provider when the normalized parquet is missing/stale.
+        if not self.is_fresh(now):
+            try:
+                local_date = now.tz_convert("Europe/Skopje").date()
+                start = local_date - timedelta(days=4)
+                end = local_date + timedelta(days=2)
+                events: list = []
+                for event_start, event_end in (
+                    (start, min(end, start + timedelta(days=31))),
+                ):
+                    events.extend(
+                        fetch_forexfactory_calendar_range(
+                            event_start,
+                            event_end,
+                            auto_populate=True,
+                        )
+                    )
+                frame = events_to_frame(events)
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                frame.to_parquet(self.path, index=False)
+            except Exception:
+                # Live entry remains fail-closed below if the source cannot
+                # be refreshed.
+                pass
+
         if not self.path.exists():
             self._events = pd.DataFrame()
             self._loaded_mtime_ns = None

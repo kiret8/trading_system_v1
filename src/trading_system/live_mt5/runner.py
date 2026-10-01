@@ -708,10 +708,12 @@ class LiveMT5Runner:
             return
 
         features = build_live_feature_layers(frames)
+        strategy_diagnostics: dict[str, Any] = {}
         plans = self._new_plans(
             frames,
             features,
             latest_m5,
+            diagnostics=strategy_diagnostics,
         )
 
         self.audit.write(
@@ -721,6 +723,7 @@ class LiveMT5Runner:
             strategies=sorted(
                 {plan.strategy for plan in plans}
             ),
+            **strategy_diagnostics,
         )
 
         for plan in plans:

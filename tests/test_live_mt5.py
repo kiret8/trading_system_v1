@@ -8,7 +8,7 @@ import pandas as pd
 from trading_system.fundamental.replay import setup_reading_allowed
 from trading_system.live_mt5.features import build_live_feature_layers
 from trading_system.live_mt5.execution import MT5Executor
-from trading_system.live_mt5.market_data import MT5MarketData
+from trading_system.live_mt5.market_data import MT5MarketData, MarketDataConfig
 from trading_system.live_mt5.news import LiveNewsFeed
 from trading_system.live_mt5.risk import LiveRiskManager
 from trading_system.live_mt5.state import ManagedPositionState, StateStore
@@ -99,9 +99,7 @@ def test_mt5_epoch_timestamp_is_normalized_from_ic_markets_server_time() -> None
 def test_server_epoch_series_conversion_uses_configured_server_timezone() -> None:
     market_data = MT5MarketData(
         SimpleNamespace(),
-        config=__import__("trading_system.live_mt5.market_data", fromlist=["MarketDataConfig"]).MarketDataConfig(
-            server_timezone="Europe/Athens"
-        ),
+        config=MarketDataConfig(server_timezone="Europe/Athens"),
     )
     values = pd.Series([1790852400, 1790852700])
     converted = market_data._server_epoch_to_utc(values)

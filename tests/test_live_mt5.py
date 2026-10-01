@@ -85,13 +85,15 @@ def test_live_news_feed_refresh_uses_existing_forexfactory_provider(tmp_path, mo
     assert feed.is_ready(now) is True
 
 
-def test_mt5_epoch_timestamp_is_interpreted_directly_as_utc() -> None:
-    # MT5 Python API epoch timestamps are interpreted directly as UTC.
+def test_mt5_epoch_timestamp_is_normalized_from_ic_markets_server_time() -> None:
+    # On the connected IC Markets terminal, raw MT5 epoch values correspond
+    # to broker-server wall-clock time. Convert through the configured
+    # server timezone before exposing canonical UTC to the strategy engine.
     utc = MT5MarketData.mt5_time_to_utc(
         1790852400,
         "Europe/Athens",
     )
-    assert utc == pd.Timestamp("2026-10-01 11:00:00+00:00")
+    assert utc == pd.Timestamp("2026-10-01 08:00:00+00:00")
 
 
 def test_live_feature_builder_uses_only_event_layers_for_smc() -> None:

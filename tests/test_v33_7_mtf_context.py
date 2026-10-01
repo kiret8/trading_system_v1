@@ -41,7 +41,9 @@ def test_david_paul_origins_support_h4_or_h1_timeframes():
 def test_david_paul_reference_is_history_window_independent():
     base_ts = pd.date_range("2024-01-01", periods=300, freq="1h", tz="UTC")
     base = pd.DataFrame({"timestamp": base_ts})
-    shifted_ts = pd.date_range("2024-01-01", periods=400, freq="1h", tz="UTC")
+    # Prepending older history shifts the local DataFrame indices while keeping
+    # the same pivot timestamps available.
+    shifted_ts = pd.date_range("2023-12-20", periods=412, freq="1h", tz="UTC")
     shifted = pd.DataFrame({"timestamp": shifted_ts})
 
     # Same two pivot timestamps, but at different local DataFrame indices.

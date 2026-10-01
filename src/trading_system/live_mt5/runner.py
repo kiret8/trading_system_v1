@@ -424,6 +424,20 @@ class LiveMT5Runner:
         diag["david_paul_reverse_divergence_latest"] = sum(
             p.strategy == "david_paul_reverse_divergence" for p in filtered
         )
+
+        for strategy in STRATEGY_NAMES:
+            strategy_plans = [
+                p for p in plans if p.strategy == strategy
+            ]
+            diag[f"{strategy}_most_recent_entry"] = (
+                max(
+                    pd.Timestamp(p.entry_time)
+                    for p in strategy_plans
+                )
+                if strategy_plans
+                else None
+            )
+
         diag["total_generated"] = len(plans)
         diag["total_latest"] = len(filtered)
 

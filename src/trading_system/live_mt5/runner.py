@@ -55,6 +55,7 @@ class LiveConfig:
     dry_run: bool = True
     max_plan_age_minutes: int = 7
     market_data_counts: dict[str, int] | None = None
+    market_timestamp_tolerance_seconds: int = 60
 
 
 class LiveMT5Runner:
@@ -609,6 +610,44 @@ class LiveMT5Runner:
         market_data = self._market_data()
         m5_probe = market_data.fetch_completed("M5", count=2)
         latest_m5 = MT5MarketData.latest_timestamp(m5_probe)
+
+        # Fail closed if normalized MT5 market data is ahead of the local UTC
+        # clock. A future completed bar is a timestamp normalization/feed
+        # integrity failure, not a valid trading signal.
+        future_tolerance = pd.Timedelta(
+            seconds=max(0, int(self.config.market_timestamp_tolerance_seconds))
+        )
+        if latest_m5 > now + future_tolerance:
+            self.audit.write(
+                "market_timestamp_in_future",
+                m5_bar=latest_m5,
+                now_utc=now,
+                delta_seconds=(latest_m5 - now).total_seconds(),
+                tolerance_seconds=int(
+                    self.config.market_timestamp_tolerance_seconds
+                ),
+            )
+            return
+
+        # Recover safely from a persisted state created while the old
+        # timestamp conversion was wrong. Never evaluate a market bar that
+        # is older than a known-ahead state; clamp the state to the current
+        # validated completed bar and wait for the next fresh bar.
+        state_raw = self.state_store.state.last_processed_m5
+        if state_raw is not None:
+            state_ts = pd.Timestamp(state_raw)
+            if state_ts > latest_m5:
+                self.audit.write(
+                    "state_ahead_of_market_data",
+                    state_last_processed_m5=state_ts,
+                    latest_m5=latest_m5,
+                    delta_seconds=(state_ts - latest_m5).total_seconds(),
+                )
+                self.state_store.state.last_processed_m5 = (
+                    latest_m5.isoformat()
+                )
+                self.state_store.save()
+                return
 
         if (
             self.state_store.state.last_processed_m5

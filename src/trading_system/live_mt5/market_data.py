@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
-from zoneinfo import ZoneInfo
-
 import pandas as pd
 
 
@@ -13,6 +11,8 @@ TIMEFRAME_NAMES = ("D1", "H4", "H1", "M15", "M5")
 @dataclass(frozen=True)
 class MarketDataConfig:
     counts: dict[str, int] | None = None
+    # Retained for configuration compatibility. MT5 Python bar/position
+    # epoch timestamps are interpreted as UTC; no broker-local conversion is applied.
     server_timezone: str = "Europe/Athens"
 
     def resolved_counts(self) -> dict[str, int]:
@@ -72,14 +72,14 @@ class MT5MarketData:
         if frame.empty:
             raise RuntimeError(f"No market data returned for {self.symbol} {name}")
 
-        # IC Markets exposes bar timestamps in broker server time. The server
-        # runs GMT+2/GMT+3, matching Europe/Athens DST rules, so localize the
-        # raw epoch as server time first and then convert to canonical UTC.
-        server_tz = ZoneInfo(self.config.server_timezone)
-        frame["timestamp"] = (
-            pd.to_datetime(frame["time"], unit="s")
-            .dt.tz_localize(server_tz)
-            .dt.tz_convert("UTC")
+        # MetaTrader 5 Python API returns bar timestamps as UTC epoch seconds.
+        # Normalize directly to canonical UTC; broker/server-local time must
+        # not be applied to the raw epoch or bars will shift by the server
+        # timezone offset.
+        frame["timestamp"] = pd.to_datetime(
+            frame["time"],
+            unit="s",
+            utc=True,
         )
         frame = (
             frame.drop(columns=["time"], errors="ignore")
@@ -106,12 +106,13 @@ class MT5MarketData:
         value: int | float,
         server_timezone: str = "Europe/Athens",
     ) -> pd.Timestamp:
-        """Convert an MT5 broker-server epoch timestamp to canonical UTC."""
-        return (
-            pd.Timestamp(pd.to_datetime(value, unit="s"))
-            .tz_localize(ZoneInfo(server_timezone))
-            .tz_convert("UTC")
-        )
+        """Convert an MT5 epoch timestamp to canonical UTC.
+
+        server_timezone is retained for backward compatibility with the live
+        runner configuration, but MT5 epoch timestamps are interpreted
+        directly as UTC by the Python API.
+        """
+        return pd.to_datetime(value, unit="s", utc=True)
 
     @staticmethod
     def latest_timestamp(frame: pd.DataFrame):

@@ -11,8 +11,9 @@ TIMEFRAME_NAMES = ("D1", "H4", "H1", "M15", "M5")
 @dataclass(frozen=True)
 class MarketDataConfig:
     counts: dict[str, int] | None = None
-    # Retained for configuration compatibility. MT5 Python bar/position
-    # epoch timestamps are interpreted as UTC; no broker-local conversion is applied.
+    # IC Markets terminal observed timestamps correspond to broker/server
+    # local wall-clock time. Normalize them to canonical UTC with this
+    # timezone (DST-aware) before strategy evaluation.
     server_timezone: str = "Europe/Athens"
 
     def resolved_counts(self) -> dict[str, int]:
@@ -27,7 +28,7 @@ class MarketDataConfig:
 
 
 class MT5MarketData:
-    """Live OHLC adapter. MT5 timestamps are normalized to UTC."""
+    """Live OHLC adapter. MT5 broker-server timestamps are normalized to UTC."""
 
     def __init__(
         self,
@@ -54,6 +55,15 @@ class MT5MarketData:
             raise RuntimeError(f"Symbol info unavailable after selection: {self.symbol}")
         return info
 
+    def _server_epoch_to_utc(self, values: Any) -> pd.DatetimeIndex:
+        naive = pd.to_datetime(values, unit="s")
+        localized = naive.tz_localize(
+            self.config.server_timezone,
+            ambiguous="infer",
+            nonexistent="shift_forward",
+        )
+        return localized.tz_convert("UTC")
+
     def fetch(self, timeframe: str, count: int | None = None) -> pd.DataFrame:
         self.ensure_symbol()
         name = str(timeframe).upper()
@@ -72,15 +82,10 @@ class MT5MarketData:
         if frame.empty:
             raise RuntimeError(f"No market data returned for {self.symbol} {name}")
 
-        # MetaTrader 5 Python API returns bar timestamps as UTC epoch seconds.
-        # Normalize directly to canonical UTC; broker/server-local time must
-        # not be applied to the raw epoch or bars will shift by the server
-        # timezone offset.
-        frame["timestamp"] = pd.to_datetime(
-            frame["time"],
-            unit="s",
-            utc=True,
-        )
+        # The connected IC Markets terminal returns broker-server wall-clock
+        # epoch values. Treat the decoded clock as server local time, then
+        # convert to canonical UTC. This is required for live causal windows.
+        frame["timestamp"] = self._server_epoch_to_utc(frame["time"])
         frame = (
             frame.drop(columns=["time"], errors="ignore")
             .sort_values("timestamp")
@@ -106,13 +111,9 @@ class MT5MarketData:
         value: int | float,
         server_timezone: str = "Europe/Athens",
     ) -> pd.Timestamp:
-        """Convert an MT5 epoch timestamp to canonical UTC.
-
-        server_timezone is retained for backward compatibility with the live
-        runner configuration, but MT5 epoch timestamps are interpreted
-        directly as UTC by the Python API.
-        """
-        return pd.to_datetime(value, unit="s", utc=True)
+        """Convert an MT5 broker-server epoch timestamp to canonical UTC."""
+        naive = pd.Timestamp(pd.to_datetime(value, unit="s"))
+        return naive.tz_localize(server_timezone).tz_convert("UTC")
 
     @staticmethod
     def latest_timestamp(frame: pd.DataFrame):

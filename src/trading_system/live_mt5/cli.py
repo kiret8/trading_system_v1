@@ -33,6 +33,11 @@ def main() -> None:
         type=Path,
         default=Path("data/processed/fundamental/gdelt_daily_context.parquet"),
     )
+    parser.add_argument(
+        "--mt5-server-timezone",
+        default="Europe/Athens",
+        help="Broker server timezone used to normalize MT5 timestamps to UTC.",
+    )
     parser.add_argument("--state-path", type=Path, default=Path(
         "data/live_mt5/state.json"
     ))

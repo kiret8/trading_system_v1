@@ -8,6 +8,7 @@ import pandas as pd
 from trading_system.fundamental.replay import setup_reading_allowed
 from trading_system.live_mt5.features import build_live_feature_layers
 from trading_system.live_mt5.execution import MT5Executor
+from trading_system.live_mt5.market_data import MT5MarketData
 from trading_system.live_mt5.risk import LiveRiskManager
 from trading_system.live_mt5.state import ManagedPositionState, StateStore
 
@@ -33,6 +34,16 @@ def _bars(n: int = 140) -> pd.DataFrame:
             "is_complete": True,
         }
     )
+
+
+def test_ic_markets_mt5_server_timestamp_is_normalized_to_utc() -> None:
+    # On 2026-10-01 IC Markets server time is GMT+3. Raw 14:00 server time
+    # must therefore become 11:00 UTC for the Python strategy engine.
+    utc = MT5MarketData.mt5_time_to_utc(
+        1790863200,
+        "Europe/Athens",
+    )
+    assert utc == pd.Timestamp("2026-10-01 11:00:00+00:00")
 
 
 def test_live_feature_builder_uses_only_event_layers_for_smc() -> None:

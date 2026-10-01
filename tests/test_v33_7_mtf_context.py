@@ -1,6 +1,6 @@
 import pandas as pd
 from trading_system.strategy_v33.context import context_snapshot, context_compatibility
-from trading_system.strategy_v33.david_paul_reverse import build_reverse_divergence_setups, find_confirmation, find_execution_trigger
+from trading_system.strategy_v33.david_paul_reverse import build_reverse_divergence_setups, find_confirmation, find_execution_trigger, _pivot_pair_reference
 
 
 def raw(tf, direction=None, n=30):
@@ -36,6 +36,28 @@ def test_david_paul_origins_support_h4_or_h1_timeframes():
     out = build_reverse_divergence_setups(df, timeframe="H1")
     assert "setup_tf" in out.columns
     assert all(v == "H1" for v in out["setup_tf"].tolist())
+
+
+def test_david_paul_reference_is_history_window_independent():
+    base_ts = pd.date_range("2024-01-01", periods=300, freq="1h", tz="UTC")
+    base = pd.DataFrame({"timestamp": base_ts})
+    shifted_ts = pd.date_range("2024-01-01", periods=400, freq="1h", tz="UTC")
+    shifted = pd.DataFrame({"timestamp": shifted_ts})
+
+    # Same two pivot timestamps, but at different local DataFrame indices.
+    # This mirrors full-history backtests versus finite live MT5 windows.
+    pivot_a = pd.Timestamp("2024-01-05T10:00:00Z")
+    pivot_b = pd.Timestamp("2024-01-05T22:00:00Z")
+    a1 = int(base["timestamp"].searchsorted(pivot_a))
+    b1 = int(base["timestamp"].searchsorted(pivot_b))
+    a2 = int(shifted["timestamp"].searchsorted(pivot_a))
+    b2 = int(shifted["timestamp"].searchsorted(pivot_b))
+
+    ref1 = _pivot_pair_reference("H1", base, a1, b1, "LH")
+    ref2 = _pivot_pair_reference("H1", shifted, a2, b2, "LH")
+
+    assert (a1, b1) != (a2, b2)
+    assert ref1 == ref2
 
 
 def _ohlc(start="2024-01-01", n=12, freq="5min"):
@@ -138,3 +160,4 @@ def test_price_action_receives_all_mtf_context(monkeypatch):
     assert context_rows
     assert context_rows[0].metadata["context_roles"] == "D1=macro_context;H4=directional_bias;H1=setup_context"
     assert plans
+}

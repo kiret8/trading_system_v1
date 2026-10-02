@@ -32,6 +32,8 @@ class PortfolioBacktestConfig:
     session_end_minute_sk: int = 22 * 60 + 45
     timezone: str = "Europe/Skopje"
     commission_rate: float = 0.000005
+    # Adverse entry slippage in XAUUSD price units; affects only the fill.
+    entry_slippage_price: float = 0.0
 
 
 @dataclass
@@ -41,6 +43,7 @@ class _Position:
     direction: str
     entry_time: pd.Timestamp
     entry_price: float
+    strategy_entry_price: float
     original_stop: float
     current_stop: float | None
     risk_distance: float
@@ -191,6 +194,8 @@ def simulate_portfolio_backtest(
         raise ValueError("risk_fraction must be > 0 and <= 1%")
     if cfg.max_total_open_risk <= 0:
         raise ValueError("max_total_open_risk must be positive")
+    if cfg.entry_slippage_price < 0:
+        raise ValueError("entry_slippage_price must be non-negative")
     if cfg.max_total_open_risk < cfg.risk_fraction:
         raise ValueError("max_total_open_risk must be >= risk_fraction")
     if m1 is None or m1.empty:
@@ -369,7 +374,6 @@ def simulate_portfolio_backtest(
                     now,
                     balance_holder := {"balance": balance},
                     cfg=cfg,
-                    target_r_override=float(target_r),
                 )
                 balance = float(balance_holder["balance"])
                 pos.target_hit.add(int(target_idx))
@@ -428,7 +432,13 @@ def simulate_portfolio_backtest(
                     equity_before = _mark_equity(balance, active, float(bar.open), now)
                     risk_amount = equity_before * cfg.risk_fraction
 
-                    entry = float(raw["entry_price"])
+                    strategy_entry = float(raw["entry_price"])
+                    slippage = float(cfg.entry_slippage_price)
+                    entry = (
+                        strategy_entry + slippage
+                        if str(raw["direction"]) == "long"
+                        else strategy_entry - slippage
+                    )
                     stop = float(raw["stop_price"])
                     risk_distance = abs(entry - stop)
                     volume = _volume_for_risk(
@@ -477,6 +487,7 @@ def simulate_portfolio_backtest(
                         direction=str(raw["direction"]),
                         entry_time=now,
                         entry_price=entry,
+                        strategy_entry_price=strategy_entry,
                         original_stop=stop,
                         current_stop=None if rollover else stop,
                         risk_distance=risk_distance,
@@ -641,6 +652,9 @@ def _trade_record(
         "direction": pos.direction,
         "entry_time": pos.entry_time,
         "exit_time": exit_time,
+        "strategy_entry_price": pos.strategy_entry_price,
+        "execution_entry_price": pos.entry_price,
+        "slippage_price": abs(pos.entry_price - pos.strategy_entry_price),
         "entry_price": pos.entry_price,
         "exit_price": exit_price,
         "risk_amount": pos.risk_amount,

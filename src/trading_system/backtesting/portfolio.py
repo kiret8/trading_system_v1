@@ -479,8 +479,6 @@ def simulate_portfolio_backtest(
                 "balance": float(balance),
                 "equity": float(current_equity),
                 "daily_start_balance": float(daily_start_balance),
-                "daily_loss_floor": float(daily_floor),
-                "max_loss_floor": float(max_loss_floor),
                 "open_positions": int(len(active)),
                 "open_risk_fraction": float(sum(pos.open_risk_fraction() for pos in active.values())),
                 "peak_equity": float(peak_equity),

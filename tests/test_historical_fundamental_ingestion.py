@@ -175,6 +175,56 @@ def test_gdelt_daily_context_has_next_day_causal_availability():
     assert context.to_dict()["availability_lag_hours"] == 24
 
 
+
+def test_gdelt_intraday_retries_a_failed_slot(monkeypatch):
+    import trading_system.fundamental.providers as providers
+
+    slot = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc)
+    frame, _ = read_gdelt_export_frame(
+        _zip_payload(
+            GDELT_EXPORT_COLUMNS_61,
+            event_id="retry-1",
+            dateadded="20260509120000",
+        )
+    )
+
+    attempts = {"count": 0}
+
+    def flaky_download(url, cache_path, *, timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise TimeoutError("temporary GDELT timeout")
+        return _zip_payload(
+            GDELT_EXPORT_COLUMNS_61,
+            event_id="retry-1",
+            dateadded="20260509120000",
+        )
+
+    monkeypatch.setattr(
+        providers,
+        "gdelt_intraday_slot_times",
+        lambda day: [slot],
+    )
+    monkeypatch.setattr(providers, "_gdelt_download", flaky_download)
+    monkeypatch.setattr(
+        providers,
+        "read_gdelt_export_frame",
+        lambda payload: (frame, {"field_count": 61}),
+    )
+
+    combined, diagnostics = providers._fetch_gdelt_intraday_frame_day(
+        date(2026, 5, 9),
+        max_workers=1,
+        cache_dir=None,
+    )
+
+    assert len(combined) == 1
+    assert attempts["count"] == 2
+    assert diagnostics["slots_requested"] == 1
+    assert diagnostics["slots_loaded"] == 1
+    assert diagnostics["slots_failed"] == 0
+    assert diagnostics["slot_retries_max"] == 3
+
 def test_gdelt_daily_context_falls_back_to_intraday_on_404(monkeypatch):
     import trading_system.fundamental.providers as providers
 

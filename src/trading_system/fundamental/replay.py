@@ -343,6 +343,23 @@ def day_session_open(ts: pd.Timestamp) -> bool:
     return SESSION_START_MINUTE <= minutes < SESSION_END_MINUTE
 
 
+def weekend_close_due(ts: pd.Timestamp, *, close_minute: int = SESSION_END_MINUTE) -> bool:
+    """Return True from the Friday weekend-flatten boundary onward.
+
+    Overnight holding is allowed across ordinary weekday rollovers, but no
+    managed position may remain open once the Friday session reaches the
+    configured weekend boundary.
+    """
+    local = pd.Timestamp(ts)
+    if local.tzinfo is None:
+        local = local.tz_localize("UTC")
+    local = local.tz_convert(SKOPJE)
+    if local.weekday() != 4:
+        return False
+    minutes = local.hour * 60 + local.minute
+    return minutes >= int(close_minute)
+
+
 def setup_reading_allowed(
     ts: pd.Timestamp,
     events: pd.DataFrame | None = None,

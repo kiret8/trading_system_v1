@@ -330,13 +330,10 @@ class LiveMT5Runner:
 
             for cutoff, reason in cutoffs:
                 event_time = pd.Timestamp(cutoff) + pd.Timedelta(minutes=3)
-                eligible_open = event_time - pd.Timedelta(minutes=15)
 
-                if (
-                    opened >= eligible_open
-                    and opened < event_time
-                    and now >= pd.Timestamp(cutoff)
-                ):
+                # Setup reading is blocked during T-15..T+15, so any managed
+                # position still open at T-3 was already open when the lock began.
+                if opened < event_time and now >= pd.Timestamp(cutoff):
                     result = executor.close_position(ticket=ticket)
                     self.audit.write(
                         "news_force_close",

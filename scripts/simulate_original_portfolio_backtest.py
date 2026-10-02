@@ -69,7 +69,6 @@ def main() -> None:
     report_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     print(f"STATUS={result['status']}")
-    print(f"FAIL_REASON={result['fail_reason']}")
     print(f"PLANS_CONSIDERED={result['plans_considered']:,}")
     print(f"TRADES_OPENED={result['trades_opened']:,}")
     print(f"TRADES_SKIPPED={result['trades_skipped']:,}")
@@ -81,8 +80,6 @@ def main() -> None:
     print(f"MIN_EQUITY={result['min_equity']:.2f}")
     print(f"MAX_DRAWDOWN={result['max_drawdown_amount']:.2f} ({result['max_drawdown_fraction']:.4%})")
     print(f"MAX_DAILY_DRAWDOWN={result['max_daily_drawdown_amount']:.2f} ({result['max_daily_drawdown_fraction_of_initial']:.4%})")
-    print(f"PASS_TIME={result['pass_time']}")
-    print(f"FIRST_BREACH_TIME={result['first_breach_time']}")
     print(f"EQUITY_CURVE={equity_path.resolve()}")
     print(f"TRADE_LOG={trade_log_path.resolve()}")
     print(f"REPORT={report_path.resolve()}")

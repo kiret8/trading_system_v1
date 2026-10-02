@@ -178,10 +178,10 @@ def simulate_portfolio_backtest(
     positions open concurrently and makes every later entry decision from the
     evolving account balance/equity and current open-risk exposure.
 
-    Entry signals come from the already-produced live production plan stream.
-    Exits, partial targets, break-even, rollover SL removal/restoration, spread,
-    commissions, news T-3 forced closes, and FTMO loss limits are replayed in
-    chronological M1 order without using pre-resolved trade outcomes.
+    Entry signals come from a production strategy plan stream generated from
+    causal historical candles. Exits, partial targets, break-even, rollover SL
+    removal/restoration, spread, commissions, and news T-3 forced closes are
+    replayed in chronological M1 order without using pre-resolved trade outcomes.
     """
     cfg = config or PortfolioBacktestConfig()
     if cfg.initial_capital <= 0:
@@ -461,7 +461,7 @@ def simulate_portfolio_backtest(
                     trading_days.add(local_day)
 
         # Direction-specific adverse mark for every open position. This is the
-        # conservative intrabar equity used for FTMO daily/maximum loss checks.
+        # conservative intrabar equity mark used for drawdown analytics.
         current_equity = float(balance)
         for pos in active.values():
             adverse_price = float(bar.low) if pos.direction == "long" else float(bar.high)

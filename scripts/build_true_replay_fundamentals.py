@@ -292,6 +292,35 @@ def build(
                 failed_slot_details = tuple(
                     str(item) for item in (diag.get("failed_slots") or ())
                 )
+                if slots_failed and len(failed_slot_details) == slots_failed:
+                    unresolved_slots, unpublished_slots = _validate_or_classify_gdelt_failures(
+                        list(failed_slot_details),
+                        timeout=60,
+                    )
+                    if unresolved_slots or len(unpublished_slots) != slots_failed:
+                        detail = (
+                            f" failed_slots={failed_slot_details}"
+                            if failed_slot_details
+                            else ""
+                        )
+                        raise RuntimeError(
+                            f"GDELT causal coverage incomplete for {day.isoformat()}: "
+                            f"slots_loaded={slots_loaded}, slots_failed={slots_failed}.{detail} "
+                            "The final replay must not silently accept an unexplained partial 15-minute archive day."
+                        )
+                    upstream_unpublished_slots.extend(unpublished_slots)
+                    breaking_events.extend(events)
+                    print(
+                        f"GDELT {day.isoformat()} events={len(events):,} "
+                        f"slots_loaded={slots_loaded} "
+                        f"slots_failed={slots_failed} "
+                        f"upstream_unpublished_slots={len(unpublished_slots)} "
+                        f"dateadded_valid={diag.get('dateadded_valid', '?')} "
+                        f"breaking_events={diag.get('breaking_events', '?')}"
+                    )
+                    days_processed += 1
+                    day += timedelta(days=1)
+                    continue
                 detail = (
                     f" failed_slots={failed_slot_details}"
                     if failed_slot_details

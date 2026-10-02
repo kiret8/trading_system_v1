@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
+
 import pandas as pd
 
 from trading_system.backtesting.portfolio import (
@@ -10,9 +13,20 @@ from trading_system.fundamental.replay import (
     weekend_close_due,
 )
 from trading_system.live_mt5.market_data import MarketDataConfig
-from scripts.simulate_true_from_scratch_portfolio_backtest import (
-    _causal_closed_window,
-)
+
+
+def _load_true_replay_module():
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "simulate_true_from_scratch_portfolio_backtest.py"
+    )
+    spec = importlib.util.spec_from_file_location("true_replay_test_module", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load replay module: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _m1_bars(start: str, periods: int) -> pd.DataFrame:
@@ -92,7 +106,7 @@ def test_true_replay_uses_only_fully_closed_higher_timeframe_bars() -> None:
         }
     )
 
-    out = _causal_closed_window(
+    out = _load_true_replay_module()._causal_closed_window(
         h1,
         observation_time=pd.Timestamp("2026-10-02 12:35:00+00:00"),
         timeframe="H1",

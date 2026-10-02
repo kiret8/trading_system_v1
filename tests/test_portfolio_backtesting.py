@@ -105,8 +105,8 @@ def test_execution_price_proxy_is_separate_from_strategy_entry() -> None:
     assert row["risk_amount"] == pytest.approx(500.0)
     assert row["volume_lots"] == pytest.approx(2.50)
 
-    # Target 103 is +2.0 points from the actual execution price.
-    assert row["gross_pnl"] == pytest.approx(1000.0)
+    # Target 103 is +2.0 points from the actual execution price = 1R.
+    assert row["gross_pnl"] == pytest.approx(500.0)
     assert result["trades_opened"] == 1
 
 

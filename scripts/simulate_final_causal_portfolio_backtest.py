@@ -172,22 +172,17 @@ def _attach_execution_and_fundamental_context(
         row["signal_time"] = pd.Timestamp(signal_time)
         row["live_execution_time"] = pd.Timestamp(execution_time)
 
-        # Keep the production strategy output untouched:
-        # plan.entry_price remains the strategy trigger price. Execution is a
-        # separate layer and uses the next M1 open as a deterministic historical
-        # market-fill proxy because tick-by-tick bid/ask history is unavailable.
-        row["signal_entry_price"] = float(plan.entry_price)
+        # Preserve the production strategy entry model exactly. The M1 open
+        # is retained only as an execution-time observation/audit field; it is
+        # NOT used to replace plan.entry_price or to re-size the trade.
         row["execution_mark_price_m1_open"] = (
             float(execution_mark_price)
             if execution_mark_price is not None
             else None
         )
-        row["execution_entry_price"] = row["execution_mark_price_m1_open"]
-        row["execution_price_source"] = "m1_open_proxy"
-        row["execution_price_is_exact"] = False
 
-        # The portfolio engine consumes this execution timestamp, not the
-        # signal candle label, while preserving signal_time separately.
+        # The portfolio replay uses the execution timestamp for chronological
+        # processing, while the strategy-produced entry_price remains unchanged.
         row["entry_time"] = pd.Timestamp(execution_time)
         row["signal_gate_reason"] = signal_reason
         row["execution_gate_reason"] = execution_reason
@@ -388,9 +383,8 @@ def main() -> None:
 
     audit_cols = [
         "setup_id", "strategy", "direction", "signal_time",
-        "live_execution_time", "signal_entry_price",
-        "execution_entry_price", "execution_price_source",
-        "execution_price_is_exact", "fundamental_available", "gold_bias",
+        "live_execution_time", "execution_mark_price_m1_open",
+        "fundamental_available", "gold_bias",
         "usd_bias", "geopolitical_risk", "inflation_pressure",
         "monetary_policy_bias", "energy_pressure", "macro_confidence",
         "macro_conflict", "active_high_impact_events",

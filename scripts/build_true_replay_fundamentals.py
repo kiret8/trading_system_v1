@@ -266,6 +266,7 @@ def build(
     day = first_day
     breaking_events = []
     failures: list[str] = []
+    upstream_unpublished_slots: list[str] = []
     days_processed = 0
 
     print(
@@ -350,7 +351,6 @@ def build(
         days_processed += 1
         day += timedelta(days=1)
 
-    upstream_unpublished_slots: list[str] = []
     if failures:
         unresolved_failures, unpublished_failures = _validate_or_classify_gdelt_failures(
             failures,

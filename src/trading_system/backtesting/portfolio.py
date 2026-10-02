@@ -262,11 +262,11 @@ def simulate_portfolio_backtest(
                 pos = active.get(setup_id)
                 if pos is None or pos.entry_time >= now:
                     continue
-                # Only the positions that were opened in the 15 minutes before
-                # this event are eligible for the configured T-3 close.
-                eligible_open = now - pd.Timedelta(minutes=cfg.news_exit_pre_minutes)
+                # At the T-3 cutoff, only positions opened in the configured
+                # 15-minute pre-news window [T-15, T-3) are eligible.
                 event_time = now + pd.Timedelta(minutes=cfg.news_exit_pre_minutes)
-                if not (pos.entry_time >= eligible_open and pos.entry_time < event_time):
+                eligible_open = event_time - pd.Timedelta(minutes=cfg.pre_news_minutes)
+                if not (pos.entry_time >= eligible_open and pos.entry_time < now):
                     continue
                 _close_fraction(
                     pos,

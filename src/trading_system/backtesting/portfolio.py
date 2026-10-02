@@ -562,7 +562,9 @@ def _floating_pnl(pos: _Position, price: float, now: pd.Timestamp) -> float:
     if pos.remaining_fraction <= 1e-12:
         return 0.0
     rr = _price_r(pos.direction, pos.entry_price, price, pos.risk_distance)
-    return float(pos.risk_amount * pos.remaining_fraction * rr + pos.realized_gross_pnl)
+    # Realized partial P/L and costs are already reflected in balance when a
+    # target is closed. Only the remaining open fraction is marked to market.
+    return float(pos.risk_amount * pos.remaining_fraction * rr)
 
 
 def _mark_equity(balance: float, active: dict[str, _Position], price: float, now: pd.Timestamp) -> float:

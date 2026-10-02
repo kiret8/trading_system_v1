@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -1064,14 +1065,29 @@ def _fetch_gdelt_intraday_frame_day(
                 / GDELT_INTRADAY_CACHE_SUBDIR
                 / f"{slot:%Y%m%d%H%M%S}.export.CSV.zip"
             )
-        try:
-            payload = _gdelt_download(
-                GDELT_INTRADAY_EXPORT_URL.format(stamp=slot), cache_path, timeout=timeout
-            )
-            frame, _ = read_gdelt_export_frame(payload)
-        except Exception as exc:  # noqa: BLE001 - recorded, never hidden
-            return None, f"{slot:%Y%m%d%H%M%S}:{type(exc).__name__}"
-        return frame, ""
+
+        url = GDELT_INTRADAY_EXPORT_URL.format(stamp=slot)
+        last_error: Exception | None = None
+
+        # GDELT occasionally has transient failures on an individual archive
+        # request. Retry the same 15-minute slot before declaring the day
+        # incomplete; this never substitutes another timestamp or another source.
+        for attempt in range(1, 4):
+            try:
+                payload = _gdelt_download(url, cache_path, timeout=timeout)
+                frame, _ = read_gdelt_export_frame(payload)
+                return frame, ""
+            except Exception as exc:  # noqa: BLE001 - retry the exact same slot
+                last_error = exc
+                if attempt < 3:
+                    time.sleep(min(2.0, 0.25 * (2 ** (attempt - 1))))
+
+        assert last_error is not None
+        return (
+            None,
+            f"{slot:%Y%m%d%H%M%S}:{type(last_error).__name__}:"
+            f"{last_error}",
+        )
 
     frames: list[pd.DataFrame] = []
     failures: list[str] = []
@@ -1087,6 +1103,7 @@ def _fetch_gdelt_intraday_frame_day(
         "slots_loaded": len(frames),
         "slots_failed": len(failures),
         "failed_slots": tuple(failures[:5]),
+        "slot_retries_max": 3,
     }
     if not frames:
         raise RuntimeError(

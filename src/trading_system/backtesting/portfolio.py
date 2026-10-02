@@ -217,8 +217,6 @@ def simulate_portfolio_backtest(
     sk = ZoneInfo(cfg.timezone)
     balance = float(cfg.initial_capital)
     daily_start_balance = float(cfg.initial_capital)
-    max_loss_floor = float(cfg.initial_capital) * 0.90
-    profit_target_balance = float(cfg.initial_capital) * 1.10
 
     active: dict[str, _Position] = {}
     accepted: set[str] = set()
@@ -227,10 +225,7 @@ def simulate_portfolio_backtest(
     equity_rows: list[dict[str, Any]] = []
     trade_rows: list[dict[str, Any]] = []
 
-    status = "not_reached_profit_target"
-    fail_reason: str | None = None
-    pass_time: pd.Timestamp | None = None
-    first_breach_time: pd.Timestamp | None = None
+    status = "completed"
     current_local_day: str | None = None
     peak_equity = balance
     min_equity = balance
@@ -262,12 +257,9 @@ def simulate_portfolio_backtest(
                 pos = active.get(setup_id)
                 if pos is None or pos.entry_time >= now:
                     continue
-                # At the T-3 cutoff, only positions opened in the configured
-                # 15-minute pre-news window [T-15, T-3) are eligible.
-                event_time = now + pd.Timedelta(minutes=cfg.news_exit_pre_minutes)
-                eligible_open = event_time - pd.Timedelta(minutes=cfg.pre_news_minutes)
-                if not (pos.entry_time >= eligible_open and pos.entry_time < now):
-                    continue
+                # Setup reading is already blocked during T-15..T+15. Therefore
+                # any position still open at the T-3 cutoff is a position that was
+                # already open when the news lock began and must be force-closed.
                 _close_fraction(
                     pos,
                     1.0,
@@ -480,12 +472,6 @@ def simulate_portfolio_backtest(
         daily_dd = current_equity - daily_start_balance
         max_daily_dd = min(max_daily_dd, daily_dd)
 
-        daily_floor = daily_start_balance - cfg.initial_capital * 0.05
-        breach = None
-        if current_equity < daily_floor - 1e-9:
-            breach = "maximum_daily_loss"
-        elif current_equity < max_loss_floor - 1e-9:
-            breach = "maximum_loss"
 
         equity_rows.append(
             {
@@ -504,18 +490,6 @@ def simulate_portfolio_backtest(
             }
         )
 
-        if breach is not None:
-            status = "failed"
-            fail_reason = breach
-            first_breach_time = now
-            break
-
-        # FTMO 2-Step Profit Target requires the target balance with all positions closed.
-        if balance >= profit_target_balance - 1e-9 and not active:
-            if len(trading_days) >= 4:
-                status = "passed"
-                pass_time = now
-                break
 
     final_equity = float(equity_rows[-1]["equity"]) if equity_rows else balance
     open_count = len(active)
@@ -528,9 +502,6 @@ def simulate_portfolio_backtest(
     result = {
         **asdict(cfg),
         "status": status,
-        "fail_reason": fail_reason,
-        "pass_time": pass_time.isoformat() if pass_time is not None else None,
-        "first_breach_time": first_breach_time.isoformat() if first_breach_time is not None else None,
         "plans_considered": int(len(p)),
         "trades_opened": int(len(accepted)),
         "trades_skipped": int(len(skipped)),

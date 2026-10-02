@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
@@ -193,6 +194,44 @@ def _merge_news(scheduled: pd.DataFrame, breaking: pd.DataFrame, start: pd.Times
     return combined
 
 
+def _validate_or_classify_gdelt_failures(
+    failures: list[str],
+    *,
+    timeout: int = 60,
+) -> tuple[list[str], list[str]]:
+    """Separate true failures from GDELT archives that were never published.
+
+    A 15-minute slot is accepted as an explicit upstream gap only when:
+    1) the request failed with HTTP 404, and
+    2) that exact archive filename is absent from GDELT's masterfilelist.txt.
+
+    No neighboring slot or alternate source is substituted.
+    """
+    if not failures:
+        return [], []
+
+    from trading_system.fundamental.providers import fetch_gdelt_intraday_masterfilelist
+
+    published = fetch_gdelt_intraday_masterfilelist(timeout=timeout)
+    remaining: list[str] = []
+    unpublished: list[str] = []
+
+    for failure in failures:
+        stamp_match = re.search(r"(\d{14})", failure)
+        filename = (
+            f"{stamp_match.group(1)}.export.CSV.zip"
+            if stamp_match
+            else ""
+        )
+        is_404 = "HTTPError:HTTP Error 404: Not Found" in failure
+        if is_404 and filename and filename not in published:
+            unpublished.append(failure)
+        else:
+            remaining.append(failure)
+
+    return remaining, unpublished
+
+
 def build(
     start: pd.Timestamp,
     end: pd.Timestamp,
@@ -274,13 +313,27 @@ def build(
         days_processed += 1
         day += timedelta(days=1)
 
+    upstream_unpublished_slots: list[str] = []
     if failures:
-        preview = "\n".join(f"  {item}" for item in failures[:10])
-        raise SystemExit(
-            f"GDELT causal build had {len(failures)} failed day(s). "
-            "The final replay must not silently treat missing source history as no news.\n"
-            + preview
+        unresolved_failures, unpublished_failures = _validate_or_classify_gdelt_failures(
+            failures,
+            timeout=60,
         )
+        upstream_unpublished_slots.extend(unpublished_failures)
+        if unresolved_failures:
+            preview = "\n".join(f"  {item}" for item in unresolved_failures[:10])
+            raise SystemExit(
+                f"GDELT causal build had {len(unresolved_failures)} unresolved failed day/slot(s). "
+                "The final replay must not silently treat unexplained source failures as no news.\n"
+                + preview
+            )
+        if unpublished_failures:
+            print(
+                "GDELT_UPSTREAM_UNPUBLISHED_SLOTS="
+                f"{len(unpublished_failures):,}"
+            )
+            for item in unpublished_failures[:10]:
+                print(f"GDELT_UPSTREAM_UNPUBLISHED {item}")
 
     breaking = (
         events_to_frame(breaking_events)
@@ -318,6 +371,8 @@ def build(
         "causal_breaking_timestamp_field": "published_at=GDELT DATEADDED",
         "gdelt_min_sources": int(min_sources),
         "gdelt_min_articles": int(min_articles),
+        "gdelt_upstream_unpublished_slots": len(upstream_unpublished_slots),
+        "gdelt_upstream_unpublished_failure_records": upstream_unpublished_slots[:100],
         "output": str(output_path.resolve()),
     }
     manifest_path = output_path.with_name(output_path.stem + "_manifest.json")

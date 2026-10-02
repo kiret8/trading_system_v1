@@ -794,6 +794,9 @@ GDELT_DAILY_EXPORT_URL = "https://data.gdeltproject.org/events/{day:%Y%m%d}.expo
 GDELT_INTRADAY_EXPORT_URL = (
     "https://data.gdeltproject.org/gdeltv2/{stamp:%Y%m%d%H%M%S}.export.CSV.zip"
 )
+GDELT_INTRADAY_MASTERFILELIST_URL = (
+    "https://data.gdeltproject.org/gdeltv2/masterfilelist.txt"
+)
 GDELT_INTRADAY_SLOT_MINUTES = 15
 GDELT_INTRADAY_SLOTS_PER_DAY = 24 * 60 // GDELT_INTRADAY_SLOT_MINUTES
 GDELT_DATEADDED_TIMESTAMP_FORMAT = "%Y%m%d%H%M%S"
@@ -1042,6 +1045,34 @@ def _gdelt_download(url: str, cache_path: Path | None, *, timeout: int) -> bytes
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_bytes(payload)
     return payload
+
+
+def fetch_gdelt_intraday_masterfilelist(*, timeout: int = 60) -> set[str]:
+    """Return the exact 15-minute export filenames published by GDELT.
+
+    The master list is used only to distinguish an upstream-unpublished archive
+    (not present in the list) from a transient/download/parse failure. A missing
+    filename is explicit source metadata and is never replaced with a neighboring
+    slot or another dataset.
+    """
+    request = Request(
+        GDELT_INTRADAY_MASTERFILELIST_URL,
+        headers={"User-Agent": "trading-system/0.1 historical-research"},
+    )
+    with urlopen(request, timeout=timeout) as response:
+        text = response.read().decode("utf-8", errors="replace")
+
+    filenames = {
+        match.group(1)
+        for line in text.splitlines()
+        for match in [re.search(r"(\d{14}\.export\.CSV\.zip)", line)]
+        if match
+    }
+    if not filenames:
+        raise RuntimeError(
+            "GDELT masterfilelist.txt returned no recognizable 15-minute export filenames"
+        )
+    return filenames
 
 
 

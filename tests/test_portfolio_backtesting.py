@@ -87,7 +87,7 @@ def test_portfolio_target_closes_position_from_m1_path() -> None:
 
 
 def test_rollover_removes_stop_until_0015() -> None:
-    plans = pd.DataFrame([_plan("p1", "2026-01-05T21:40:00Z", target=150.0)])
+    plans = pd.DataFrame([_plan("p1", "2026-01-05T20:40:00Z", target=150.0)])
     times = [
         "2026-01-05T21:40:00Z",
         "2026-01-05T21:41:00Z",

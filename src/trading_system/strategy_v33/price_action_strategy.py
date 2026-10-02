@@ -192,6 +192,14 @@ def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
         if "timestamp" in z.columns:
             z["timestamp"] = pd.to_datetime(z["timestamp"], utc=True, errors="raise")
             z = z[z["timestamp"] <= pd.Timestamp(ts)]
+        elif "created_at" in z.columns:
+            # Supply/demand lifecycle annotation may contain future first/last
+            # touches, but the zone itself only becomes knowable at created_at.
+            z["created_at"] = pd.to_datetime(z["created_at"], utc=True, errors="raise")
+            z = z[z["created_at"] <= pd.Timestamp(ts)]
+        elif "origin_timestamp" in z.columns:
+            z["origin_timestamp"] = pd.to_datetime(z["origin_timestamp"], utc=True, errors="raise")
+            z = z[z["origin_timestamp"] <= pd.Timestamp(ts)]
         for _, r in z.tail(10).iterrows():
             try:
                 levels.append((float(r["proximal"]), f"H1_zone_{str(r.get('zone_type','')).lower()}"))

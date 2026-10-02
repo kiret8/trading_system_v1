@@ -43,7 +43,12 @@ def _load_scheduled(path: Path, start: pd.Timestamp, end: pd.Timestamp) -> pd.Da
     return scheduled
 
 
-def _load_daily_context(path: Path) -> pd.DataFrame:
+def _load_daily_context(
+    path: Path,
+    *,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.DataFrame:
     if not path.exists():
         raise SystemExit(
             f"Daily GDELT context missing: {path}. "
@@ -52,6 +57,38 @@ def _load_daily_context(path: Path) -> pd.DataFrame:
     context = prepare_daily_context(pd.read_parquet(path))
     if context.empty:
         raise SystemExit(f"Daily GDELT context is empty: {path}")
+
+    if "day" not in context.columns:
+        raise SystemExit(f"Daily GDELT context has no day column: {path}")
+
+    days = pd.to_datetime(context["day"], errors="raise").dt.date
+    expected_start = (start - pd.Timedelta(hours=72)).date()
+    expected_end = (end - pd.Timedelta(days=1)).date()
+    expected = pd.date_range(expected_start, expected_end, freq="D").date
+    present = set(days.tolist())
+    missing = [day.isoformat() for day in expected if day not in present]
+    duplicate_days = int(days.duplicated().sum())
+    unavailable = int(
+        (
+            context.get(
+                "availability_status",
+                pd.Series("available", index=context.index),
+            )
+            .astype(str)
+            .str.lower()
+            .eq("unavailable")
+        ).sum()
+    )
+    if missing or duplicate_days:
+        preview = ", ".join(missing[:10])
+        raise SystemExit(
+            "Daily GDELT context coverage is incomplete for the final replay: "
+            f"expected_days={len(expected):,}, rows={len(context):,}, "
+            f"missing_days={len(missing):,}, duplicate_days={duplicate_days}, "
+            f"unavailable_rows={unavailable}. "
+            f"Missing sample={preview or 'none'}"
+        )
+
     return context
 
 
@@ -91,7 +128,11 @@ def build(
         raise SystemExit("--start must be before --end.")
 
     scheduled = _load_scheduled(scheduled_path, start, end)
-    daily = _load_daily_context(daily_context_path)
+    daily = _load_daily_context(
+        daily_context_path,
+        start=start,
+        end=end,
+    )
 
     first_day = (start - pd.Timedelta(hours=72)).date()
     last_day = end.date()
@@ -118,11 +159,19 @@ def build(
                 cache_dir=cache_dir,
                 diagnostics=diag,
             )
+            slots_loaded = int(diag.get("slots_loaded", 0) or 0)
+            slots_failed = int(diag.get("slots_failed", 0) or 0)
+            if slots_loaded != 96 or slots_failed != 0:
+                raise RuntimeError(
+                    f"GDELT causal coverage incomplete for {day.isoformat()}: "
+                    f"slots_loaded={slots_loaded}, slots_failed={slots_failed}. "
+                    "The final replay must not silently accept a partial 15-minute archive day."
+                )
             breaking_events.extend(events)
             print(
                 f"GDELT {day.isoformat()} events={len(events):,} "
-                f"slots_loaded={diag.get('slots_loaded', '?')} "
-                f"slots_failed={diag.get('slots_failed', '?')} "
+                f"slots_loaded={slots_loaded} "
+                f"slots_failed={slots_failed} "
                 f"dateadded_valid={diag.get('dateadded_valid', '?')} "
                 f"breaking_events={diag.get('breaking_events', '?')}"
             )

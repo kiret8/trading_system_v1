@@ -154,15 +154,15 @@ def test_fixed_risk_is_current_equity_percentage() -> None:
     assert closed.iloc[1]["risk_amount"] > closed.iloc[0]["risk_amount"]
 
 
-def test_news_t3_force_close_only_uses_last_15_minutes_before_event() -> None:
+def test_news_t3_force_close_closes_any_position_still_open_at_cutoff() -> None:
     plans = pd.DataFrame([
-        _plan("inside", "2026-01-05T20:44:00Z", target=150.0),  # T-16: should remain open
-        _plan("eligible", "2026-01-05T20:46:00Z", target=150.0),  # T-14: should be forced closed
+        _plan("p1", "2026-01-05T20:00:00Z", target=150.0),
+        _plan("p2", "2026-01-05T20:10:00Z", target=150.0),
     ])
     bars = _bars(
         [
-            "2026-01-05T20:44:00Z",
-            "2026-01-05T20:46:00Z",
+            "2026-01-05T20:00:00Z",
+            "2026-01-05T20:10:00Z",
             "2026-01-05T20:57:00Z",  # T-3 for the 21:00 event
         ],
         opens=[100.0, 100.0, 100.0],
@@ -178,9 +178,8 @@ def test_news_t3_force_close_only_uses_last_15_minutes_before_event() -> None:
         "scheduled": True,
     }])
     _, log, result = simulate_portfolio_backtest(plans, m1=bars, news_events=news)
-    forced = log[(log["setup_id"] == "eligible") & (log["status"] == "closed")]
-    assert len(forced) == 1
-    assert forced.iloc[0]["resolution"] == "high_impact_news_force_close_scheduled"
-    assert pd.Timestamp(forced.iloc[0]["exit_time"]) == pd.Timestamp("2026-01-05T20:57:00Z")
-    assert "inside" not in set(log.get("setup_id", pd.Series(dtype=str)).astype(str))
+    forced = log[(log["status"] == "closed") & (log["resolution"] == "high_impact_news_force_close_scheduled")]
+    assert len(forced) == 2
+    assert set(forced["setup_id"].astype(str)) == {"p1", "p2"}
+    assert all(pd.Timestamp(x) == pd.Timestamp("2026-01-05T20:57:00Z") for x in forced["exit_time"])
     assert result["trades_opened"] == 2

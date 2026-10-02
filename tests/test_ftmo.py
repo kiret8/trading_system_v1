@@ -102,12 +102,14 @@ def test_daily_loss_breach_uses_floating_equity() -> None:
         }
     )
     ts = pd.date_range("2026-01-05T01:00:00Z", "2026-01-05T05:00:00Z", freq="1min")
+    lows = [100.0] * len(ts)
+    lows[1] = 0.0
     m1 = pd.DataFrame(
         {
             "timestamp": ts,
             "open": [100.0] * len(ts),
             "high": [100.0] * len(ts),
-            "low": [0.0] * len(ts),
+            "low": lows,
             "close": [100.0] * len(ts),
         }
     )

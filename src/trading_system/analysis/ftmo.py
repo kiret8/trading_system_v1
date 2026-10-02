@@ -124,9 +124,10 @@ def _derive_target_events(
         targets.append((idx, float(price), float(frac), float(rr)))
 
     if not targets and resolution == "targets":
-        target_price = float(trade["target_price"])
-        target_r = float(trade.get("target_r", 2.0))
-        targets = [(1, target_price, 1.0, target_r)]
+        target_price = trade.get("target_price")
+        if target_price is not None and not pd.isna(target_price):
+            target_r = float(trade.get("target_r", 2.0))
+            targets = [(1, float(target_price), 1.0, target_r)]
 
     if not targets:
         return []
@@ -387,9 +388,14 @@ def simulate_ftmo_challenge(
             if pos.entry_time < now
         }
 
-        low_equity = _floating_equity(balance, old_active, float(bar.low), now)
-        high_equity = _floating_equity(balance, old_active, float(bar.high), now)
-        current_equity = min(low_equity, high_equity)
+        # M1 OHLC does not tell us the exact high/low ordering. Evaluate the
+        # adverse extreme for each open position at its direction-specific price,
+        # rather than applying one common extreme to all positions. This is the
+        # conservative intrabar equity check relevant to the FTMO loss limits.
+        current_equity = float(balance)
+        for pos in old_active.values():
+            adverse_price = float(bar.low) if pos.direction == "long" else float(bar.high)
+            current_equity += pos.risk_amount * pos.floating_r(adverse_price, now)
 
         peak_equity = max(peak_equity, current_equity)
         min_equity = min(min_equity, current_equity)

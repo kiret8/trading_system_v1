@@ -307,6 +307,8 @@ def main() -> None:
                 f"elapsed_s={elapsed:.1f} rate_cycles_s={rate:.2f}"
             )
 
+    signal_generation_elapsed = perf_counter() - t0
+
     generated_frame = _plans_to_frame(generated)
     if generated_frame.empty:
         raise SystemExit(
@@ -352,6 +354,7 @@ def main() -> None:
         config=config,
     )
 
+    portfolio_elapsed = perf_counter() - t0 - signal_generation_elapsed
     elapsed_total = perf_counter() - t0
     result = {
         **result,
@@ -361,9 +364,13 @@ def main() -> None:
         "m5_cycles": int(cycle_count),
         "blocked_cycles": int(blocked_cycles),
         "cycle_errors": int(cycle_errors),
-        "signal_generation_elapsed_seconds": float(elapsed_total),
+        "signal_generation_elapsed_seconds": float(signal_generation_elapsed),
+        "portfolio_execution_elapsed_seconds": float(max(0.0, portfolio_elapsed)),
+        "total_replay_elapsed_seconds": float(elapsed_total),
         "runtime_cycles_per_second": float(
-            cycle_count / elapsed_total if elapsed_total > 0 else 0.0
+            cycle_count / signal_generation_elapsed
+            if signal_generation_elapsed > 0
+            else 0.0
         ),
     }
 
@@ -398,6 +405,12 @@ def main() -> None:
     )
     print(
         f"SIGNAL_REPLAY_TIME_S={result['signal_generation_elapsed_seconds']:.2f}"
+    )
+    print(
+        f"PORTFOLIO_EXECUTION_TIME_S={result['portfolio_execution_elapsed_seconds']:.2f}"
+    )
+    print(
+        f"TOTAL_REPLAY_TIME_S={result['total_replay_elapsed_seconds']:.2f}"
     )
     print(
         f"SIGNAL_REPLAY_RATE_CYCLES_S={result['runtime_cycles_per_second']:.2f}"

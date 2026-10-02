@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -43,23 +44,102 @@ def _load_scheduled(path: Path, start: pd.Timestamp, end: pd.Timestamp) -> pd.Da
     return scheduled
 
 
-def _load_daily_context(
+def _build_daily_context(
     path: Path,
     *,
     start: pd.Timestamp,
     end: pd.Timestamp,
+    max_workers: int,
+    cache_dir: Path | None,
 ) -> pd.DataFrame:
-    if not path.exists():
-        raise SystemExit(
-            f"Daily GDELT context missing: {path}. "
-            "The final replay requires the causal-safe daily context layer."
-        )
-    context = prepare_daily_context(pd.read_parquet(path))
-    if context.empty:
-        raise SystemExit(f"Daily GDELT context is empty: {path}")
+    """Rebuild the complete daily macro-context layer for the replay window.
 
+    Daily context is descriptive only and becomes available at the following
+    UTC midnight, so it cannot create same-day lookahead.
+    """
+    first_day = (start - pd.Timedelta(hours=72)).date()
+    last_day = (end - pd.Timedelta(days=1)).date()
+    days = list(pd.date_range(first_day, last_day, freq="D").date)
+
+    rows: list[dict[str, object]] = []
+
+    def load(day: date) -> dict[str, object]:
+        try:
+            context = fetch_gdelt_daily_context(
+                day,
+                cache_dir=cache_dir,
+                max_workers=max_workers,
+            ).to_dict()
+            context["availability_status"] = "available"
+            context["availability_error"] = ""
+            return context
+        except Exception as exc:  # noqa: BLE001 - preserve explicit source gaps
+            return {
+                "day": day.isoformat(),
+                "available_at": (
+                    pd.Timestamp(day).tz_localize("UTC")
+                    + pd.Timedelta(days=1)
+                ).isoformat(),
+                "raw_rows": 0,
+                "candidate_rows": 0,
+                "candidate_ratio": 0.0,
+                "gold_relevance": 0.0,
+                "usd_relevance": 0.0,
+                "gold_bias": "neutral",
+                "usd_bias": "neutral",
+                "confidence": 0.0,
+                "top_roots": "",
+                "max_num_sources": 0,
+                "max_num_articles": 0,
+                "dateadded_width": 0,
+                "dateadded_intraday": False,
+                "causal": False,
+                "source_kind": "unavailable",
+                "availability_lag_hours": 24,
+                "availability_status": "unavailable",
+                "availability_error": f"{type(exc).__name__}: {exc}",
+                "note": (
+                    "GDELT source unavailable for this day. "
+                    "No geopolitical context is inferred from the gap."
+                ),
+            }
+
+    print(
+        f"BUILD_DAILY_CONTEXT window={first_day.isoformat()}->{last_day.isoformat()} "
+        f"days={len(days):,} workers={max_workers}"
+    )
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        for idx, row in enumerate(pool.map(load, days), start=1):
+            rows.append(row)
+            if idx % 20 == 0 or idx == len(days):
+                print(f"DAILY_CONTEXT_PROGRESS={idx:,}/{len(days):,}")
+
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        raise SystemExit("Daily GDELT context rebuild returned zero rows.")
+
+    frame["day"] = pd.to_datetime(frame["day"], errors="raise").dt.date.astype("string")
+    frame = frame.sort_values("day").reset_index(drop=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(path, index=False)
+    print(
+        f"DAILY_CONTEXT_REBUILT={path.resolve()} "
+        f"rows={len(frame):,} "
+        f"unavailable={int((frame['availability_status'].astype(str).str.lower() == 'unavailable').sum())}"
+    )
+    return prepare_daily_context(frame)
+
+
+def _validate_daily_context(
+    context: pd.DataFrame,
+    *,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.DataFrame:
+    if context.empty:
+        raise SystemExit("Daily GDELT context is empty.")
     if "day" not in context.columns:
-        raise SystemExit(f"Daily GDELT context has no day column: {path}")
+        raise SystemExit("Daily GDELT context has no day column.")
 
     days = pd.to_datetime(context["day"], errors="raise").dt.date
     expected_start = (start - pd.Timedelta(hours=72)).date()
@@ -69,15 +149,14 @@ def _load_daily_context(
     missing = [day.isoformat() for day in expected if day not in present]
     duplicate_days = int(days.duplicated().sum())
     unavailable = int(
-        (
-            context.get(
-                "availability_status",
-                pd.Series("available", index=context.index),
-            )
-            .astype(str)
-            .str.lower()
-            .eq("unavailable")
-        ).sum()
+        context.get(
+            "availability_status",
+            pd.Series("available", index=context.index),
+        )
+        .astype(str)
+        .str.lower()
+        .eq("unavailable")
+        .sum()
     )
     if missing or duplicate_days:
         preview = ", ".join(missing[:10])
@@ -88,7 +167,6 @@ def _load_daily_context(
             f"unavailable_rows={unavailable}. "
             f"Missing sample={preview or 'none'}"
         )
-
     return context
 
 
@@ -128,8 +206,15 @@ def build(
         raise SystemExit("--start must be before --end.")
 
     scheduled = _load_scheduled(scheduled_path, start, end)
-    daily = _load_daily_context(
+    daily = _build_daily_context(
         daily_context_path,
+        start=start,
+        end=end,
+        max_workers=max_workers,
+        cache_dir=cache_dir,
+    )
+    daily = _validate_daily_context(
+        daily,
         start=start,
         end=end,
     )

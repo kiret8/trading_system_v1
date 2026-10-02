@@ -99,7 +99,9 @@ def test_execution_slippage_is_applied_without_delaying_entry() -> None:
     assert row["strategy_entry_price"] == pytest.approx(100.00)
     assert row["execution_entry_price"] == pytest.approx(100.02)
     assert row["entry_price"] == pytest.approx(100.02)
-    assert row["volume_lots"] == pytest.approx(5.10)
+    # Risk distance is measured from the actual slipped fill (100.02) to the same stop (99.00).
+    # 500 / (1.02 * 100) = 4.9019 lots, stepped down to 4.90.
+    assert row["volume_lots"] == pytest.approx(4.90)
     assert result["trades_opened"] == 1
 
 

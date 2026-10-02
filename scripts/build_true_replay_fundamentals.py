@@ -9,7 +9,10 @@ from pathlib import Path
 import pandas as pd
 
 from trading_system.fundamental.pipeline import events_to_frame
-from trading_system.fundamental.providers import fetch_gdelt_breaking_events_day
+from trading_system.fundamental.providers import (
+    fetch_gdelt_breaking_events_day,
+    fetch_gdelt_daily_context,
+)
 from trading_system.fundamental.replay import prepare_daily_context, prepare_news_events
 
 

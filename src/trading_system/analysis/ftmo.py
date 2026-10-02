@@ -30,6 +30,7 @@ class _Position:
     stop_price: float
     risk_distance: float
     risk_amount: float
+    risk_fraction: float
     net_r: float
     exit_time: pd.Timestamp
     target_events: list[tuple[pd.Timestamp, int, float, float]]
@@ -62,13 +63,13 @@ class _Position:
 
     def current_open_risk_fraction(self, now: pd.Timestamp) -> float:
         self._apply_target_events(now)
-        # After TP1 the live bridge moves the remaining stop to break-even,
-        # so the remaining position has zero stop-defined loss risk.
         if self.remaining_fraction <= 1e-12:
             return 0.0
-        if self.realized_partial_r != 0.0 and self.next_target_idx > 0:
+        # Once TP1 has executed the live bridge moves the remaining stop to
+        # break-even. The remaining stop-defined downside is therefore zero.
+        if self.next_target_idx > 0:
             return 0.0
-        return 0.0 + 0.005
+        return float(self.risk_fraction)
 
 
 def _prepare_frame(frame: pd.DataFrame, timestamp_col: str) -> pd.DataFrame:
@@ -79,18 +80,18 @@ def _prepare_frame(frame: pd.DataFrame, timestamp_col: str) -> pd.DataFrame:
 
 def _derive_target_events(
     trade: pd.Series,
-    m5: pd.DataFrame,
+    precision_bars: pd.DataFrame,
 ) -> list[tuple[pd.Timestamp, int, float, float]]:
-    """Reconstruct partial target-hit timestamps from the same M5 path.
+    """Reconstruct causal partial-target timestamps from M1 bars.
 
-    The causal backtest already determines the final outcome. Here we only need
-    the timestamps at which partial targets were reached so portfolio equity and
-    open-risk exposure can be marked correctly between entry and final exit.
+    The backtest determines whether each target was hit from the M5 candle path.
+    M1 history lets the FTMO account simulation place the target realization at
+    the first minute whose OHLC reaches the target, avoiding an M5-open timing
+    shortcut when checking floating/daily-loss limits.
     """
-    if m5.empty:
+    if precision_bars.empty:
         return []
 
-    setup_id = str(trade["setup_id"])
     entry = float(trade["entry_price"])
     direction = str(trade["direction"]).lower()
     risk_distance = abs(entry - float(trade["stop_price"]))
@@ -102,7 +103,7 @@ def _derive_target_events(
     resolution = str(trade.get("resolution", ""))
     rows: list[tuple[pd.Timestamp, int, float, float]] = []
 
-    targets: list[tuple[int, float, float]] = []
+    targets: list[tuple[int, float, float, float]] = []
     for idx in (1, 2, 3):
         price_key = f"target{idx}_price"
         frac_key = f"target{idx}_fraction"
@@ -112,9 +113,7 @@ def _derive_target_events(
         price = trade.get(price_key)
         frac = trade.get(frac_key)
         rr = trade.get(r_key)
-        if pd.isna(price) or price is None:
-            continue
-        if frac is None or pd.isna(frac) or float(frac) <= 0:
+        if price is None or pd.isna(price) or frac is None or pd.isna(frac) or float(frac) <= 0:
             continue
         if rr is None or pd.isna(rr):
             rr = (
@@ -132,24 +131,20 @@ def _derive_target_events(
     if not targets:
         return []
 
-    bars = m5[
-        (m5["timestamp"] > entry_ts) & (m5["timestamp"] <= exit_ts)
+    bars = precision_bars[
+        (precision_bars["timestamp"] > entry_ts)
+        & (precision_bars["timestamp"] <= exit_ts)
     ]
     if bars.empty:
         return []
 
-    hit_flags = {
-        1: bool(trade.get("tp1_hit", False)),
-        2: bool(trade.get("tp2_hit", False)),
-        3: bool(trade.get("tp3_hit", False)),
-    }
+    hit_flags = {1: bool(trade.get("tp1_hit", False)),
+                 2: bool(trade.get("tp2_hit", False)),
+                 3: bool(trade.get("tp3_hit", False))}
 
     for target_idx, price, fraction, rr in targets:
         if not hit_flags.get(target_idx, resolution == "targets" and target_idx == 1):
             continue
-        if target_idx > 1 and resolution != "targets":
-            # TP2/TP3 can only have been completed before another exit.
-            pass
 
         if direction == "long":
             hit = bars["high"] >= price
@@ -161,16 +156,10 @@ def _derive_target_events(
             continue
 
         hit_ts = pd.Timestamp(hit_bars.iloc[0])
-
-        # For stop/news exits the engine closes before processing any target on
-        # the exit bar. Target exits are explicitly allowed on the final bar.
         if hit_ts == exit_ts and resolution != "targets":
             continue
-
         rows.append((hit_ts, target_idx, fraction, rr))
 
-    # A gap can cause multiple targets to be reached on one candle. The generic
-    # engine processes them in target-number order.
     return sorted(rows, key=lambda x: (x[0], x[1]))
 
 
@@ -194,23 +183,7 @@ def simulate_ftmo_challenge(
     m5: pd.DataFrame | None = None,
     config: FTMOConfig | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    """Run a historical FTMO 2-Step Challenge simulation.
-
-    This models:
-      - 0.5% risk of current equity per accepted entry by default
-      - 4% maximum concurrent stop-defined risk
-      - +10% Challenge profit target
-      - 5% Maximum Daily Loss
-      - static 10% Maximum Loss
-      - minimum four trading days
-      - CE(S)T/Europe-Skopje daily reset
-      - floating P/L from M1 OHLC for continuous loss-limit checks
-
-    Realized trade outcomes come from the repository's causal V33 backtest.
-    Commissions/swaps are not present in the historical parquet contract and
-    therefore are not independently invented here; realized net_r already
-    includes the backtest's spread cost.
-    """
+    """Run a historical FTMO 2-Step Challenge simulation."""
     cfg = config or FTMOConfig()
     if cfg.initial_capital <= 0:
         raise ValueError("initial_capital must be positive")
@@ -264,28 +237,16 @@ def simulate_ftmo_challenge(
         )
 
     m1x = _prepare_frame(m1, "timestamp")
-    m5x = _prepare_frame(m5, "timestamp") if m5 is not None and not m5.empty else pd.DataFrame()
     if m1x.empty:
         raise ValueError("m1 history is empty after normalization")
 
-    # Map all candidate entries/exits to exact or next available M1 timestamp.
     entry_groups = {
         ts: g.to_dict("records")
         for ts, g in bt.groupby("entry_timestamp", sort=True)
     }
 
-    exit_map = {
-        str(row.setup_id): pd.Timestamp(row.exit_timestamp)
-        for row in bt.itertuples(index=False)
-    }
-
-    prepared_trades: list[dict[str, Any]] = []
-    for row in bt.itertuples(index=False):
-        record = row._asdict()
-        record["setup_id"] = str(record["setup_id"])
-        prepared_trades.append(record)
-
-    by_setup = {r["setup_id"]: r for r in prepared_trades}
+    prepared_trades = [row._asdict() for row in bt.itertuples(index=False)]
+    by_setup = {str(r["setup_id"]): r for r in prepared_trades}
 
     balance = float(cfg.initial_capital)
     daily_start_balance = float(cfg.initial_capital)
@@ -303,15 +264,12 @@ def simulate_ftmo_challenge(
     pass_time: pd.Timestamp | None = None
     first_breach_time: pd.Timestamp | None = None
     current_local_day: str | None = None
-    previous_close: float | None = None
     peak_equity = float(balance)
     min_equity = float(balance)
     max_daily_drawdown = 0.0
 
     sk = ZoneInfo(cfg.timezone)
 
-    # Use the complete M1 window covering every candidate trade. This makes the
-    # loss-limit test independent from the number of M5 signals.
     m1x = m1x[
         (m1x["timestamp"] >= bt["entry_timestamp"].min())
         & (m1x["timestamp"] <= bt["exit_timestamp"].max())
@@ -322,7 +280,7 @@ def simulate_ftmo_challenge(
         local = now.tz_convert(sk)
         local_day = local.date().isoformat()
 
-        # First realize exits that occur at or before this timestamp.
+        # Realize any historical exit at this timestamp.
         to_close = [
             setup_id
             for setup_id, pos in active.items()
@@ -345,28 +303,22 @@ def simulate_ftmo_challenge(
                 }
             )
 
-        # FTMO daily limit resets at 00:00 CE(S)T from the balance recorded then.
-        # Apply the reset after any exact-midnight exits have been booked.
         if current_local_day != local_day:
+            # FTMO resets the daily-loss reference at 00:00 CE(S)T from the
+            # balance recorded at that instant; floating P/L does not alter it.
             daily_start_balance = float(balance)
             current_local_day = local_day
 
-        # Open entries at this timestamp. If multiple setups appear together,
-        # they are sized sequentially from the same evolving account equity.
         entry_rows = entry_groups.get(now, [])
         if entry_rows:
-            # Mark existing positions at the current M1 open for sizing.
-            entry_equity = _floating_equity(
-                balance,
-                active,
-                float(bar.open),
-                now,
-            )
-            for raw in sorted(entry_rows, key=lambda r: (str(r["strategy_id"]), str(r["setup_id"]))):
+            for raw in sorted(
+                entry_rows,
+                key=lambda r: (str(r["strategy_id"]), str(r["setup_id"])),
+            ):
                 setup_id = str(raw["setup_id"])
                 if setup_id in accepted or setup_id in skipped:
                     continue
-                # Only the three live production strategies can reach this stage.
+
                 current_open_risk = sum(
                     pos.current_open_risk_fraction(now)
                     for pos in active.values()
@@ -389,8 +341,6 @@ def simulate_ftmo_challenge(
                     )
                     continue
 
-                # Risk is a fixed percentage of *current equity*, not a fixed
-                # dollar amount. This is the live bridge behavior.
                 entry_equity = _floating_equity(
                     balance,
                     active,
@@ -405,17 +355,9 @@ def simulate_ftmo_challenge(
 
                 risk_amount = entry_equity * requested_risk
                 risk_distance = float(raw["risk_distance"])
-                if risk_distance <= 0:
-                    skipped.add(setup_id)
-                    continue
-
-                target_events = (
-                    _derive_target_events(
-                        pd.Series(raw),
-                        m5x,
-                    )
-                    if not m5x.empty
-                    else []
+                target_events = _derive_target_events(
+                    pd.Series(raw),
+                    m1x,
                 )
                 active[setup_id] = _Position(
                     setup_id=setup_id,
@@ -426,6 +368,7 @@ def simulate_ftmo_challenge(
                     stop_price=float(raw["stop_price"]),
                     risk_distance=risk_distance,
                     risk_amount=float(risk_amount),
+                    risk_fraction=requested_risk,
                     net_r=float(raw["net_r"]),
                     exit_time=pd.Timestamp(raw["exit_timestamp"]),
                     target_events=target_events,
@@ -436,10 +379,8 @@ def simulate_ftmo_challenge(
         if status == "failed":
             break
 
-        # Current-bar intrabar stress is applied only to positions that were
-        # already open before this M1 bar. A fresh entry starts marking from the
-        # next bar, matching the causal V33 convention of not consuming its
-        # signal bar's movement.
+        # Check FTMO loss limits on intrabar extremes for positions that were
+        # already open before this M1 candle.
         old_active = {
             setup_id: pos
             for setup_id, pos in active.items()
@@ -493,18 +434,7 @@ def simulate_ftmo_challenge(
                 pass_time = now
                 break
 
-        previous_close = float(bar.close)
-
-    if status == "not_reached_profit_target":
-        # Close any remaining historical positions at their already-known
-        # backtest exits if the M1 window ended immediately after them.
-        if not equity_rows:
-            final_equity = balance
-        else:
-            final_equity = float(equity_rows[-1]["equity"])
-    else:
-        final_equity = float(equity_rows[-1]["equity"]) if equity_rows else balance
-
+    final_equity = float(equity_rows[-1]["equity"]) if equity_rows else float(balance)
     opened = len(accepted)
     skipped_count = len(skipped)
     closed_rows = [r for r in trade_rows if r["status"] == "closed"]
@@ -536,7 +466,6 @@ def simulate_ftmo_challenge(
 
     equity = pd.DataFrame(equity_rows)
     trade_log = pd.DataFrame(trade_rows)
-
     return equity, trade_log, result
 
 

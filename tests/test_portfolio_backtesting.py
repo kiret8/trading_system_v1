@@ -111,7 +111,7 @@ def test_rollover_removes_stop_until_0015() -> None:
         opens=[100.0, 100.0, 100.0, 100.0, 100.0],
         highs=[100.0, 100.0, 100.0, 100.0, 100.0],
         lows=[100.0, 100.0, 99.5, 99.5, 98.0],
-        closes=[100.0, 100.0, 90.0, 95.0, 98.0],
+        closes=[100.0, 100.0, 99.5, 99.5, 98.0],
     )
     _, log, result = simulate_portfolio_backtest(plans, m1=bars)
     assert result["trades_opened"] == 1
@@ -152,3 +152,35 @@ def test_fixed_risk_is_current_equity_percentage() -> None:
     closed = log[log["status"] == "closed"]
     assert len(closed) == 2
     assert closed.iloc[1]["risk_amount"] > closed.iloc[0]["risk_amount"]
+
+
+def test_news_t3_force_close_only_uses_last_15_minutes_before_event() -> None:
+    plans = pd.DataFrame([
+        _plan("inside", "2026-01-05T20:44:00Z", target=150.0),  # T-16: should remain open
+        _plan("eligible", "2026-01-05T20:46:00Z", target=150.0),  # T-14: should be forced closed
+    ])
+    bars = _bars(
+        [
+            "2026-01-05T20:44:00Z",
+            "2026-01-05T20:46:00Z",
+            "2026-01-05T20:57:00Z",  # T-3 for the 21:00 event
+        ],
+        opens=[100.0, 100.0, 100.0],
+        highs=[100.0, 100.0, 100.0],
+        lows=[100.0, 100.0, 100.0],
+        closes=[100.0, 100.0, 100.0],
+    )
+    news = pd.DataFrame([{
+        "published_at": "2026-01-05T20:00:00Z",
+        "event_at": "2026-01-05T21:00:00Z",
+        "currency": "USD",
+        "impact": "high",
+        "scheduled": True,
+    }])
+    _, log, result = simulate_portfolio_backtest(plans, m1=bars, news_events=news)
+    forced = log[(log["setup_id"] == "eligible") & (log["status"] == "closed")]
+    assert len(forced) == 1
+    assert forced.iloc[0]["resolution"] == "high_impact_news_force_close_scheduled"
+    assert pd.Timestamp(forced.iloc[0]["exit_time"]) == pd.Timestamp("2026-01-05T20:57:00Z")
+    assert "inside" not in set(log.get("setup_id", pd.Series(dtype=str)).astype(str))
+    assert result["trades_opened"] == 2

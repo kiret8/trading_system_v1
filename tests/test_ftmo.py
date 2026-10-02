@@ -103,7 +103,9 @@ def test_daily_loss_breach_uses_floating_equity() -> None:
     )
     ts = pd.date_range("2026-01-05T01:00:00Z", "2026-01-05T05:00:00Z", freq="1min")
     lows = [100.0] * len(ts)
-    lows[1] = 0.0
+    # 0.0 would place equity exactly on the FTMO floor; FTMO describes a
+    # violation as equity dropping below the limit, so use a value just beyond it.
+    lows[1] = -1.0
     m1 = pd.DataFrame(
         {
             "timestamp": ts,

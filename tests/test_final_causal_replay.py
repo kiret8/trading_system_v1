@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 
@@ -58,22 +59,16 @@ def test_daily_context_is_not_available_during_its_own_utc_day() -> None:
 def test_final_replay_keeps_signal_and_live_execution_timestamps_separate() -> None:
     module = _load_final_replay()
     plans = [
-        type(
-            "Plan",
-            (),
-            {
-                "__dict__": {
-                    "setup_id": "causal-test",
-                    "strategy": "price_action",
-                    "direction": "bullish",
-                    "entry_time": pd.Timestamp("2026-10-02 12:30:00+00:00"),
-                    "entry_price": 2000.0,
-                    "stop_price": 1990.0,
-                    "target_price": 2020.0,
-                    "reward_r": 2.0,
-                }
-            },
-        )()
+        SimpleNamespace(
+            setup_id="causal-test",
+            strategy="price_action",
+            direction="bullish",
+            entry_time=pd.Timestamp("2026-10-02 12:30:00+00:00"),
+            entry_price=2000.0,
+            stop_price=1990.0,
+            target_price=2020.0,
+            reward_r=2.0,
+        )
     ]
     news = pd.DataFrame(
         [

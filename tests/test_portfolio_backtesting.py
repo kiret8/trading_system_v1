@@ -110,7 +110,7 @@ def test_rollover_removes_stop_until_0015() -> None:
         times,
         opens=[100.0, 100.0, 100.0, 100.0, 100.0],
         highs=[100.0, 100.0, 100.0, 100.0, 100.0],
-        lows=[100.0, 100.0, 90.0, 95.0, 98.0],
+        lows=[100.0, 100.0, 99.5, 99.5, 98.0],
         closes=[100.0, 100.0, 90.0, 95.0, 98.0],
     )
     _, log, result = simulate_portfolio_backtest(plans, m1=bars)

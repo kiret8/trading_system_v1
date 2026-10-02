@@ -65,6 +65,44 @@ def test_portfolio_keeps_positions_open_concurrently_and_caps_risk() -> None:
     assert equity["open_positions"].max() == 8
 
 
+def test_execution_slippage_is_applied_without_delaying_entry() -> None:
+    plans = pd.DataFrame([_plan(
+        "slippage-long",
+        "2026-01-05T01:00:00Z",
+        entry=100.0,
+        stop=99.0,
+        target=102.0,
+    )])
+    bars = _bars(
+        [
+            "2026-01-05T01:00:00Z",
+            "2026-01-05T01:01:00Z",
+            "2026-01-05T01:02:00Z",
+        ],
+        opens=[100.0, 100.0, 100.0],
+        highs=[100.0, 100.0, 102.5],
+        lows=[100.0, 99.5, 100.5],
+        closes=[100.0, 100.0, 102.0],
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans,
+        m1=bars,
+        config=PortfolioBacktestConfig(entry_slippage_price=0.02),
+    )
+    closed = log[log["status"] == "closed"]
+    assert len(closed) == 1
+    row = closed.iloc[0]
+
+    # Entry time remains the plan's entry time; only execution price changes.
+    assert pd.Timestamp(row["entry_time"]) == pd.Timestamp("2026-01-05T01:00:00Z")
+    assert row["strategy_entry_price"] == pytest.approx(100.00)
+    assert row["execution_entry_price"] == pytest.approx(100.02)
+    assert row["entry_price"] == pytest.approx(100.02)
+    assert row["volume_lots"] == pytest.approx(5.10)
+    assert result["trades_opened"] == 1
+
+
 def test_execution_mark_does_not_replace_strategy_entry() -> None:
     plans = pd.DataFrame([{
         **_plan(

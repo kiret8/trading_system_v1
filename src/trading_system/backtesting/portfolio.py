@@ -10,6 +10,7 @@ from trading_system.fundamental.replay import (
     high_impact_exit_cutoffs,
     prepare_news_events,
     setup_reading_allowed,
+    weekend_close_due,
 )
 
 
@@ -240,6 +241,40 @@ def simulate_portfolio_backtest(
             local_minute >= cfg.rollover_start_minute_sk
             or local_minute < cfg.rollover_restore_minute_sk
         )
+
+        # Friday is the terminal holding boundary: close every active
+        # position at the first M1 bar at/after 22:45 Europe/Skopje.
+        # Ordinary weekday overnight positions remain eligible for rollover.
+        if weekend_close_due(now, close_minute=cfg.session_end_minute_sk):
+            for setup_id in list(active):
+                pos = active.get(setup_id)
+                if pos is None or pos.entry_time >= now:
+                    continue
+                spread = float(getattr(bar, "spread", 0.0) or 0.0)
+                weekend_price = float(bar.open)
+                remaining = pos.remaining_fraction
+                balance_holder = {"balance": balance}
+                _close_fraction(
+                    pos,
+                    remaining,
+                    weekend_price,
+                    spread,
+                    now,
+                    balance_holder,
+                    cfg=cfg,
+                    force_stop=False,
+                )
+                balance = float(balance_holder["balance"])
+                trade_rows.append(
+                    _trade_record(
+                        pos,
+                        now,
+                        weekend_price,
+                        "weekend_force_close",
+                        "closed",
+                    )
+                )
+                active.pop(setup_id, None)
 
         # Restore/remove SL on existing positions exactly at the configured
         # Skopje local rollover boundaries.

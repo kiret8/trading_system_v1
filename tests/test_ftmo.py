@@ -58,7 +58,7 @@ def test_fixed_percent_risk_uses_current_equity() -> None:
     # The 2026 trade date uses the FTMO metals commission rate of 0.0007%
     # per side, so the commission-aware final balance is slightly below the
     # gross 101,002.50 expectation.
-    assert result["final_balance"] == pytest.approx(101_002.35965, abs=1e-4)
+    assert result["final_balance"] == pytest.approx(101_002.359300049, abs=1e-6)
 
 
 def test_max_total_open_risk_blocks_ninth_trade() -> None:

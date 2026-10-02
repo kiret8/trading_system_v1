@@ -65,6 +65,51 @@ def test_portfolio_keeps_positions_open_concurrently_and_caps_risk() -> None:
     assert equity["open_positions"].max() == 8
 
 
+def test_execution_price_proxy_is_separate_from_strategy_entry() -> None:
+    plans = pd.DataFrame([{
+        **_plan(
+            "execution-proxy",
+            "2026-01-05T01:00:00Z",
+            entry=100.0,
+            stop=99.0,
+            target=103.0,
+        ),
+        "execution_entry_price": 101.0,
+        "execution_mark_price_m1_open": 101.0,
+    }])
+    bars = _bars(
+        [
+            "2026-01-05T01:00:00Z",
+            "2026-01-05T01:01:00Z",
+            "2026-01-05T01:02:00Z",
+        ],
+        opens=[101.0, 101.0, 101.0],
+        highs=[101.0, 101.0, 103.5],
+        lows=[101.0, 100.5, 100.5],
+        closes=[101.0, 101.0, 103.0],
+    )
+
+    _, log, result = simulate_portfolio_backtest(plans, m1=bars)
+    closed = log[log["status"] == "closed"]
+
+    assert len(closed) == 1
+    row = closed.iloc[0]
+
+    # The strategy trigger stays at 100.0; execution is 101.0.
+    assert row["signal_entry_price"] == 100.0
+    assert row["execution_entry_price"] == 101.0
+    assert row["entry_price"] == 101.0
+
+    # Live-style risk sizing uses execution price -> 2.50 lots for the
+    # 2.0-point execution-to-stop distance.
+    assert row["risk_amount"] == pytest.approx(500.0)
+    assert row["volume_lots"] == pytest.approx(2.50)
+
+    # Target 103 is +2.0 points from the actual execution price.
+    assert row["gross_pnl"] == pytest.approx(1000.0)
+    assert result["trades_opened"] == 1
+
+
 def test_portfolio_target_closes_position_from_m1_path() -> None:
     plans = pd.DataFrame([_plan("p1", "2026-01-05T01:00:00Z", target=102.0)])
     bars = _bars(

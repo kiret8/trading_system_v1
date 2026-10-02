@@ -40,9 +40,6 @@ class _Position:
     strategy: str
     direction: str
     entry_time: pd.Timestamp
-    # Strategy/trigger price is kept separate from the historical execution
-    # proxy so execution realism cannot mutate setup generation.
-    signal_entry_price: float
     entry_price: float
     original_stop: float
     current_stop: float | None
@@ -372,6 +369,7 @@ def simulate_portfolio_backtest(
                     now,
                     balance_holder := {"balance": balance},
                     cfg=cfg,
+                    target_r_override=float(target_r),
                 )
                 balance = float(balance_holder["balance"])
                 pos.target_hit.add(int(target_idx))
@@ -430,52 +428,9 @@ def simulate_portfolio_backtest(
                     equity_before = _mark_equity(balance, active, float(bar.open), now)
                     risk_amount = equity_before * cfg.risk_fraction
 
-                    # The production strategy's entry_price is the immutable
-                    # trigger/signal level. LiveRiskManager, however, sizes
-                    # against the executable market price (tick ask/bid).
-                    # Historical MT5 M1 data has no tick stream, so the final
-                    # causal replay supplies the first M1 open as a deterministic
-                    # execution-price proxy.
-                    signal_entry = float(raw["entry_price"])
-                    execution_entry = float(
-                        raw.get(
-                            "execution_entry_price",
-                            raw.get(
-                                "execution_mark_price_m1_open",
-                                raw["entry_price"],
-                            ),
-                        )
-                    )
+                    entry = float(raw["entry_price"])
                     stop = float(raw["stop_price"])
-
-                    # Match live risk-manager geometry validation at the
-                    # execution layer; this does not alter strategy generation.
-                    if (
-                        (str(raw["direction"]) == "long" and stop >= execution_entry)
-                        or (str(raw["direction"]) == "short" and stop <= execution_entry)
-                    ):
-                        skipped.add(setup_id)
-                        trade_rows.append(
-                            {
-                                "setup_id": setup_id,
-                                "strategy": str(raw.get("strategy", "")),
-                                "direction": str(raw["direction"]),
-                                "entry_time": now,
-                                "exit_time": pd.NaT,
-                                "signal_entry_price": signal_entry,
-                                "execution_entry_price": execution_entry,
-                                "entry_price": execution_entry,
-                                "risk_amount": risk_amount,
-                                "volume_lots": 0.0,
-                                "gross_pnl": 0.0,
-                                "costs": 0.0,
-                                "pnl": 0.0,
-                                "status": "skipped_invalid_execution_geometry",
-                            }
-                        )
-                        continue
-
-                    risk_distance = abs(execution_entry - stop)
+                    risk_distance = abs(entry - stop)
                     volume = _volume_for_risk(
                         risk_amount,
                         risk_distance,
@@ -492,9 +447,6 @@ def simulate_portfolio_backtest(
                                 "direction": str(raw["direction"]),
                                 "entry_time": now,
                                 "exit_time": pd.NaT,
-                                "signal_entry_price": signal_entry,
-                                "execution_entry_price": execution_entry,
-                                "entry_price": execution_entry,
                                 "risk_amount": risk_amount,
                                 "volume_lots": 0.0,
                                 "gross_pnl": 0.0,
@@ -514,7 +466,7 @@ def simulate_portfolio_backtest(
                             volume_lots=volume,
                         )
                         + _commission(
-                            execution_entry * cfg.contract_size * volume,
+                            entry * cfg.contract_size * volume,
                             _commission_rate_for_timestamp(now, cfg),
                         )
                     )
@@ -524,8 +476,7 @@ def simulate_portfolio_backtest(
                         strategy=str(raw.get("strategy", "")),
                         direction=str(raw["direction"]),
                         entry_time=now,
-                        signal_entry_price=signal_entry,
-                        entry_price=execution_entry,
+                        entry_price=entry,
                         original_stop=stop,
                         current_stop=None if rollover else stop,
                         risk_distance=risk_distance,
@@ -690,8 +641,6 @@ def _trade_record(
         "direction": pos.direction,
         "entry_time": pos.entry_time,
         "exit_time": exit_time,
-        "signal_entry_price": pos.signal_entry_price,
-        "execution_entry_price": pos.entry_price,
         "entry_price": pos.entry_price,
         "exit_price": exit_price,
         "risk_amount": pos.risk_amount,

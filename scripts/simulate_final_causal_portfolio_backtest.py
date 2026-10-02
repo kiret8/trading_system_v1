@@ -241,6 +241,12 @@ def main() -> None:
     parser.add_argument("--initial-capital", type=float, default=100_000.0)
     parser.add_argument("--risk-fraction", type=float, default=0.005)
     parser.add_argument("--max-total-open-risk", type=float, default=0.04)
+    parser.add_argument(
+        "--entry-slippage",
+        type=float,
+        default=0.02,
+        help="Adverse entry slippage in XAUUSD price units; does not delay entry.",
+    )
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--progress-every", type=int, default=500)
     args = parser.parse_args()
@@ -399,6 +405,7 @@ def main() -> None:
         initial_capital=float(args.initial_capital),
         risk_fraction=float(args.risk_fraction),
         max_total_open_risk=float(args.max_total_open_risk),
+        entry_slippage_price=float(args.entry_slippage),
     )
 
     t_portfolio = perf_counter()
@@ -421,6 +428,7 @@ def main() -> None:
         "fundamental_scheduled_events": scheduled_count,
         "fundamental_breaking_events": breaking_count,
         "daily_context_rows": int(len(daily_context)),
+        "entry_slippage_price": float(args.entry_slippage),
         "signal_generation_elapsed_seconds": float(signal_elapsed),
         "portfolio_execution_elapsed_seconds": float(portfolio_elapsed),
         "total_replay_elapsed_seconds": float(total_elapsed),
@@ -445,6 +453,7 @@ def main() -> None:
     print(f"BLOCKED_CYCLES={result['blocked_cycles']:,}")
     print(f"FUNDAMENTAL_SCHEDULED={scheduled_count:,}")
     print(f"FUNDAMENTAL_BREAKING={breaking_count:,}")
+    print(f"ENTRY_SLIPPAGE_PRICE={float(args.entry_slippage):.4f}")
     print(f"PRODUCTION_PLANS={result['plans_considered']:,}")
     print(f"TRADES_OPENED={result['trades_opened']:,}")
     print(f"TRADES_SKIPPED={result['trades_skipped']:,}")

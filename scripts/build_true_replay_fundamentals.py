@@ -289,9 +289,17 @@ def build(
             slots_loaded = int(diag.get("slots_loaded", 0) or 0)
             slots_failed = int(diag.get("slots_failed", 0) or 0)
             if slots_loaded != 96 or slots_failed != 0:
+                failed_slot_details = tuple(
+                    str(item) for item in (diag.get("failed_slots") or ())
+                )
+                detail = (
+                    f" failed_slots={failed_slot_details}"
+                    if failed_slot_details
+                    else ""
+                )
                 raise RuntimeError(
                     f"GDELT causal coverage incomplete for {day.isoformat()}: "
-                    f"slots_loaded={slots_loaded}, slots_failed={slots_failed}. "
+                    f"slots_loaded={slots_loaded}, slots_failed={slots_failed}.{detail} "
                     "The final replay must not silently accept a partial 15-minute archive day."
                 )
             breaking_events.extend(events)

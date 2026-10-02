@@ -440,7 +440,10 @@ def simulate_portfolio_backtest(
                     execution_entry = float(
                         raw.get(
                             "execution_entry_price",
-                            raw.get("execution_mark_price_m1_open", bar.open),
+                            raw.get(
+                                "execution_mark_price_m1_open",
+                                raw["entry_price"],
+                            ),
                         )
                     )
                     stop = float(raw["stop_price"])

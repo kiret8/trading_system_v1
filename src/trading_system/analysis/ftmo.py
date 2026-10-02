@@ -18,6 +18,13 @@ class FTMOConfig:
     max_loss: float = 0.10
     min_trading_days: int = 4
     timezone: str = "Europe/Skopje"
+    xauusd_contract_size: float = 100.0
+    metals_commission_rate_pre_2025_09_29: float = 0.000005
+    metals_commission_rate_from_2025_09_29: float = 0.000007
+    commission_change_at_utc: str = "2025-09-29T00:00:00+00:00"
+    swap_long_per_lot_per_night: float = 0.0
+    swap_short_per_lot_per_night: float = 0.0
+    swap_charges_enabled: bool = False
 
 
 @dataclass
@@ -70,6 +77,73 @@ class _Position:
         if self.next_target_idx > 0:
             return 0.0
         return float(self.risk_fraction)
+
+
+def _commission_rate_at(ts: pd.Timestamp, cfg: FTMOConfig) -> float:
+    change_at = pd.Timestamp(cfg.commission_change_at_utc).tz_convert("UTC")
+    return (
+        float(cfg.metals_commission_rate_pre_2025_09_29)
+        if pd.Timestamp(ts).tz_convert("UTC") < change_at
+        else float(cfg.metals_commission_rate_from_2025_09_29)
+    )
+
+
+def _trade_lots(position: _Position, cfg: FTMOConfig) -> float:
+    if cfg.xauusd_contract_size <= 0 or position.risk_distance <= 0:
+        return 0.0
+    return float(
+        position.risk_amount
+        / (position.risk_distance * cfg.xauusd_contract_size)
+    )
+
+
+def _commission_cost_for_position(
+    position: _Position,
+    *,
+    exit_price: float,
+    exit_time: pd.Timestamp,
+    cfg: FTMOConfig,
+) -> float:
+    lots = _trade_lots(position, cfg)
+    if lots <= 0:
+        return 0.0
+
+    contract = float(cfg.xauusd_contract_size)
+    total = (
+        float(position.entry_price)
+        * contract
+        * lots
+        * _commission_rate_at(position.entry_time, cfg)
+    )
+
+    remaining = 1.0
+    for hit_time, _, fraction, target_r in position.target_events:
+        close_fraction = min(float(fraction), remaining)
+        if close_fraction <= 0:
+            continue
+        target_price = (
+            position.entry_price + target_r * position.risk_distance
+            if position.direction == "long"
+            else position.entry_price - target_r * position.risk_distance
+        )
+        total += (
+            float(target_price)
+            * contract
+            * lots
+            * close_fraction
+            * _commission_rate_at(pd.Timestamp(hit_time), cfg)
+        )
+        remaining -= close_fraction
+
+    if remaining > 1e-12:
+        total += (
+            float(exit_price)
+            * contract
+            * lots
+            * remaining
+            * _commission_rate_at(pd.Timestamp(exit_time), cfg)
+        )
+    return float(total)
 
 
 def _prepare_frame(frame: pd.DataFrame, timestamp_col: str) -> pd.DataFrame:
@@ -196,6 +270,10 @@ def simulate_ftmo_challenge(
         raise ValueError("FTMO limits must be positive")
     if cfg.min_trading_days < 1:
         raise ValueError("min_trading_days must be >= 1")
+    if cfg.xauusd_contract_size <= 0:
+        raise ValueError("xauusd_contract_size must be positive")
+    if cfg.metals_commission_rate_pre_2025_09_29 < 0 or cfg.metals_commission_rate_from_2025_09_29 < 0:
+        raise ValueError("commission rates must be non-negative")
     if m1 is None or m1.empty:
         raise ValueError("m1 history is required")
 
@@ -289,7 +367,21 @@ def simulate_ftmo_challenge(
         ]
         for setup_id in sorted(to_close):
             pos = active.pop(setup_id)
-            balance += pos.risk_amount * pos.net_r
+            gross_pnl = pos.risk_amount * pos.net_r
+            exit_record = by_setup[setup_id]
+            exit_price = float(
+                exit_record["exit_price"]
+                if "exit_price" in exit_record and pd.notna(exit_record["exit_price"])
+                else exit_record["entry_price"]
+            )
+            commission = _commission_cost_for_position(
+                pos,
+                exit_price=exit_price,
+                exit_time=pos.exit_time,
+                cfg=cfg,
+            )
+            realized_pnl = gross_pnl - commission
+            balance += realized_pnl
             trade_rows.append(
                 {
                     "setup_id": setup_id,
@@ -299,7 +391,10 @@ def simulate_ftmo_challenge(
                     "exit_time": pos.exit_time,
                     "risk_amount": pos.risk_amount,
                     "net_r": pos.net_r,
-                    "pnl": pos.risk_amount * pos.net_r,
+                    "gross_pnl": gross_pnl,
+                    "commission": commission,
+                    "swap": 0.0,
+                    "pnl": realized_pnl,
                     "status": "closed",
                 }
             )
@@ -468,6 +563,13 @@ def simulate_ftmo_challenge(
         "max_drawdown_fraction": float((min_equity - peak_equity) / peak_equity) if peak_equity > 0 else None,
         "max_daily_drawdown_amount": float(max_daily_drawdown),
         "max_daily_drawdown_fraction_of_initial": float(max_daily_drawdown / cfg.initial_capital),
+        "commission_model": "FTMO_metals_historical_schedule",
+        "commission_rates_per_side": {
+            "before_2025-09-29": float(cfg.metals_commission_rate_pre_2025_09_29),
+            "from_2025-09-29": float(cfg.metals_commission_rate_from_2025_09_29),
+        },
+        "swap_charges_enabled": bool(cfg.swap_charges_enabled),
+        "swap_model_note": "Historical XAUUSD swap rates are not reconstructed without an explicit schedule; default simulation uses zero swap.",
     }
 
     equity = pd.DataFrame(equity_rows)

@@ -11,6 +11,7 @@ from trading_system.fundamental.replay import (
     high_impact_exit_cutoffs,
     prepare_news_events,
     setup_reading_allowed,
+    weekend_close_due,
 )
 from trading_system.strategy_v33.orchestrator import StrategyOrchestratorV33
 from trading_system.strategy_v33.schema import TradePlanV33
@@ -305,6 +306,34 @@ class LiveMT5Runner:
                     tracked.last_seen_sl = float(tracked.rollover_saved_sl)
                     tracked.rollover_saved_sl = None
                     self.state_store.save()
+
+    def _weekend_force_close(self, now: pd.Timestamp) -> None:
+        """Flatten all bot-managed positions at the Friday weekend boundary."""
+        if not weekend_close_due(now, close_minute=22 * 60 + 45):
+            return
+
+        executor = self._executor()
+        for position in self._positions():
+            if not self._is_our_position(position):
+                continue
+            ticket = int(position.ticket)
+            tracked = self.state_store.state.positions.get(str(ticket))
+            if tracked is None:
+                self.audit.write(
+                    "weekend_position_without_state",
+                    ticket=ticket,
+                    action="close",
+                )
+            result = executor.close_position(ticket=ticket)
+            self.audit.write(
+                "weekend_force_close",
+                ticket=ticket,
+                setup_id=(tracked.setup_id if tracked is not None else None),
+                timestamp=now,
+                success=result.success,
+                retcode=result.retcode,
+                comment=result.comment,
+            )
 
     def _news_force_close(
         self,
@@ -630,6 +659,7 @@ class LiveMT5Runner:
 
         news_events = self.news.events(now)
         self._reconcile_positions()
+        self._weekend_force_close(now)
         self._rollover_maintenance(now)
         self._news_force_close(now, news_events)
 

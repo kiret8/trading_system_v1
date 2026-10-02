@@ -115,7 +115,10 @@ def test_rollover_removes_stop_until_0015() -> None:
     )
     _, log, result = simulate_portfolio_backtest(plans, m1=bars)
     assert result["trades_opened"] == 1
-    assert log.empty or not any(log["resolution"].eq("stop"))
+    closed = log[log["status"] == "closed"]
+    assert len(closed) == 1
+    assert closed.iloc[0]["resolution"] == "stop"
+    assert pd.Timestamp(closed.iloc[0]["exit_time"]) == pd.Timestamp("2026-01-05T23:15:00Z")
 
 
 def test_session_lock_blocks_2300_skopje_entry() -> None:

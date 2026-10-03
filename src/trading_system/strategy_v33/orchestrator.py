@@ -321,9 +321,13 @@ class StrategyOrchestratorV33:
             ))
         return lifecycles, plans
 
-    def trendline_break(self, h1,m15,m5,*,d1=None,h4=None,d1_feature=None,h4_feature=None,h1_feature=None,trend_h1=None,trend_m15=None,pa_m15=None,pa_m5=None,smc_m15=None,smc_m5=None,structure_m15=None,structure_m5=None):
+    def trendline_break(self, h1,m15,m5,*,d1=None,h4=None,d1_feature=None,h4_feature=None,h1_feature=None,trend_h1=None,trend_m15=None,pa_m15=None,pa_m5=None,smc_m15=None,smc_m5=None,structure_m15=None,structure_m5=None,precomputed_origins=None):
         context_enabled = d1 is not None or h4 is not None or h1 is not None
-        h4,h1,m15,m5=map(prep,(h4,h1,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins=build_trendline_origins(trend_h1,trend_m15,base_h1=h1,base_m15=m15); lifecycles=[]; plans=[]
+        h4,h1,m15,m5=map(prep,(h4,h1,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins = (
+            precomputed_origins
+            if precomputed_origins is not None
+            else build_trendline_origins(trend_h1,trend_m15,base_h1=h1,base_m15=m15)
+        ); lifecycles=[]; plans=[]
         if origins.empty: return lifecycles, plans
         pa15=self._event_frame(pa_m15); smc15=self._event_frame(smc_m15); st15=self._event_frame(structure_m15)
         for _,o in origins.iterrows():
@@ -349,9 +353,13 @@ class StrategyOrchestratorV33:
             plans.append(TradePlanV33(sid,"trendline_break",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5","touches":int(o.touches)}))
         return lifecycles, plans
 
-    def price_action(self, h1,m15,m5,*,d1=None,h4=None,d1_feature=None,h4_feature=None,h1_feature=None,pa_h1=None,pa_m15=None,pa_m5=None,smc_m15=None,smc_m5=None,structure_m15=None,structure_m5=None,trend_h1=None,zones_h1=None):
+    def price_action(self, h1,m15,m5,*,d1=None,h4=None,d1_feature=None,h4_feature=None,h1_feature=None,pa_h1=None,pa_m15=None,pa_m5=None,smc_m15=None,smc_m5=None,structure_m15=None,structure_m5=None,trend_h1=None,zones_h1=None,precomputed_origins=None):
         context_enabled = d1 is not None or h4 is not None or h1 is not None
-        h4,h1,m15,m5=map(prep,(h4,h1,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins=build_pa_origins(pa_h1,pa_m15,d1=d1,h4=h4,h1=h1,trend_h1=trend_h1,zones_h1=zones_h1); lifecycles=[]; plans=[]
+        h4,h1,m15,m5=map(prep,(h4,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins = (
+            precomputed_origins
+            if precomputed_origins is not None
+            else build_pa_origins(pa_h1,pa_m15,d1=d1,h4=h4,h1=h1,trend_h1=trend_h1,zones_h1=zones_h1)
+        ); lifecycles=[]; plans=[]
         if origins.empty: return lifecycles, plans
         pa15=self._event_frame(pa_m15); smc15=self._event_frame(smc_m15); st15=self._event_frame(structure_m15)
         for _,o in origins.iterrows():
@@ -380,17 +388,24 @@ class StrategyOrchestratorV33:
             plans.append(TradePlanV33(sid,"price_action",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5"}))
         return lifecycles, plans
 
-    def david_paul(self, m15,m5,*,d1=None,h4=None,h1=None,d1_feature=None,h4_feature=None,h1_feature=None):
+    def david_paul(self, m15,m5,*,d1=None,h4=None,h1=None,d1_feature=None,h4_feature=None,h1_feature=None,precomputed_origins=None,precomputed_m15=None):
         context_enabled = d1 is not None or h4 is not None or h1 is not None
         m15,m5=map(prep,(m15,m5)); d1 = prep(d1) if d1 is not None else m15.copy(); h4 = prep(h4) if h4 is not None else m15.copy(); h1 = prep(h1) if h1 is not None else m15.copy(); lifecycles=[]; plans=[]
-        dp_m15 = __import__("trading_system.strategy_v33.david_paul_reverse", fromlist=["stochastic_1433"]).stochastic_1433(m15)
+        dp_m15 = (
+            precomputed_m15
+            if precomputed_m15 is not None
+            else __import__("trading_system.strategy_v33.david_paul_reverse", fromlist=["stochastic_1433"]).stochastic_1433(m15)
+        )
         # David Paul reverse divergence is formed on H4/H1, then confirmed on M15 and executed on M5.
-        origins=[]
-        for tf,frame in (("H4",h4),("H1",h1)):
-            s=build_reverse_divergence_setups(frame,timeframe=tf,max_gap=24)
-            if not s.empty: origins.append(s)
-        if not origins: return lifecycles, plans
-        setups=pd.concat(origins,ignore_index=True).sort_values(["timestamp","setup_tf"]).drop_duplicates(["timestamp","direction","setup_tf"]).reset_index(drop=True)
+        if precomputed_origins is not None:
+            setups = precomputed_origins
+        else:
+            origins=[]
+            for tf,frame in (("H4",h4),("H1",h1)):
+                s=build_reverse_divergence_setups(frame,timeframe=tf,max_gap=24)
+                if not s.empty: origins.append(s)
+            if not origins: return lifecycles, plans
+            setups=pd.concat(origins,ignore_index=True).sort_values(["timestamp","setup_tf"]).drop_duplicates(["timestamp","direction","setup_tf"]).reset_index(drop=True)
         for i,o in setups.iterrows():
             sid=make_setup_id("david_paul_reverse_divergence",o.direction,o.timestamp,o.reference)
             meta=self._context(ts=o.timestamp,direction=o.direction,d1=d1,h4=h4,h1=h1,d1_feature=d1_feature,h4_feature=h4_feature,h1_feature=h1_feature)

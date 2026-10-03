@@ -40,16 +40,26 @@ def _strength(row: pd.Series, median_range: float) -> str:
 
 def detect_fair_value_gaps(df: pd.DataFrame) -> list[SMCEvent]:
     work = _prep(df)
-    events: list[SMCEvent] = []
-    for i in range(2, len(work)):
-        a = work.iloc[i - 2]
-        c = work.iloc[i]
-        if float(c.low) > float(a.high):
-            events.append(SMCEvent(c.timestamp, "FVG", "bullish", float(a.high), a.timestamp, "normal"))
-        elif float(c.high) < float(a.low):
-            events.append(SMCEvent(c.timestamp, "FVG", "bearish", float(a.low), a.timestamp, "normal"))
-    return events
-
+    if len(work) < 3:
+        return []
+    high_m2 = work["high"].astype(float).shift(2)
+    low_m2 = work["low"].astype(float).shift(2)
+    low = work["low"].astype(float)
+    high = work["high"].astype(float)
+    ts = work["timestamp"]
+    rows: list[SMCEvent] = []
+    bull = low > high_m2
+    bear = high < low_m2
+    for i in bull[bull].index:
+        rows.append(SMCEvent(
+            ts.loc[i], "FVG", "bullish", float(high_m2.loc[i]), ts.loc[i - 2], "normal"
+        ))
+    for i in bear[bear].index:
+        rows.append(SMCEvent(
+            ts.loc[i], "FVG", "bearish", float(low_m2.loc[i]), ts.loc[i - 2], "normal"
+        ))
+    rows.sort(key=lambda e: (e.timestamp, e.event))
+    return rows
 
 def detect_displacement(df: pd.DataFrame, lookback: int = 20, multiplier: float = 1.5) -> list[SMCEvent]:
     if lookback < 5:

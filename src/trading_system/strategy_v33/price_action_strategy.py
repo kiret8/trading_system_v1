@@ -171,42 +171,80 @@ def _quality(row):
     return True
 
 
-def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
-    """Collect causal nearby levels from higher timeframes and existing level engines."""
-    levels: list[tuple[float, str]] = []
-
-    def causal_frame(frame):
-        if frame is None or frame.empty or "timestamp" not in frame.columns:
-            return pd.DataFrame()
-        if (
-            pd.api.types.is_datetime64tz_dtype(frame["timestamp"].dtype)
-            and str(frame["timestamp"].dt.tz) == "UTC"
-            and frame["timestamp"].is_monotonic_increasing
-            and not frame["timestamp"].duplicated().any()
-        ):
-            return frame
-        return _frame(frame)
+def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
+    """Precompute causal level lookups once for a batch of PA origins."""
+    context = {"frames": {}, "trend": None, "zones": None}
 
     for tf, frame, lb in (("D1", d1, 20), ("H4", h4, 30), ("H1", h1, 50)):
-        x = causal_frame(frame)
+        x = _frame(frame)
         if x.empty:
             continue
-        pos = int(x["timestamp"].searchsorted(pd.Timestamp(ts), side="right"))
-        if pos <= 0:
-            continue
-        hist = x.iloc[max(0, pos-lb):pos]
-        if hist.empty:
-            continue
-        levels.extend([
-            (float(hist.high.max()), f"{tf}_swing_high"),
-            (float(hist.low.min()), f"{tf}_swing_low"),
-        ])
+        # Rolling lookup reproduces the historical last-lb-rows semantics
+        # without slicing a DataFrame for every candidate timestamp.
+        context["frames"][tf] = {
+            "ts": x["timestamp"].array.asi8,
+            "high_max": x["high"].astype(float).rolling(lb, min_periods=1).max().to_numpy(),
+            "low_min": x["low"].astype(float).rolling(lb, min_periods=1).min().to_numpy(),
+        }
 
     if trend_h1 is not None and not trend_h1.empty:
-        t = causal_frame(trend_h1)
-        pos = int(t["timestamp"].searchsorted(pd.Timestamp(ts), side="right"))
+        t = _frame(trend_h1)
+        if not t.empty:
+            context["trend"] = {
+                "ts": t["timestamp"].array.asi8,
+                "frame": t,
+            }
+
+    if zones_h1 is not None and not zones_h1.empty:
+        z = zones_h1
+        time_col = next(
+            (c for c in ("timestamp", "created_at", "origin_timestamp") if c in z.columns),
+            None,
+        )
+        if time_col is not None:
+            z = z.copy()
+            z[time_col] = pd.to_datetime(z[time_col], utc=True, errors="raise")
+            if not z[time_col].is_monotonic_increasing:
+                z = z.sort_values(time_col)
+            context["zones"] = {
+                "ts": z[time_col].array.asi8,
+                "frame": z,
+                "time_col": time_col,
+            }
+
+    return context
+
+
+def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None, prepared=None):
+    """Collect causal nearby levels from higher timeframes and existing level engines."""
+    levels: list[tuple[float, str]] = []
+    target_ns = pd.Timestamp(ts).value
+
+    if prepared is None:
+        prepared = _prepare_level_context(
+            d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1
+        )
+
+    for tf in ("D1", "H4", "H1"):
+        item = prepared["frames"].get(tf)
+        if item is None or len(item["ts"]) == 0:
+            continue
+        pos = int(np.searchsorted(item["ts"], target_ns, side="right"))
+        if pos <= 0:
+            continue
+        idx = pos - 1
+        hi = item["high_max"][idx]
+        lo = item["low_min"][idx]
+        if np.isfinite(hi):
+            levels.append((float(hi), f"{tf}_swing_high"))
+        if np.isfinite(lo):
+            levels.append((float(lo), f"{tf}_swing_low"))
+
+    trend = prepared.get("trend")
+    if trend is not None:
+        pos = int(np.searchsorted(trend["ts"], target_ns, side="right"))
         if pos > 0:
-            row = t.iloc[pos-1]
+            row = trend["frame"].iloc[pos - 1]
             try:
                 lv = float(row.line_value)
                 if int(float(row.touches)) >= 3:
@@ -214,41 +252,18 @@ def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
             except Exception:
                 pass
 
-    if zones_h1 is not None and not zones_h1.empty:
-        z = zones_h1
-        if "timestamp" in z.columns:
-            if not (
-                pd.api.types.is_datetime64tz_dtype(z["timestamp"].dtype)
-                and str(z["timestamp"].dt.tz) == "UTC"
-                and z["timestamp"].is_monotonic_increasing
-            ):
-                z = z.copy()
-                z["timestamp"] = pd.to_datetime(z["timestamp"], utc=True, errors="raise")
-            z = z[z["timestamp"] <= pd.Timestamp(ts)]
-        elif "created_at" in z.columns:
-            if not (
-                pd.api.types.is_datetime64tz_dtype(z["created_at"].dtype)
-                and str(z["created_at"].dt.tz) == "UTC"
-                and z["created_at"].is_monotonic_increasing
-            ):
-                z = z.copy()
-                z["created_at"] = pd.to_datetime(z["created_at"], utc=True, errors="raise")
-            z = z[z["created_at"] <= pd.Timestamp(ts)]
-        elif "origin_timestamp" in z.columns:
-            if not (
-                pd.api.types.is_datetime64tz_dtype(z["origin_timestamp"].dtype)
-                and str(z["origin_timestamp"].dt.tz) == "UTC"
-                and z["origin_timestamp"].is_monotonic_increasing
-            ):
-                z = z.copy()
-                z["origin_timestamp"] = pd.to_datetime(z["origin_timestamp"], utc=True, errors="raise")
-            z = z[z["origin_timestamp"] <= pd.Timestamp(ts)]
-        for _, r in z.tail(10).iterrows():
-            try:
-                levels.append((float(r["proximal"]), f"H1_zone_{str(r.get('zone_type','')).lower()}"))
-                levels.append((float(r["distal"]), f"H1_zone_{str(r.get('zone_type','')).lower()}"))
-            except Exception:
-                continue
+    zones = prepared.get("zones")
+    if zones is not None:
+        pos = int(np.searchsorted(zones["ts"], target_ns, side="right"))
+        if pos > 0:
+            z = zones["frame"]
+            for _, r in z.iloc[max(0, pos - 10):pos].iterrows():
+                try:
+                    levels.append((float(r["proximal"]), f"H1_zone_{str(r.get('zone_type','')).lower()}"))
+                    levels.append((float(r["distal"]), f"H1_zone_{str(r.get('zone_type','')).lower()}"))
+                except Exception:
+                    continue
+
     return levels
 
 def _near_key_level(row: pd.Series, *, levels: list[tuple[float, str]], atr_value: float | None, direction: str) -> tuple[bool, str]:
@@ -310,6 +325,7 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
     candidate_ts = sorted(set(raw_by_ts) | (set(feature_h1.timestamp) if not feature_h1.empty else set()))
     if candidate_ts:
         atr = _atr(x) if not x.empty else pd.Series(dtype=float)
+        level_context = _prepare_level_context(d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1)
         atr_map = dict(zip(x.timestamp, atr)) if not x.empty else {}
         feat_map = {r.timestamp: r for r in feature_h1.itertuples(index=False)} if not feature_h1.empty else {}
         for ts in candidate_ts:
@@ -324,7 +340,7 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
             row = x[x.timestamp == ts].iloc[0] if not x.empty and (x.timestamp == ts).any() else None
             if row is None:
                 continue
-            levels = _levels_at(ts, d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1)
+            levels = _levels_at(ts, d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1, prepared=level_context)
             seen = set()
             for pat, direction in pats:
                 near, level = _near_key_level(row, levels=levels, atr_value=atr_map.get(ts), direction=direction)

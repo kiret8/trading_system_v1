@@ -76,126 +76,44 @@ def _pattern_from_ohlc(prev: pd.Series | None, row: pd.Series) -> list[str]:
 
 
 def _detect_raw_patterns(x: pd.DataFrame) -> list[tuple[pd.Timestamp, str, str]]:
-    """Detect the same raw PA patterns without per-row DataFrame iloc work."""
     out: list[tuple[pd.Timestamp, str, str]] = []
     if x.empty:
         return out
-
-    o = x["open"].astype(float).to_numpy()
-    h = x["high"].astype(float).to_numpy()
-    l = x["low"].astype(float).to_numpy()
-    c = x["close"].astype(float).to_numpy()
-    ts = x["timestamp"].to_numpy()
-
-    rng = h - l
-    body = np.abs(c - o)
-    upper = h - np.maximum(o, c)
-    lower = np.minimum(o, c) - l
-    valid = rng > 0
-    close_pos = np.divide(
-        c - l,
-        rng,
-        out=np.zeros_like(rng, dtype=float),
-        where=valid,
-    )
-
-    pin_bull = (
-        valid
-        & (body / np.where(valid, rng, 1.0) <= 0.40)
-        & (lower >= np.maximum(2.0 * body, 0.50 * rng))
-        & (close_pos >= 0.65)
-        & (upper <= np.maximum(body, 0.20 * rng))
-    )
-    pin_bear = (
-        valid
-        & (body / np.where(valid, rng, 1.0) <= 0.40)
-        & (upper >= np.maximum(2.0 * body, 0.50 * rng))
-        & (close_pos <= 0.35)
-        & (lower <= np.maximum(body, 0.20 * rng))
-    )
-
-    engulf_bull = np.zeros(len(x), dtype=bool)
-    engulf_bear = np.zeros(len(x), dtype=bool)
-    if len(x) > 1:
-        po, pc = o[:-1], c[:-1]
-        engulf_bull[1:] = (
-            (pc < po)
-            & (c[1:] > o[1:])
-            & (o[1:] <= pc)
-            & (c[1:] >= po)
-        )
-        engulf_bear[1:] = (
-            (pc > po)
-            & (c[1:] < o[1:])
-            & (o[1:] >= pc)
-            & (c[1:] <= po)
-        )
-
-    inside_bull = np.zeros(len(x), dtype=bool)
-    inside_bear = np.zeros(len(x), dtype=bool)
-    if len(x) > 2:
-        mother_h, mother_l = h[:-2], l[:-2]
-        inside_h, inside_l = h[1:-1], l[1:-1]
-        inside_bull[2:] = (
-            (inside_h <= mother_h)
-            & (inside_l >= mother_l)
-            & (c[2:] > mother_h)
-        )
-        inside_bear[2:] = (
-            (inside_h <= mother_h)
-            & (inside_l >= mother_l)
-            & (c[2:] < mother_l)
-        )
-
-    break_bull = np.zeros(len(x), dtype=bool)
-    break_bear = np.zeros(len(x), dtype=bool)
-    if len(x) > 2:
-        # Old code used x.iloc[max(0, i-22):i-1], i.e. at most
-        # 21 rows ending at i-2. shift(2) reproduces that exact window.
-        prior_hi = pd.Series(h, index=x.index).rolling(21, min_periods=1).max().shift(2).to_numpy()
-        prior_lo = pd.Series(l, index=x.index).rolling(21, min_periods=1).min().shift(2).to_numpy()
-        break_bull[2:] = (
-            (c[1:-1] > prior_hi[2:-1])
-            & (l[2:] <= prior_hi[2:])
-            & (c[2:] > prior_hi[2:])
-        )
-        break_bear[2:] = (
-            (c[1:-1] < prior_lo[2:-1])
-            & (h[2:] >= prior_lo[2:])
-            & (c[2:] < prior_lo[2:])
-        )
-
-    candidate = (
-        pin_bull
-        | pin_bear
-        | engulf_bull
-        | engulf_bear
-        | inside_bull
-        | inside_bear
-        | break_bull
-        | break_bear
-    )
-    indices = np.flatnonzero(candidate)
-
-    for i in indices:
-        if pin_bull[i]:
-            out.append((pd.Timestamp(ts[i]), "PINBAR", "bullish"))
-        if pin_bear[i]:
-            out.append((pd.Timestamp(ts[i]), "PINBAR", "bearish"))
-        if engulf_bull[i]:
-            out.append((pd.Timestamp(ts[i]), "ENGULF", "bullish"))
-        if engulf_bear[i]:
-            out.append((pd.Timestamp(ts[i]), "ENGULF", "bearish"))
-        if inside_bull[i]:
-            out.append((pd.Timestamp(ts[i]), "INSIDE_BREAK", "bullish"))
-        elif inside_bear[i]:
-            out.append((pd.Timestamp(ts[i]), "INSIDE_BREAK", "bearish"))
-        if break_bull[i]:
-            out.append((pd.Timestamp(ts[i]), "BREAK_RETEST", "bullish"))
-        elif break_bear[i]:
-            out.append((pd.Timestamp(ts[i]), "BREAK_RETEST", "bearish"))
-
+    for i in range(len(x)):
+        row = x.iloc[i]
+        prev = x.iloc[i-1] if i > 0 else None
+        for pat in _pattern_from_ohlc(prev, row):
+            # Pin bar direction is inferred from close location; engulfing from candle direction.
+            direction = "bullish" if float(row.close) >= float(row.open) else "bearish"
+            if pat == "PINBAR":
+                rng = float(row.high)-float(row.low)
+                lower = min(float(row.open), float(row.close))-float(row.low)
+                upper = float(row.high)-max(float(row.open), float(row.close))
+                direction = "bullish" if lower > upper else "bearish"
+            out.append((row.timestamp, pat, direction))
+        if i >= 2:
+            mother = x.iloc[i-2]
+            inside = x.iloc[i-1]
+            c = float(row.close)
+            if float(inside.high) <= float(mother.high) and float(inside.low) >= float(mother.low):
+                if c > float(mother.high):
+                    out.append((row.timestamp, "INSIDE_BREAK", "bullish"))
+                elif c < float(mother.low):
+                    out.append((row.timestamp, "INSIDE_BREAK", "bearish"))
+        if i >= 2:
+            # Break + retest of the prior local level using two completed bars.
+            look = x.iloc[max(0, i-22):i-1]
+            if not look.empty:
+                c_prev = float(x.close.iloc[i-1])
+                c = float(row.close)
+                hi = float(look.high.max())
+                lo = float(look.low.min())
+                if c_prev > hi and float(row.low) <= hi and c > hi:
+                    out.append((row.timestamp, "BREAK_RETEST", "bullish"))
+                elif c_prev < lo and float(row.high) >= lo and c < lo:
+                    out.append((row.timestamp, "BREAK_RETEST", "bearish"))
     return out
+
 
 def _feature_patterns(row: pd.Series) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []

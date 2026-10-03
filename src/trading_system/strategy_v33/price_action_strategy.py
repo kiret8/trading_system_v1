@@ -327,17 +327,18 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
         atr = _atr(x) if not x.empty else pd.Series(dtype=float)
         level_context = _prepare_level_context(d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1)
         atr_map = dict(zip(x.timestamp, atr)) if not x.empty else {}
-        feat_map = {r.timestamp: r for r in feature_h1.itertuples(index=False)} if not feature_h1.empty else {}
+        feat_map = feature_h1.set_index("timestamp", drop=False) if not feature_h1.empty else None
+        row_map = x.set_index("timestamp", drop=False) if not x.empty else None
         for ts in candidate_ts:
             raw_pats = list(raw_by_ts.get(ts, []))
-            fr = feature_h1[feature_h1.timestamp == ts]
-            feature_pats = _feature_patterns(fr.iloc[0]) if (not fr.empty and _quality(fr.iloc[0])) else []
+            fr = feat_map.loc[ts] if feat_map is not None and ts in feat_map.index else None
+            feature_pats = _feature_patterns(fr) if fr is not None and _quality(fr) else []
             # Prefer the upstream PA feature layer when it has an explicit named pattern.
             # Raw OHLC detection is the fallback, not a second independent source of duplicate signals.
             pats = feature_pats or raw_pats
             if not pats:
                 continue
-            row = x[x.timestamp == ts].iloc[0] if not x.empty and (x.timestamp == ts).any() else None
+            row = row_map.loc[ts] if row_map is not None and ts in row_map.index else None
             if row is None:
                 continue
             levels = _levels_at(ts, d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1, prepared=level_context)

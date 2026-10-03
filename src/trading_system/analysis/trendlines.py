@@ -99,6 +99,7 @@ def detect_trendlines(
     pivot_window: int = 3,
     tolerance_fraction: float = 0.0015,
     max_lookback_pivots: int = 30,
+    min_timestamp=None,
 ) -> pd.DataFrame:
     """Detect causal multi-touch support/resistance evidence efficiently.
 
@@ -109,6 +110,27 @@ def detect_trendlines(
         return pd.DataFrame(columns=_COLUMNS)
     x = df.copy().sort_values("timestamp").reset_index(drop=True)
     x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
+
+    emit_from = None if min_timestamp is None else pd.Timestamp(min_timestamp)
+
+    # Compute pivots on the full causal frame so we can identify exactly which
+    # historical pivots may still be retained by the bounded 30-pivot state.
+    full_pivots = _pivots(x, pivot_window)
+    if emit_from is not None and full_pivots:
+        cutoff_i = int(
+            x["timestamp"].searchsorted(emit_from, side="left")
+        )
+        required_starts = []
+        for kind in ("support", "resistance"):
+            eligible = [
+                p for p in full_pivots
+                if p[1] == kind and p[3] <= cutoff_i
+            ]
+            for p in eligible[-int(max_lookback_pivots):]:
+                required_starts.append(max(0, int(p[0]) - int(pivot_window)))
+        start_i = min(required_starts) if required_starts else max(0, cutoff_i - 1)
+        x = x.iloc[start_i:].reset_index(drop=True)
+
     close = x["close"].to_numpy(float)
     timestamps = x["timestamp"].tolist()
     pivots = _pivots(x, pivot_window)
@@ -180,6 +202,8 @@ def detect_trendlines(
 
         for kind, line in active.items():
             if line is None:
+                continue
+            if emit_from is not None and timestamps[i] < emit_from:
                 continue
             line_now = line.slope * i + line.intercept
             events.append({

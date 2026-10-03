@@ -317,21 +317,38 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
     rows: list[dict] = []
     x = _frame(h1) if h1 is not None else _frame(pa_h1)
     feature_h1 = _frame(pa_h1)
-    raw_events = _detect_raw_patterns(x) if not x.empty else []
+
+    # Raw OHLC pattern detection only needs 22 preceding H1 rows for the
+    # break/retest lookback. Restricting this scan to the active lifecycle
+    # window preserves all eligible origins while avoiding a full-window walk.
+    pattern_x = x
+    feature_scan = feature_h1
+    if min_timestamp is not None and not x.empty:
+        cutoff = pd.Timestamp(min_timestamp)
+        cutoff_pos = int(
+            x["timestamp"].searchsorted(cutoff, side="left")
+        )
+        pattern_x = x.iloc[max(0, cutoff_pos - 22):]
+        if not feature_h1.empty:
+            feature_scan = feature_h1[
+                pd.to_datetime(feature_h1["timestamp"], utc=True, errors="raise")
+                >= cutoff
+            ]
+    raw_events = _detect_raw_patterns(pattern_x) if not pattern_x.empty else []
     raw_by_ts = {}
     for ts, pat, d in raw_events:
         raw_by_ts.setdefault(ts, []).append((pat, d))
 
-    candidate_ts = sorted(set(raw_by_ts) | (set(feature_h1.timestamp) if not feature_h1.empty else set()))
+    candidate_ts = sorted(set(raw_by_ts) | (set(feature_scan.timestamp) if not feature_scan.empty else set()))
     if candidate_ts:
-        atr = _atr(x) if not x.empty else pd.Series(dtype=float)
+        atr = _atr(pattern_x) if not pattern_x.empty else pd.Series(dtype=float)
         level_context = _prepare_level_context(d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1)
         atr_map = dict(zip(x.timestamp, atr)) if not x.empty else {}
         feature_rows = (
-            feature_h1.set_index("timestamp", drop=False).sort_index()
-            if not feature_h1.empty else pd.DataFrame()
+            feature_scan.set_index("timestamp", drop=False).sort_index()
+            if not feature_scan.empty else pd.DataFrame()
         )
-        price_rows = x.set_index("timestamp", drop=False) if not x.empty else pd.DataFrame()
+        price_rows = pattern_x.set_index("timestamp", drop=False) if not pattern_x.empty else pd.DataFrame()
         if min_timestamp is not None:
             cutoff = pd.Timestamp(min_timestamp)
             candidate_ts = [ts for ts in candidate_ts if pd.Timestamp(ts) >= cutoff]

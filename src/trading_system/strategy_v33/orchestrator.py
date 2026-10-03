@@ -355,7 +355,7 @@ class StrategyOrchestratorV33:
 
     def price_action(self, h1,m15,m5,*,d1=None,h4=None,d1_feature=None,h4_feature=None,h1_feature=None,pa_h1=None,pa_m15=None,pa_m5=None,smc_m15=None,smc_m5=None,structure_m15=None,structure_m5=None,trend_h1=None,zones_h1=None,precomputed_origins=None):
         context_enabled = d1 is not None or h4 is not None or h1 is not None
-        h4,h1,m15,m5=map(prep,(h4,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins = (
+        h4,h1,m15,m5=map(prep,(h4,h1,m15,m5)); d1 = prep(d1) if d1 is not None else h4.copy(); origins = (
             precomputed_origins
             if precomputed_origins is not None
             else build_pa_origins(pa_h1,pa_m15,d1=d1,h4=h4,h1=h1,trend_h1=trend_h1,zones_h1=zones_h1)

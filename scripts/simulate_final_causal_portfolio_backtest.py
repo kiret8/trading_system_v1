@@ -272,6 +272,42 @@ def _causal_closed_window(
     return frame.iloc[start:int(idx)].reset_index(drop=True)
 
 
+def _recent_production_origins(
+    origins: pd.DataFrame,
+    *,
+    m5_frame: pd.DataFrame,
+    latest_m5: pd.Timestamp,
+    max_m5_age: int,
+) -> pd.DataFrame:
+    """Keep only origins that can still reach the current M5 cycle.
+
+    The production cycle ultimately keeps only plans whose entry_time equals
+    latest_m5. Each strategy has bounded MTF confirmation/trigger windows:
+      price_action: 32 M15 bars + 16 M5 bars
+      trendline_break: 16 M15 bars + 16 M5 bars
+      david_paul: 16 M15 bars + 24 M5 bars
+    Converting the M15 portion to M5 bars gives a conservative positional
+    horizon that remains causal even across weekend/session gaps. Positional
+    distance is used instead of wall-clock time because max_bars is defined
+    in observed bars, not elapsed hours.
+    """
+    if origins is None or origins.empty or "timestamp" not in origins.columns:
+        return origins
+    if m5_frame is None or m5_frame.empty or "timestamp" not in m5_frame.columns:
+        return origins
+
+    target = pd.Timestamp(latest_m5).value
+    m5_ts = m5_frame["timestamp"].array.asi8
+    latest_pos = int(pd.Series(m5_ts).searchsorted(target, side="right") - 1)
+    if latest_pos < 0:
+        return origins.iloc[0:0].copy()
+
+    origin_ts = pd.to_datetime(origins["timestamp"], utc=True, errors="raise").array.asi8
+    origin_pos = pd.Series(m5_ts).searchsorted(origin_ts, side="right") - 1
+    keep = (origin_pos >= 0) & ((latest_pos - origin_pos) <= int(max_m5_age))
+    return origins.loc[keep].reset_index(drop=True)
+
+
 def _production_plans_at_cycle(
     frames: dict[str, pd.DataFrame],
     observation_time: pd.Timestamp,
@@ -292,6 +328,30 @@ def _production_plans_at_cycle(
     features = cache.features(windows)
     pa_origins, tl_origins, dp_origins = cache.production_origins(
         windows, features
+    )
+
+    latest_m5 = windows["M5"]["timestamp"].max()
+    # Only origins that are still within the strategy's finite confirmation +
+    # trigger horizon can possibly produce a plan at latest_m5. Filtering here
+    # preserves the exact strategy logic while avoiding repeated scans of stale
+    # historical origins on every M5 cycle.
+    pa_origins = _recent_production_origins(
+        pa_origins,
+        m5_frame=frames["M5"],
+        latest_m5=latest_m5,
+        max_m5_age=112,
+    )
+    tl_origins = _recent_production_origins(
+        tl_origins,
+        m5_frame=frames["M5"],
+        latest_m5=latest_m5,
+        max_m5_age=64,
+    )
+    dp_origins = _recent_production_origins(
+        dp_origins,
+        m5_frame=frames["M5"],
+        latest_m5=latest_m5,
+        max_m5_age=72,
     )
 
     plans = []
@@ -329,7 +389,6 @@ def _production_plans_at_cycle(
     )
     plans.extend(dp)
 
-    latest_m5 = windows["M5"]["timestamp"].max()
     return [
         plan
         for plan in plans

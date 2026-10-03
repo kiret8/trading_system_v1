@@ -34,6 +34,14 @@ def _prep(df: pd.DataFrame) -> pd.DataFrame:
     missing = required - set(df.columns)
     if missing:
         raise ValueError(f"Missing required columns: {sorted(missing)}")
+    if (
+        pd.api.types.is_datetime64tz_dtype(df["timestamp"].dtype)
+        and str(df["timestamp"].dt.tz) == "UTC"
+        and df["timestamp"].is_monotonic_increasing
+        and not df["timestamp"].duplicated().any()
+        and ("is_complete" not in df.columns or bool(df["is_complete"].fillna(False).all()))
+    ):
+        return df
     work = df.copy()
     work["timestamp"] = pd.to_datetime(work["timestamp"], utc=True, errors="raise")
     if "is_complete" in work.columns:

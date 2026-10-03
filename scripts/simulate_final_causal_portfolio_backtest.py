@@ -77,7 +77,9 @@ def _causal_closed_window(
     cutoff = observation_time - duration
     idx = frame["timestamp"].searchsorted(cutoff, side="right")
     start = max(0, int(idx) - int(max_bars))
-    return frame.iloc[start:int(idx)].copy()
+    # Feature/strategy helpers use positional .iloc access. Reset the sliced
+    # window index so reusing already-normalized frames is safe.
+    return frame.iloc[start:int(idx)].reset_index(drop=True)
 
 
 def _production_plans_at_cycle(

@@ -44,8 +44,11 @@ class CausalCycleCache:
 
     def __init__(self):
         self._window_cache: dict[str, tuple[tuple, pd.DataFrame]] = {}
-        self._feature_cache: dict[tuple[str, tuple], pd.DataFrame] = {}
-        self._origin_cache: dict[tuple, pd.DataFrame] = {}
+        # Keep only the latest value per feature/origin stream. Older signatures
+        # are never revisited during chronological replay; retaining them would
+        # grow memory linearly with the number of M5 cycles.
+        self._feature_cache: dict[str, tuple[tuple, pd.DataFrame]] = {}
+        self._origin_cache: dict[str, tuple[tuple, pd.DataFrame]] = {}
 
     @staticmethod
     def _signature(frame: pd.DataFrame) -> tuple:
@@ -77,11 +80,12 @@ class CausalCycleCache:
 
     def _feature(self, name: str, frame: pd.DataFrame, builder) -> pd.DataFrame:
         key = (name, self._signature(frame))
-        cached = self._feature_cache.get(key)
-        if cached is None:
-            cached = builder(frame)
-            self._feature_cache[key] = cached
-        return cached
+        cached = self._feature_cache.get(name)
+        if cached is not None and cached[0] == key[1]:
+            return cached[1]
+        value = builder(frame)
+        self._feature_cache[name] = (key[1], value)
+        return value
 
     def features(self, windows: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
         from trading_system.analysis.market_structure import (
@@ -168,7 +172,8 @@ class CausalCycleCache:
         pa_key = ("pa_origins",) + tuple(
             self._signature(windows[tf]) for tf in ("D1", "H4", "H1")
         )
-        pa = self._origin_cache.get(pa_key)
+        pa_cached = self._origin_cache.get("pa_origins")
+        pa = pa_cached[1] if pa_cached is not None and pa_cached[0] == pa_key else None
         if pa is None:
             pa = build_pa_origins(
                 features.get("price_action_H1"),
@@ -179,12 +184,13 @@ class CausalCycleCache:
                 trend_h1=features.get("trendlines_H1"),
                 zones_h1=features.get("supply_demand_H1"),
             )
-            self._origin_cache[pa_key] = pa
+            self._origin_cache["pa_origins"] = (pa_key, pa)
 
         tl_key = ("tl_origins",) + tuple(
             self._signature(windows[tf]) for tf in ("H1", "M15")
         )
-        tl = self._origin_cache.get(tl_key)
+        tl_cached = self._origin_cache.get("tl_origins")
+        tl = tl_cached[1] if tl_cached is not None and tl_cached[0] == tl_key else None
         if tl is None:
             tl = build_trendline_origins(
                 features.get("trendlines_H1"),
@@ -192,12 +198,13 @@ class CausalCycleCache:
                 base_h1=windows["H1"],
                 base_m15=windows["M15"],
             )
-            self._origin_cache[tl_key] = tl
+            self._origin_cache["tl_origins"] = (tl_key, tl)
 
         dp_key = ("dp_origins",) + tuple(
             self._signature(windows[tf]) for tf in ("H4", "H1")
         )
-        dp = self._origin_cache.get(dp_key)
+        dp_cached = self._origin_cache.get("dp_origins")
+        dp = dp_cached[1] if dp_cached is not None and dp_cached[0] == dp_key else None
         if dp is None:
             origins = []
             for tf in ("H4", "H1"):
@@ -217,7 +224,7 @@ class CausalCycleCache:
                     .drop_duplicates(["timestamp", "direction", "setup_tf"])
                     .reset_index(drop=True)
                 )
-            self._origin_cache[dp_key] = dp
+            self._origin_cache["dp_origins"] = (dp_key, dp)
 
         return pa, tl, dp
 

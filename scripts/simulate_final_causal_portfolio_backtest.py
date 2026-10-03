@@ -146,11 +146,26 @@ class CausalCycleCache:
                 smc_builder,
             )
 
+        # Trendline outputs are only consumed for origins that can still
+        # reach the current M5 cycle. The detector retains exactly the historical
+        # pivots needed to reconstruct the same active lines at that cutoff.
+        h1_trend_cutoff = pd.Timestamp(
+            windows["M5"]["timestamp"].iloc[max(0, len(windows["M5"]) - 113)]
+        )
+        m15_trend_cutoff = pd.Timestamp(
+            windows["M5"]["timestamp"].iloc[max(0, len(windows["M5"]) - 65)]
+        )
+        trend_cutoffs = {"H1": h1_trend_cutoff, "M15": m15_trend_cutoff}
         for tf in ("H1", "M15"):
+            cutoff = trend_cutoffs[tf]
             out[f"trendlines_{tf}"] = self._feature(
                 f"trendlines_{tf}",
                 windows[tf],
-                lambda frame: detect_trendlines(frame, min_touches=3),
+                lambda frame, cutoff=cutoff: detect_trendlines(
+                    frame,
+                    min_touches=3,
+                    min_timestamp=cutoff,
+                ),
             )
 
         out["supply_demand_H1"] = self._feature(

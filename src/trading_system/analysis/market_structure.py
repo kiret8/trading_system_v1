@@ -96,6 +96,24 @@ def detect_swings(df: pd.DataFrame, left_bars: int = 3, right_bars: int = 3) -> 
             )
 
     raw.sort(key=lambda x: (x[4], x[0], x[3]))
+    last_high: SwingPoint | None = None
+    last_low: SwingPoint | None = None
+    swings: list[SwingPoint] = []
+    for idx, ts, price, kind, confirmed_at, strength in raw:
+        classification = None
+        if kind == "high":
+            if last_high is not None:
+                classification = "HH" if price > last_high.price else "LH"
+            point = SwingPoint(idx, ts, price, kind, confirmed_at, classification, strength)
+            last_high = point
+        else:
+            if last_low is not None:
+                classification = "HL" if price > last_low.price else "LL"
+            point = SwingPoint(idx, ts, price, kind, confirmed_at, classification, strength)
+            last_low = point
+        swings.append(point)
+    return swings
+
 
 def _range_for_bar(high: float, low: float) -> float:
     return max(high - low, 0.0)
@@ -173,6 +191,7 @@ def _protected_levels(swings: list[SwingPoint], events: list[StructureEvent]) ->
 
         out[e.timestamp] = (protected_high, protected_low)
     return out
+
 
 def swings_to_frame(swings: list[SwingPoint]) -> pd.DataFrame:
     return pd.DataFrame([

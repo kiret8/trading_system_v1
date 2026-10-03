@@ -86,3 +86,33 @@ def test_price_action_accepts_named_pattern_at_key_level():
     assert len(out) >= 1
     assert out.iloc[0].pattern in {"PINBAR"}
     assert any(tok in str(out.iloc[0].level_type) for tok in ("swing_low", "support", "demand"))
+
+
+def test_price_action_active_window_preserves_recent_origin():
+    ts = pd.date_range("2024-01-01", periods=80, freq="1h", tz="UTC")
+    base = pd.DataFrame({
+        "timestamp": ts,
+        "open": 101.0,
+        "high": 101.5,
+        "low": 100.0,
+        "close": 101.2,
+        "is_complete": True,
+    })
+    base.loc[:60, ["open", "high", "low", "close"]] = [101.0, 101.5, 100.0, 101.2]
+    base.loc[70, ["open", "high", "low", "close"]] = [101.0, 101.4, 99.8, 101.35]
+    pa = pd.DataFrame([{
+        "timestamp": ts[70],
+        "event": "bullish_pinbar",
+        "direction": "bullish",
+    }])
+    full = build_pa_origins(
+        pa_h1=pa, d1=base.iloc[:75], h4=base.iloc[:75], h1=base
+    )
+    truncated = build_pa_origins(
+        pa_h1=pa,
+        d1=base.iloc[:75],
+        h4=base.iloc[:75],
+        h1=base,
+        min_timestamp=ts[65],
+    )
+    assert full[["timestamp", "direction", "pattern", "level_type"]].to_dict("records") ==         truncated[["timestamp", "direction", "pattern", "level_type"]].to_dict("records")

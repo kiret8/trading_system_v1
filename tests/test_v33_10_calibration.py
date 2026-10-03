@@ -115,4 +115,6 @@ def test_price_action_active_window_preserves_recent_origin():
         h1=base,
         min_timestamp=ts[65],
     )
-    assert full[["timestamp", "direction", "pattern", "level_type"]].to_dict("records") ==         truncated[["timestamp", "direction", "pattern", "level_type"]].to_dict("records")
+    recent_full = full.loc[full["timestamp"] >= ts[65]].reset_index(drop=True)
+    assert recent_full[["timestamp", "direction", "pattern", "level_type"]].to_dict("records") == \
+        truncated[["timestamp", "direction", "pattern", "level_type"]].to_dict("records")

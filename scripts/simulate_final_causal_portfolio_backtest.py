@@ -176,7 +176,7 @@ class CausalCycleCache:
         pa = pa_cached[1] if pa_cached is not None and pa_cached[0] == pa_key else None
         if pa is None:
             latest_m5 = windows["M5"]["timestamp"].max()
-            m5_start_pos = max(0, len(windows["M5"]) - 112)
+            m5_start_pos = max(0, len(windows["M5"]) - 113)
             pa_cutoff = pd.Timestamp(windows["M5"]["timestamp"].iloc[m5_start_pos]) - pd.Timedelta(hours=6)
             pa = build_pa_origins(
                 features.get("price_action_H1"),
@@ -197,7 +197,7 @@ class CausalCycleCache:
         tl = tl_cached[1] if tl_cached is not None and tl_cached[0] == tl_key else None
         if tl is None:
             latest_m5 = windows["M5"]["timestamp"].max()
-            tl_cutoff = pd.Timestamp(windows["M5"]["timestamp"].iloc[max(0, len(windows["M5"]) - 64)])
+            tl_cutoff = pd.Timestamp(windows["M5"]["timestamp"].iloc[max(0, len(windows["M5"]) - 65)])
             tl = build_trendline_origins(
                 features.get("trendlines_H1"),
                 features.get("trendlines_M15"),

@@ -343,7 +343,7 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
     if candidate_ts:
         atr = _atr(pattern_x) if not pattern_x.empty else pd.Series(dtype=float)
         level_context = _prepare_level_context(d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1)
-        atr_map = dict(zip(x.timestamp, atr)) if not x.empty else {}
+        atr_map = dict(zip(pattern_x.timestamp, atr)) if not pattern_x.empty else {}
         feature_rows = (
             feature_scan.set_index("timestamp", drop=False).sort_index()
             if not feature_scan.empty else pd.DataFrame()

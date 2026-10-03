@@ -39,6 +39,189 @@ TF_MINUTES = {
 }
 
 
+class CausalCycleCache:
+    """Reuse unchanged causal windows/features/origin sets across adjacent M5 cycles."""
+
+    def __init__(self):
+        self._window_cache: dict[str, tuple[tuple, pd.DataFrame]] = {}
+        self._feature_cache: dict[tuple[str, tuple], pd.DataFrame] = {}
+        self._origin_cache: dict[tuple, pd.DataFrame] = {}
+
+    @staticmethod
+    def _signature(frame: pd.DataFrame) -> tuple:
+        if frame is None or frame.empty:
+            return (0, None, None)
+        return (
+            len(frame),
+            frame["timestamp"].iloc[0],
+            frame["timestamp"].iloc[-1],
+        )
+
+    def windows(self, frames: dict[str, pd.DataFrame], observation_time: pd.Timestamp) -> dict[str, pd.DataFrame]:
+        out: dict[str, pd.DataFrame] = {}
+        for tf in ("D1", "H4", "H1", "M15", "M5"):
+            candidate = _causal_closed_window(
+                frames[tf],
+                observation_time=observation_time,
+                timeframe=tf,
+                max_bars=LIVE_COUNTS[tf],
+            )
+            sig = self._signature(candidate)
+            cached = self._window_cache.get(tf)
+            if cached is not None and cached[0] == sig:
+                out[tf] = cached[1]
+            else:
+                self._window_cache[tf] = (sig, candidate)
+                out[tf] = candidate
+        return out
+
+    def _feature(self, name: str, frame: pd.DataFrame, builder) -> pd.DataFrame:
+        key = (name, self._signature(frame))
+        cached = self._feature_cache.get(key)
+        if cached is None:
+            cached = builder(frame)
+            self._feature_cache[key] = cached
+        return cached
+
+    def features(self, windows: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+        from trading_system.analysis.market_structure import (
+            detect_structure_events,
+            detect_swings,
+            events_to_frame,
+        )
+        from trading_system.analysis.price_action import prepare as prepare_price_action
+        from trading_system.analysis.smc import (
+            detect_displacement,
+            detect_fair_value_gaps,
+            detect_liquidity_sweeps,
+            detect_order_block_candidates,
+            events_to_frame as smc_events_to_frame,
+        )
+        from trading_system.analysis.supply_demand import annotate_zones, detect_zones
+        from trading_system.analysis.trendlines import detect_trendlines
+        from trading_system.analysis.market_structure import swings_to_frame
+
+        out: dict[str, pd.DataFrame] = {}
+
+        for tf in ("H1", "M15", "M5"):
+            out[f"price_action_{tf}"] = self._feature(
+                f"price_action_{tf}",
+                windows[tf],
+                prepare_price_action,
+            )
+
+        for tf in ("M15", "M5"):
+            def structure_builder(frame, _detect_swings=detect_swings, _detect_events=detect_structure_events, _to_frame=events_to_frame):
+                swings = _detect_swings(frame)
+                return _to_frame(_detect_events(frame, swings), swings)
+
+            out[f"structure_{tf}"] = self._feature(
+                f"structure_{tf}",
+                windows[tf],
+                structure_builder,
+            )
+
+            def smc_builder(frame, _detect_swings=detect_swings, _fvg=detect_fair_value_gaps,
+                            _disp=detect_displacement, _ob=detect_order_block_candidates,
+                            _sweeps=detect_liquidity_sweeps, _swings_to_frame=swings_to_frame,
+                            _to_frame=smc_events_to_frame):
+                swings = _detect_swings(frame)
+                fvg = _fvg(frame)
+                displacement = _disp(frame)
+                order_blocks = _ob(frame, displacement)
+                sweeps = _sweeps(frame, _swings_to_frame(swings))
+                events = sorted(
+                    fvg + displacement + order_blocks + sweeps,
+                    key=lambda e: (e.timestamp, e.event),
+                )
+                return _to_frame(events)
+
+            out[f"smc_{tf}"] = self._feature(
+                f"smc_{tf}",
+                windows[tf],
+                smc_builder,
+            )
+
+        for tf in ("H1", "M15"):
+            out[f"trendlines_{tf}"] = self._feature(
+                f"trendlines_{tf}",
+                windows[tf],
+                lambda frame: detect_trendlines(frame, min_touches=3),
+            )
+
+        out["supply_demand_H1"] = self._feature(
+            "supply_demand_H1",
+            windows["H1"],
+            lambda frame: annotate_zones(frame, detect_zones(frame)),
+        )
+        return out
+
+    def production_origins(
+        self,
+        windows: dict[str, pd.DataFrame],
+        features: dict[str, pd.DataFrame],
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        from trading_system.strategy_v33.price_action_strategy import build_pa_origins
+        from trading_system.strategy_v33.trendline_strategy import build_trendline_origins
+        from trading_system.strategy_v33.david_paul_reverse import build_reverse_divergence_setups
+
+        pa_key = ("pa_origins",) + tuple(
+            self._signature(windows[tf]) for tf in ("D1", "H4", "H1")
+        )
+        pa = self._origin_cache.get(pa_key)
+        if pa is None:
+            pa = build_pa_origins(
+                features.get("price_action_H1"),
+                features.get("price_action_M15"),
+                d1=windows["D1"],
+                h4=windows["H4"],
+                h1=windows["H1"],
+                trend_h1=features.get("trendlines_H1"),
+                zones_h1=features.get("supply_demand_H1"),
+            )
+            self._origin_cache[pa_key] = pa
+
+        tl_key = ("tl_origins",) + tuple(
+            self._signature(windows[tf]) for tf in ("H1", "M15")
+        )
+        tl = self._origin_cache.get(tl_key)
+        if tl is None:
+            tl = build_trendline_origins(
+                features.get("trendlines_H1"),
+                features.get("trendlines_M15"),
+                base_h1=windows["H1"],
+                base_m15=windows["M15"],
+            )
+            self._origin_cache[tl_key] = tl
+
+        dp_key = ("dp_origins",) + tuple(
+            self._signature(windows[tf]) for tf in ("H4", "H1")
+        )
+        dp = self._origin_cache.get(dp_key)
+        if dp is None:
+            origins = []
+            for tf in ("H4", "H1"):
+                s = build_reverse_divergence_setups(
+                    windows[tf],
+                    timeframe=tf,
+                    max_gap=24,
+                )
+                if not s.empty:
+                    origins.append(s)
+            if not origins:
+                dp = pd.DataFrame()
+            else:
+                dp = (
+                    pd.concat(origins, ignore_index=True)
+                    .sort_values(["timestamp", "setup_tf"])
+                    .drop_duplicates(["timestamp", "direction", "setup_tf"])
+                    .reset_index(drop=True)
+                )
+            self._origin_cache[dp_key] = dp
+
+        return pa, tl, dp
+
+
 def _load_frames(input_dir: Path) -> dict[str, pd.DataFrame]:
     frames: dict[str, pd.DataFrame] = {}
     for tf in ("M1", "M5", "M15", "H1", "H4", "D1"):
@@ -87,23 +270,21 @@ def _production_plans_at_cycle(
     observation_time: pd.Timestamp,
     *,
     risk_fraction: float,
+    cache: CausalCycleCache | None = None,
+    orchestrator: StrategyOrchestratorV33 | None = None,
 ) -> list:
-    windows = {
-        tf: _causal_closed_window(
-            frames[tf],
-            observation_time=observation_time,
-            timeframe=tf,
-            max_bars=LIVE_COUNTS[tf],
-        )
-        for tf in ("D1", "H4", "H1", "M15", "M5")
-    }
+    cache = cache or CausalCycleCache()
+    orchestrator = orchestrator or StrategyOrchestratorV33(
+        risk_fraction=risk_fraction,
+        default_reward_r=2.0,
+    )
+    windows = cache.windows(frames, observation_time)
     if any(windows[tf].empty for tf in windows):
         return []
 
-    features = build_live_feature_layers(windows)
-    orchestrator = StrategyOrchestratorV33(
-        risk_fraction=risk_fraction,
-        default_reward_r=2.0,
+    features = cache.features(windows)
+    pa_origins, tl_origins, dp_origins = cache.production_origins(
+        windows, features
     )
 
     plans = []
@@ -115,6 +296,7 @@ def _production_plans_at_cycle(
         pa_m5=features.get("price_action_M5"),
         trend_h1=features.get("trendlines_H1"),
         zones_h1=features.get("supply_demand_H1"),
+        precomputed_origins=pa_origins,
     )
     plans.extend(pa)
 
@@ -129,12 +311,14 @@ def _production_plans_at_cycle(
         smc_m5=features.get("smc_M5"),
         structure_m15=features.get("structure_M15"),
         structure_m5=features.get("structure_M5"),
+        precomputed_origins=tl_origins,
     )
     plans.extend(tl)
 
     _, dp = orchestrator.david_paul(
         windows["M15"], windows["M5"],
         d1=windows["D1"], h4=windows["H4"], h1=windows["H1"],
+        precomputed_origins=dp_origins,
     )
     plans.extend(dp)
 
@@ -319,6 +503,11 @@ def main() -> None:
     generated_rows: list[dict] = []
     blocked_cycles = 0
     cycle_count = 0
+    cycle_cache = CausalCycleCache()
+    cycle_orchestrator = StrategyOrchestratorV33(
+        risk_fraction=float(args.risk_fraction),
+        default_reward_r=2.0,
+    )
     t_signal_start = perf_counter()
 
     for i, label in enumerate(m5_labels, start=1):
@@ -335,6 +524,8 @@ def main() -> None:
             frames,
             execution_time,
             risk_fraction=float(args.risk_fraction),
+            cache=cycle_cache,
+            orchestrator=cycle_orchestrator,
         )
         mark_price = _m1_open_at(frames, execution_time)
         generated_rows.extend(

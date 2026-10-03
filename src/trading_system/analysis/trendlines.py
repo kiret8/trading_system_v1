@@ -130,40 +130,51 @@ def detect_trendlines(
                 del target[:-max_lookback_pivots]
             for kind, recent in (("support", recent_support), ("resistance", recent_resistance)):
                 if len(recent) >= 2:
-                    # Keep the pair search bounded by the recent pivot count,
-                    # but avoid rebuilding NumPy arrays inside every pair.
-                    recent_xs = np.fromiter((p[0] for p in recent), dtype=float, count=len(recent))
+                    # Evaluate all pivot pairs in one NumPy batch. Pair order from
+                    # np.triu_indices is lexicographic by (a, b), matching the
+                    # historical nested-loop tie-breaking semantics.
+                    recent_xs = np.fromiter((p[0] for p in recent), dtype=np.int64, count=len(recent))
                     recent_ys = np.fromiter((p[2] for p in recent), dtype=float, count=len(recent))
                     tolerances = np.maximum(np.abs(recent_ys) * tolerance_fraction, 1e-6)
-                    best_raw = None
-                    for a in range(len(recent) - 1):
-                        p1 = recent_xs[a]
-                        p1_i = int(p1)
-                        y1 = recent_ys[a]
-                        start = a
-                        for b in range(a + 1, len(recent)):
-                            p2 = recent_xs[b]
-                            p2_i = int(p2)
-                            y2 = recent_ys[b]
-                            if p2 <= p1:
-                                continue
-                            slope = (y2 - y1) / (p2 - p1)
-                            intercept = y1 - slope * p1
-                            xs2 = recent_xs[start:]
-                            ys2 = recent_ys[start:]
-                            tol2 = tolerances[start:]
-                            touches = int(np.sum(np.abs(ys2 - (slope * xs2 + intercept)) <= tol2))
-                            if touches < min_touches:
-                                continue
-                            line_now = slope * i + intercept
-                            distance = abs(close[i] - line_now)
-                            strength = float(min(100.0, 50.0 + 15.0 * (touches - min_touches) + 35.0 / (1.0 + 100.0 * distance / max(abs(close[i]), 1e-9))))
-                            raw = (strength, p1, p2, slope, intercept, touches)
-                            if best_raw is None or raw[0] > best_raw[0]:
-                                best_raw = raw
-                    if best_raw is not None:
-                        strength, p1, p2, slope, intercept, touches = best_raw
-                        active[kind] = Trendline(kind, timestamps[p1_i], timestamps[p2_i], float(slope), float(intercept), int(touches), float(strength))
+                    pair_a, pair_b = np.triu_indices(len(recent), k=1)
+                    x1 = recent_xs[pair_a].astype(float)
+                    x2 = recent_xs[pair_b].astype(float)
+                    y1 = recent_ys[pair_a]
+                    y2 = recent_ys[pair_b]
+
+                    slopes = (y2 - y1) / (x2 - x1)
+                    intercepts = y1 - slopes * x1
+
+                    pivot_idx = np.arange(len(recent))
+                    predicted = slopes[:, None] * recent_xs.astype(float)[None, :] + intercepts[:, None]
+                    valid = pivot_idx[None, :] >= pair_a[:, None]
+                    touch_mask = (np.abs(recent_ys[None, :] - predicted) <= tolerances[None, :]) & valid
+                    touch_counts = touch_mask.sum(axis=1).astype(int)
+                    eligible = touch_counts >= int(min_touches)
+
+                    if np.any(eligible):
+                        line_now = slopes * float(i) + intercepts
+                        distance = np.abs(float(close[i]) - line_now)
+                        denom = max(abs(float(close[i])), 1e-9)
+                        strengths = np.minimum(
+                            100.0,
+                            50.0
+                            + 15.0 * (touch_counts - int(min_touches))
+                            + 35.0 / (1.0 + 100.0 * distance / denom),
+                        )
+                        strengths = np.where(eligible, strengths, -np.inf)
+                        best_idx = int(np.argmax(strengths))
+                        p1_i = int(recent_xs[pair_a[best_idx]])
+                        p2_i = int(recent_xs[pair_b[best_idx]])
+                        active[kind] = Trendline(
+                            kind,
+                            timestamps[p1_i],
+                            timestamps[p2_i],
+                            float(slopes[best_idx]),
+                            float(intercepts[best_idx]),
+                            int(touch_counts[best_idx]),
+                            float(strengths[best_idx]),
+                        )
                     else:
                         active[kind] = None
 

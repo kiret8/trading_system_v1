@@ -306,7 +306,7 @@ def _cooldown_dedup(rows: list[dict], bars: int = 6) -> list[dict]:
     return kept
 
 
-def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None, min_timestamp=None):
+def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
     """Build strict H1 price-action setup origins.
 
     Rules encoded:
@@ -317,54 +317,27 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
     rows: list[dict] = []
     x = _frame(h1) if h1 is not None else _frame(pa_h1)
     feature_h1 = _frame(pa_h1)
-
-    # Raw OHLC pattern detection only needs 22 preceding H1 rows for the
-    # break/retest lookback. Restricting this scan to the active lifecycle
-    # window preserves all eligible origins while avoiding a full-window walk.
-    pattern_x = x
-    feature_scan = feature_h1
-    if min_timestamp is not None and not x.empty:
-        cutoff = pd.Timestamp(min_timestamp)
-        cutoff_pos = int(
-            x["timestamp"].searchsorted(cutoff, side="left")
-        )
-        pattern_x = x.iloc[max(0, cutoff_pos - 22):]
-        if not feature_h1.empty:
-            # Retain enough pre-cutoff feature state for the 6-hour cooldown
-            # to produce the same recent survivors as the full causal scan.
-            feature_scan = feature_h1[
-                pd.to_datetime(feature_h1["timestamp"], utc=True, errors="raise")
-                >= (cutoff - pd.Timedelta(hours=6))
-            ]
-    raw_events = _detect_raw_patterns(pattern_x) if not pattern_x.empty else []
+    raw_events = _detect_raw_patterns(x) if not x.empty else []
     raw_by_ts = {}
     for ts, pat, d in raw_events:
         raw_by_ts.setdefault(ts, []).append((pat, d))
 
-    candidate_ts = sorted(set(raw_by_ts) | (set(feature_scan.timestamp) if not feature_scan.empty else set()))
+    candidate_ts = sorted(set(raw_by_ts) | (set(feature_h1.timestamp) if not feature_h1.empty else set()))
     if candidate_ts:
-        atr = _atr(pattern_x) if not pattern_x.empty else pd.Series(dtype=float)
+        atr = _atr(x) if not x.empty else pd.Series(dtype=float)
         level_context = _prepare_level_context(d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1)
-        atr_map = dict(zip(pattern_x.timestamp, atr)) if not pattern_x.empty else {}
-        feature_rows = (
-            feature_scan.set_index("timestamp", drop=False).sort_index()
-            if not feature_scan.empty else pd.DataFrame()
-        )
-        price_rows = pattern_x.set_index("timestamp", drop=False) if not pattern_x.empty else pd.DataFrame()
+        atr_map = dict(zip(x.timestamp, atr)) if not x.empty else {}
+        feat_map = {r.timestamp: r for r in feature_h1.itertuples(index=False)} if not feature_h1.empty else {}
         for ts in candidate_ts:
             raw_pats = list(raw_by_ts.get(ts, []))
-            feature_row = feature_rows.loc[ts] if ts in feature_rows.index else None
-            feature_pats = (
-                _feature_patterns(feature_row)
-                if feature_row is not None and _quality(feature_row)
-                else []
-            )
+            fr = feature_h1[feature_h1.timestamp == ts]
+            feature_pats = _feature_patterns(fr.iloc[0]) if (not fr.empty and _quality(fr.iloc[0])) else []
             # Prefer the upstream PA feature layer when it has an explicit named pattern.
             # Raw OHLC detection is the fallback, not a second independent source of duplicate signals.
             pats = feature_pats or raw_pats
             if not pats:
                 continue
-            row = price_rows.loc[ts] if ts in price_rows.index else None
+            row = x[x.timestamp == ts].iloc[0] if not x.empty and (x.timestamp == ts).any() else None
             if row is None:
                 continue
             levels = _levels_at(ts, d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1, prepared=level_context)
@@ -415,9 +388,6 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
                         "reference": f"M15:{r.timestamp.isoformat()}:{pat}:{i}", "level_type": "legacy_feature"
                     })
     rows = _cooldown_dedup(rows, bars=6)
-    if min_timestamp is not None and rows:
-        cutoff = pd.Timestamp(min_timestamp)
-        rows = [r for r in rows if pd.Timestamp(r["timestamp"]) >= cutoff]
     if not rows:
         return pd.DataFrame(columns=["timestamp", "timeframe", "direction", "event", "pattern", "reference", "level_type"])
     out = pd.DataFrame(rows).sort_values(["timestamp", "pattern", "direction"])

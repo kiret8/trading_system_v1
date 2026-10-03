@@ -330,9 +330,11 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
         )
         pattern_x = x.iloc[max(0, cutoff_pos - 22):]
         if not feature_h1.empty:
+            # Retain enough pre-cutoff feature state for the 6-hour cooldown
+            # to produce the same recent survivors as the full causal scan.
             feature_scan = feature_h1[
                 pd.to_datetime(feature_h1["timestamp"], utc=True, errors="raise")
-                >= cutoff
+                >= (cutoff - pd.Timedelta(hours=6))
             ]
     raw_events = _detect_raw_patterns(pattern_x) if not pattern_x.empty else []
     raw_by_ts = {}
@@ -349,9 +351,6 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
             if not feature_scan.empty else pd.DataFrame()
         )
         price_rows = pattern_x.set_index("timestamp", drop=False) if not pattern_x.empty else pd.DataFrame()
-        if min_timestamp is not None:
-            cutoff = pd.Timestamp(min_timestamp)
-            candidate_ts = [ts for ts in candidate_ts if pd.Timestamp(ts) >= cutoff]
         for ts in candidate_ts:
             raw_pats = list(raw_by_ts.get(ts, []))
             feature_row = feature_rows.loc[ts] if ts in feature_rows.index else None
@@ -416,6 +415,9 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
                         "reference": f"M15:{r.timestamp.isoformat()}:{pat}:{i}", "level_type": "legacy_feature"
                     })
     rows = _cooldown_dedup(rows, bars=6)
+    if min_timestamp is not None and rows:
+        cutoff = pd.Timestamp(min_timestamp)
+        rows = [r for r in rows if pd.Timestamp(r["timestamp"]) >= cutoff]
     if not rows:
         return pd.DataFrame(columns=["timestamp", "timeframe", "direction", "event", "pattern", "reference", "level_type"])
     out = pd.DataFrame(rows).sort_values(["timestamp", "pattern", "direction"])

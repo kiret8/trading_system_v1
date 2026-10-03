@@ -138,10 +138,12 @@ def detect_trendlines(
                     best_raw = None
                     for a in range(len(recent) - 1):
                         p1 = recent_xs[a]
+                        p1_i = int(p1)
                         y1 = recent_ys[a]
                         start = a
                         for b in range(a + 1, len(recent)):
                             p2 = recent_xs[b]
+                            p2_i = int(p2)
                             y2 = recent_ys[b]
                             if p2 <= p1:
                                 continue
@@ -161,7 +163,7 @@ def detect_trendlines(
                                 best_raw = raw
                     if best_raw is not None:
                         strength, p1, p2, slope, intercept, touches = best_raw
-                        active[kind] = Trendline(kind, timestamps[p1], timestamps[p2], float(slope), float(intercept), int(touches), float(strength))
+                        active[kind] = Trendline(kind, timestamps[p1_i], timestamps[p2_i], float(slope), float(intercept), int(touches), float(strength))
                     else:
                         active[kind] = None
 

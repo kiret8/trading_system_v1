@@ -130,20 +130,27 @@ def detect_trendlines(
                 del target[:-max_lookback_pivots]
             for kind, recent in (("support", recent_support), ("resistance", recent_resistance)):
                 if len(recent) >= 2:
-                    # Inline pair search avoids bar-by-bar quadratic work.
+                    # Keep the pair search bounded by the recent pivot count,
+                    # but avoid rebuilding NumPy arrays inside every pair.
+                    recent_xs = np.fromiter((p[0] for p in recent), dtype=float, count=len(recent))
+                    recent_ys = np.fromiter((p[2] for p in recent), dtype=float, count=len(recent))
+                    tolerances = np.maximum(np.abs(recent_ys) * tolerance_fraction, 1e-6)
                     best_raw = None
                     for a in range(len(recent) - 1):
+                        p1 = recent_xs[a]
+                        y1 = recent_ys[a]
+                        start = a
                         for b in range(a + 1, len(recent)):
-                            p1, _, y1, _ = recent[a]
-                            p2, _, y2, _ = recent[b]
+                            p2 = recent_xs[b]
+                            y2 = recent_ys[b]
                             if p2 <= p1:
                                 continue
-                            xs2 = np.asarray([p[0] for p in recent if p[0] >= p1], dtype=float)
-                            ys2 = np.asarray([p[2] for p in recent if p[0] >= p1], dtype=float)
                             slope = (y2 - y1) / (p2 - p1)
                             intercept = y1 - slope * p1
-                            tol = np.maximum(np.abs(ys2) * tolerance_fraction, 1e-6)
-                            touches = int(np.sum(np.abs(ys2 - (slope * xs2 + intercept)) <= tol))
+                            xs2 = recent_xs[start:]
+                            ys2 = recent_ys[start:]
+                            tol2 = tolerances[start:]
+                            touches = int(np.sum(np.abs(ys2 - (slope * xs2 + intercept)) <= tol2))
                             if touches < min_touches:
                                 continue
                             line_now = slope * i + intercept

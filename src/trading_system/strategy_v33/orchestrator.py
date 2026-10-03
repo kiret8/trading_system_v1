@@ -102,6 +102,8 @@ class StrategyOrchestratorV33:
         self.default_reward_r = default_reward_r
         self._bar_cache = {}
         self._signal_cache = {}
+        self._context_cache = {}
+        self._context_cache_frame_key = None
 
     def _bar_index(self, df):
         if df is None:
@@ -125,6 +127,13 @@ class StrategyOrchestratorV33:
     def _event_frame(df):
         if df is None or df.empty or "timestamp" not in df.columns:
             return pd.DataFrame()
+        if (
+            pd.api.types.is_datetime64tz_dtype(df["timestamp"].dtype)
+            and str(df["timestamp"].dt.tz) == "UTC"
+            and df["timestamp"].is_monotonic_increasing
+            and not df["timestamp"].duplicated().any()
+        ):
+            return df
         x = df.copy()
         x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
         return x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
@@ -164,6 +173,19 @@ class StrategyOrchestratorV33:
         return None, "no_m15_confirmation"
 
     def _context(self, *, ts, direction, d1, h4, h1, d1_feature=None, h4_feature=None, h1_feature=None):
+        frame_key = (
+            id(d1), id(h4), id(h1),
+            id(d1_feature), id(h4_feature), id(h1_feature),
+        )
+        if frame_key != self._context_cache_frame_key:
+            self._context_cache.clear()
+            self._context_cache_frame_key = frame_key
+
+        key = (pd.Timestamp(ts), str(direction))
+        cached = self._context_cache.get(key)
+        if cached is not None:
+            return cached
+
         snap = context_snapshot(
             ts,
             d1=d1,
@@ -173,11 +195,13 @@ class StrategyOrchestratorV33:
             h4_feature=h4_feature,
             h1_feature=h1_feature,
         )
-        return {
+        value = {
             "context": snap,
             "context_compatibility": context_compatibility(snap, direction),
             "context_roles": "D1=macro_context;H4=directional_bias;H1=setup_context",
         }
+        self._context_cache[key] = value
+        return value
 
     def _context_row(self, sid, strategy, direction, setup_tf, origin, d1, h4, h1, d1_feature, h4_feature, h1_feature, *, enabled=True, **extra):
         if not enabled:
@@ -429,6 +453,7 @@ class StrategyOrchestratorV33:
     def run(self, *, frames, features=None, fundamental_events=None, daily_context=None, smc_entry_model="fvg_origin", smc_stop_buffer_price=0.25, smc_min_tp1_r=1.0, smc_tp1_fraction=0.60, smc_tp2_fraction=0.25, smc_tp3_fraction=0.15):
         features=features or {}
         self._bar_cache.clear(); self._signal_cache.clear()
+        self._context_cache.clear(); self._context_cache_frame_key = None
         required={"D1","H4","H1","M15","M5"}
         if not required.issubset(frames):
             missing=sorted(required-set(frames)); raise ValueError(f"Missing required MTF frames: {missing}")

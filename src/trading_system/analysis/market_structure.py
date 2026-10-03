@@ -59,37 +59,43 @@ def detect_swings(df: pd.DataFrame, left_bars: int = 3, right_bars: int = 3) -> 
     if left_bars < 1 or right_bars < 1:
         raise ValueError("left_bars and right_bars must be >= 1")
     work = _prep(df)
+    n = len(work)
+    if n < left_bars + right_bars + 1:
+        return []
+
+    high = work["high"].astype(float).to_numpy()
+    low = work["low"].astype(float).to_numpy()
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    width = left_bars + right_bars + 1
+    hi_view = sliding_window_view(high, width)
+    lo_view = sliding_window_view(low, width)
+    hi_center = high[left_bars:n-right_bars]
+    lo_center = low[left_bars:n-right_bars]
+    hi_mask = (hi_center == hi_view.max(axis=1)) & (
+        (hi_view == hi_center[:, None]).sum(axis=1) == 1
+    )
+    lo_mask = (lo_center == lo_view.min(axis=1)) & (
+        (lo_view == lo_center[:, None]).sum(axis=1) == 1
+    )
+
+    timestamps = work["timestamp"].tolist()
+    strength = max(left_bars, right_bars)
     raw: list[tuple[int, pd.Timestamp, float, str, pd.Timestamp, int]] = []
-    for i in range(len(work)):
-        confirmed_at = work.at[i + right_bars, "timestamp"] if i + right_bars < len(work) else pd.NaT
-        if pd.isna(confirmed_at):
-            continue
-        if _is_pivot_high(work["high"], i, left_bars, right_bars):
-            strength = max(left_bars, right_bars)
-            raw.append((i, work.at[i, "timestamp"], float(work.at[i, "high"]), "high", confirmed_at, strength))
-        if _is_pivot_low(work["low"], i, left_bars, right_bars):
-            strength = max(left_bars, right_bars)
-            raw.append((i, work.at[i, "timestamp"], float(work.at[i, "low"]), "low", confirmed_at, strength))
+    for offset, is_pivot in enumerate(hi_mask):
+        if is_pivot:
+            i = left_bars + offset
+            raw.append(
+                (i, timestamps[i], float(high[i]), "high", timestamps[i + right_bars], strength)
+            )
+    for offset, is_pivot in enumerate(lo_mask):
+        if is_pivot:
+            i = left_bars + offset
+            raw.append(
+                (i, timestamps[i], float(low[i]), "low", timestamps[i + right_bars], strength)
+            )
 
     raw.sort(key=lambda x: (x[4], x[0], x[3]))
-    last_high: SwingPoint | None = None
-    last_low: SwingPoint | None = None
-    swings: list[SwingPoint] = []
-    for idx, ts, price, kind, confirmed_at, strength in raw:
-        classification = None
-        if kind == "high":
-            if last_high is not None:
-                classification = "HH" if price > last_high.price else "LH"
-            point = SwingPoint(idx, ts, price, kind, confirmed_at, classification, strength)
-            last_high = point
-        else:
-            if last_low is not None:
-                classification = "HL" if price > last_low.price else "LL"
-            point = SwingPoint(idx, ts, price, kind, confirmed_at, classification, strength)
-            last_low = point
-        swings.append(point)
-    return swings
-
 
 def _range_for_bar(high: float, low: float) -> float:
     return max(high - low, 0.0)
@@ -142,24 +148,31 @@ def _protected_levels(swings: list[SwingPoint], events: list[StructureEvent]) ->
     protected_high: float | None = None
     protected_low: float | None = None
     out: dict[pd.Timestamp, tuple[float | None, float | None]] = {}
-    by_ts = {s.timestamp: s for s in swings}
+
+    # swings is ordered by confirmation time. Keep the latest confirmed
+    # high/low incrementally instead of scanning the complete swing list for
+    # every structure event (which was quadratic on long windows).
+    highs = [s for s in swings if s.kind == "high"]
+    lows = [s for s in swings if s.kind == "low"]
+    hi_ptr = lo_ptr = 0
+    latest_high: SwingPoint | None = None
+    latest_low: SwingPoint | None = None
+
     for e in events:
-        source = by_ts[e.source_swing_timestamp]
-        if e.direction == "bullish":
-            protected_low = protected_low if protected_low is not None else source.price if source.kind == "low" else protected_low
-        else:
-            protected_high = protected_high if protected_high is not None else source.price if source.kind == "high" else protected_high
-        if e.direction == "bullish":
-            lows_before = [s for s in swings if s.kind == "low" and s.confirmed_at <= e.timestamp]
-            if lows_before:
-                protected_low = lows_before[-1].price
-        else:
-            highs_before = [s for s in swings if s.kind == "high" and s.confirmed_at <= e.timestamp]
-            if highs_before:
-                protected_high = highs_before[-1].price
+        while hi_ptr < len(highs) and highs[hi_ptr].confirmed_at <= e.timestamp:
+            latest_high = highs[hi_ptr]
+            hi_ptr += 1
+        while lo_ptr < len(lows) and lows[lo_ptr].confirmed_at <= e.timestamp:
+            latest_low = lows[lo_ptr]
+            lo_ptr += 1
+
+        if e.direction == "bullish" and latest_low is not None:
+            protected_low = latest_low.price
+        elif e.direction == "bearish" and latest_high is not None:
+            protected_high = latest_high.price
+
         out[e.timestamp] = (protected_high, protected_low)
     return out
-
 
 def swings_to_frame(swings: list[SwingPoint]) -> pd.DataFrame:
     return pd.DataFrame([

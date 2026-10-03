@@ -11,6 +11,15 @@ PATTERN_TOKENS = ("ENGULF", "REJECTION", "PINBAR", "OUTSIDE", "INSIDE_BREAK", "B
 def _frame(df):
     if df is None or df.empty or "timestamp" not in df.columns:
         return pd.DataFrame()
+    # Most callers already provide normalized, sorted UTC frames. Reuse them
+    # read-only instead of copying/sorting on every causal cycle.
+    if (
+        pd.api.types.is_datetime64tz_dtype(df["timestamp"].dtype)
+        and str(df["timestamp"].dt.tz) == "UTC"
+        and df["timestamp"].is_monotonic_increasing
+        and not df["timestamp"].duplicated().any()
+    ):
+        return df
     x = df.copy()
     x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
     return x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)

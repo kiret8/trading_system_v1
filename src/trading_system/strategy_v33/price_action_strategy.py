@@ -174,8 +174,21 @@ def _quality(row):
 def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
     """Collect causal nearby levels from higher timeframes and existing level engines."""
     levels: list[tuple[float, str]] = []
+
+    def causal_frame(frame):
+        if frame is None or frame.empty or "timestamp" not in frame.columns:
+            return pd.DataFrame()
+        if (
+            pd.api.types.is_datetime64tz_dtype(frame["timestamp"].dtype)
+            and str(frame["timestamp"].dt.tz) == "UTC"
+            and frame["timestamp"].is_monotonic_increasing
+            and not frame["timestamp"].duplicated().any()
+        ):
+            return frame
+        return _frame(frame)
+
     for tf, frame, lb in (("D1", d1, 20), ("H4", h4, 30), ("H1", h1, 50)):
-        x = _frame(frame)
+        x = causal_frame(frame)
         if x.empty:
             continue
         pos = int(x["timestamp"].searchsorted(pd.Timestamp(ts), side="right"))
@@ -184,10 +197,14 @@ def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
         hist = x.iloc[max(0, pos-lb):pos]
         if hist.empty:
             continue
-        levels.extend([(float(hist.high.max()), f"{tf}_swing_high"), (float(hist.low.min()), f"{tf}_swing_low")])
+        levels.extend([
+            (float(hist.high.max()), f"{tf}_swing_high"),
+            (float(hist.low.min()), f"{tf}_swing_low"),
+        ])
+
     if trend_h1 is not None and not trend_h1.empty:
-        t = _frame(trend_h1)
-        pos = int(t.timestamp.searchsorted(pd.Timestamp(ts), side="right"))
+        t = causal_frame(trend_h1)
+        pos = int(t["timestamp"].searchsorted(pd.Timestamp(ts), side="right"))
         if pos > 0:
             row = t.iloc[pos-1]
             try:
@@ -196,18 +213,35 @@ def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
                     levels.append((lv, f"H1_trendline_{str(row.trendline_kind).lower()}"))
             except Exception:
                 pass
+
     if zones_h1 is not None and not zones_h1.empty:
-        z = zones_h1.copy()
+        z = zones_h1
         if "timestamp" in z.columns:
-            z["timestamp"] = pd.to_datetime(z["timestamp"], utc=True, errors="raise")
+            if not (
+                pd.api.types.is_datetime64tz_dtype(z["timestamp"].dtype)
+                and str(z["timestamp"].dt.tz) == "UTC"
+                and z["timestamp"].is_monotonic_increasing
+            ):
+                z = z.copy()
+                z["timestamp"] = pd.to_datetime(z["timestamp"], utc=True, errors="raise")
             z = z[z["timestamp"] <= pd.Timestamp(ts)]
         elif "created_at" in z.columns:
-            # Supply/demand lifecycle annotation may contain future first/last
-            # touches, but the zone itself only becomes knowable at created_at.
-            z["created_at"] = pd.to_datetime(z["created_at"], utc=True, errors="raise")
+            if not (
+                pd.api.types.is_datetime64tz_dtype(z["created_at"].dtype)
+                and str(z["created_at"].dt.tz) == "UTC"
+                and z["created_at"].is_monotonic_increasing
+            ):
+                z = z.copy()
+                z["created_at"] = pd.to_datetime(z["created_at"], utc=True, errors="raise")
             z = z[z["created_at"] <= pd.Timestamp(ts)]
         elif "origin_timestamp" in z.columns:
-            z["origin_timestamp"] = pd.to_datetime(z["origin_timestamp"], utc=True, errors="raise")
+            if not (
+                pd.api.types.is_datetime64tz_dtype(z["origin_timestamp"].dtype)
+                and str(z["origin_timestamp"].dt.tz) == "UTC"
+                and z["origin_timestamp"].is_monotonic_increasing
+            ):
+                z = z.copy()
+                z["origin_timestamp"] = pd.to_datetime(z["origin_timestamp"], utc=True, errors="raise")
             z = z[z["origin_timestamp"] <= pd.Timestamp(ts)]
         for _, r in z.tail(10).iterrows():
             try:
@@ -216,7 +250,6 @@ def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
             except Exception:
                 continue
     return levels
-
 
 def _near_key_level(row: pd.Series, *, levels: list[tuple[float, str]], atr_value: float | None, direction: str) -> tuple[bool, str]:
     try:

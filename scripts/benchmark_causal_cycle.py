@@ -17,6 +17,19 @@ def _load_module():
     return module
 
 
+def _find_allowed_run(module, labels, news, run_length: int = 36):
+    for start in range(0, len(labels) - run_length + 1):
+        run = labels[start:start + run_length]
+        if all(
+            module.setup_reading_allowed(
+                pd.Timestamp(label) + pd.Timedelta(minutes=5), news
+            )[0]
+            for label in run
+        ):
+            return run
+    raise SystemExit(f"Unable to find {run_length} consecutive unblocked M5 cycles.")
+
+
 def main() -> None:
     module = _load_module()
     input_dir = Path("data/processed/live_mt5_reference_period")
@@ -32,51 +45,52 @@ def main() -> None:
         & (frames["M5"]["timestamp"] < end),
         "timestamp",
     ].tolist()
-    if len(labels) < 8:
+    if len(labels) < 36:
         raise SystemExit("Not enough M5 cycles for benchmark.")
 
-    positions = [int(round(i * (len(labels) - 1) / 7)) for i in range(8)]
-    samples = [labels[i] for i in positions]
+    samples = _find_allowed_run(module, labels, news, run_length=36)
+    cache = module.CausalCycleCache()
+    orchestrator = module.StrategyOrchestratorV33(
+        risk_fraction=0.005,
+        default_reward_r=2.0,
+    )
 
     times = []
     plans_total = 0
-    blocked = 0
     for idx, label in enumerate(samples, start=1):
         observation_time = pd.Timestamp(label) + pd.Timedelta(minutes=5)
-        allowed, _ = module.setup_reading_allowed(observation_time, news)
-        if not allowed:
-            blocked += 1
-            print(f"SAMPLE {idx}/8 label={label} BLOCKED")
-            continue
-
         t0 = perf_counter()
         plans = module._production_plans_at_cycle(
             frames,
             observation_time,
             risk_fraction=0.005,
+            cache=cache,
+            orchestrator=orchestrator,
         )
         elapsed = perf_counter() - t0
         times.append(elapsed)
         plans_total += len(plans)
         print(
-            f"SAMPLE {idx}/8 label={label} "
+            f"CYCLE {idx:02d}/36 label={label} "
             f"elapsed_s={elapsed:.3f} plans={len(plans)}"
         )
 
-    if not times:
-        raise SystemExit("All benchmark samples were blocked.")
-    avg = sum(times) / len(times)
-    median = sorted(times)[len(times) // 2]
-    print(f"BENCHMARK_SAMPLES={len(times)}")
-    print(f"BENCHMARK_AVG_S={avg:.3f}")
-    print(f"BENCHMARK_MEDIAN_S={median:.3f}")
-    print(f"BENCHMARK_MIN_S={min(times):.3f}")
-    print(f"BENCHMARK_MAX_S={max(times):.3f}")
+    warm = times[1:]
+    warm_avg = sum(warm) / len(warm)
+    warm_median = sorted(warm)[len(warm) // 2]
+
+    print(f"BENCHMARK_CYCLES={len(times)}")
+    print(f"BENCHMARK_COLD_S={times[0]:.3f}")
+    print(f"BENCHMARK_WARM_AVG_S={warm_avg:.3f}")
+    print(f"BENCHMARK_WARM_MEDIAN_S={warm_median:.3f}")
+    print(f"BENCHMARK_WARM_MIN_S={min(warm):.3f}")
+    print(f"BENCHMARK_WARM_MAX_S={max(warm):.3f}")
     print(f"BENCHMARK_PLANS_TOTAL={plans_total}")
-    print(f"BENCHMARK_BLOCKED={blocked}")
+    print(f"BENCHMARK_START={samples[0]}")
+    print(f"BENCHMARK_END={samples[-1]}")
     print(
-        "ESTIMATED_HOURS_AT_AVG="
-        f"{avg * len(labels) / 3600.0:.2f}"
+        "ESTIMATED_HOURS_AT_WARM_AVG="
+        f"{warm_avg * len(labels) / 3600.0:.2f}"
     )
 
 

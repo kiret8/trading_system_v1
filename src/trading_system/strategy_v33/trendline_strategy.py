@@ -64,7 +64,7 @@ def touches(row):
     return _num(row, ("touch_count", "touches", "n_touches", "num_touches", "confirmed_touches"))
 
 
-def _geometric_breaks(trend_df: pd.DataFrame, base_df: pd.DataFrame, tf: str) -> list[dict]:
+def _geometric_breaks(trend_df: pd.DataFrame, base_df: pd.DataFrame, tf: str, *, min_timestamp=None) -> list[dict]:
     t = _event_frame(trend_df)
     b = prep(base_df) if base_df is not None and not base_df.empty else pd.DataFrame()
     if t.empty or b.empty or "line_value" not in t.columns or "trendline_kind" not in t.columns:
@@ -82,7 +82,15 @@ def _geometric_breaks(trend_df: pd.DataFrame, base_df: pd.DataFrame, tf: str) ->
         ts = g.timestamp.to_numpy()
         if len(g) < 2:
             continue
-        for i in range(1, len(g)):
+        start_i = 1
+        if min_timestamp is not None:
+            cutoff = pd.Timestamp(min_timestamp)
+            g_ts = pd.to_datetime(g["timestamp"], utc=True, errors="raise")
+            start_i = max(
+                1,
+                int(g_ts.searchsorted(cutoff, side="left")),
+            )
+        for i in range(start_i, len(g)):
             if not np.isfinite(c[i-1]) or not np.isfinite(c[i]) or not np.isfinite(lv[i-1]) or not np.isfinite(lv[i]):
                 continue
             touch = _num(g.iloc[i], ("touches", "touch_count", "n_touches"))
@@ -109,7 +117,7 @@ def _geometric_breaks(trend_df: pd.DataFrame, base_df: pd.DataFrame, tf: str) ->
     return rows
 
 
-def build_trendline_origins(trend_h1=None, trend_m15=None, *, base_h1=None, base_m15=None):
+def build_trendline_origins(trend_h1=None, trend_m15=None, *, base_h1=None, base_m15=None, min_timestamp=None):
     rows: list[dict] = []
     for tf, df, base in (("H1", trend_h1, base_h1), ("M15", trend_m15, base_m15)):
         x = _event_frame(df)
@@ -117,6 +125,8 @@ def build_trendline_origins(trend_h1=None, trend_m15=None, *, base_h1=None, base
             continue
         # First consume explicit events if the upstream layer ever provides them.
         for idx, r in x.iterrows():
+            if min_timestamp is not None and pd.Timestamp(r.timestamp) < pd.Timestamp(min_timestamp):
+                continue
             if not is_break(r):
                 continue
             t = touches(r)
@@ -137,7 +147,7 @@ def build_trendline_origins(trend_h1=None, trend_m15=None, *, base_h1=None, base
                 "break_source": "explicit_event",
             })
         # V16 files have no event column: reconstruct the break causally from line geometry + OHLC.
-        rows.extend(_geometric_breaks(x, base, tf))
+        rows.extend(_geometric_breaks(x, base, tf, min_timestamp=min_timestamp))
     if not rows:
         return pd.DataFrame(columns=["timestamp", "timeframe", "direction", "event", "reference", "touches", "trendline_kind", "line_value", "break_source"])
     out = pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)

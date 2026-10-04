@@ -315,12 +315,18 @@ def _recent_production_origins(
         return origins
 
     target = pd.Timestamp(latest_m5).value
-    m5_ts = m5_frame["timestamp"].array.asi8
+    # Timestamp.value is always nanoseconds, while parquet/pandas 3 frames may
+    # carry ms/us resolution. Normalize before comparing raw integers.
+    m5_ts = m5_frame["timestamp"].astype("datetime64[ns, UTC]").array.asi8
     latest_pos = int(pd.Series(m5_ts).searchsorted(target, side="right") - 1)
     if latest_pos < 0:
         return origins.iloc[0:0].copy()
 
-    origin_ts = pd.to_datetime(origins["timestamp"], utc=True, errors="raise").array.asi8
+    origin_ts = (
+        pd.to_datetime(origins["timestamp"], utc=True, errors="raise")
+        .astype("datetime64[ns, UTC]")
+        .array.asi8
+    )
     origin_pos = pd.Series(m5_ts).searchsorted(origin_ts, side="right") - 1
     keep = (origin_pos >= 0) & ((latest_pos - origin_pos) <= int(max_m5_age))
     return origins.loc[keep].reset_index(drop=True)

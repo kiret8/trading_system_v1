@@ -267,7 +267,7 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
         # Rolling lookup reproduces the historical last-lb-rows semantics
         # without slicing a DataFrame for every candidate timestamp.
         context["frames"][tf] = {
-            "ts": x["timestamp"].array.asi8,
+            "ts": x["timestamp"].astype("datetime64[ns, UTC]").array.asi8,
             "high_max": x["high"].astype(float).rolling(lb, min_periods=1).max().to_numpy(),
             "low_min": x["low"].astype(float).rolling(lb, min_periods=1).min().to_numpy(),
         }
@@ -276,7 +276,7 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
         t = _frame(trend_h1)
         if not t.empty:
             context["trend"] = {
-                "ts": t["timestamp"].array.asi8,
+                "ts": t["timestamp"].astype("datetime64[ns, UTC]").array.asi8,
                 "levels": _trend_row_levels(t),
             }
 
@@ -292,7 +292,7 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
             if not z[time_col].is_monotonic_increasing:
                 z = z.sort_values(time_col)
             context["zones"] = {
-                "ts": z[time_col].array.asi8,
+                "ts": z[time_col].astype("datetime64[ns, UTC]").array.asi8,
                 "levels": _zone_row_levels(z),
             }
 

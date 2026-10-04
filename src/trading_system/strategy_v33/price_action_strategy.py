@@ -216,6 +216,46 @@ def _quality(row):
     return True
 
 
+def _column_values(frame, name):
+    return frame[name].tolist() if name in frame.columns else None
+
+
+def _trend_row_levels(t):
+    """Per-row trendline level, or None when the row yields no level."""
+    line_values = _column_values(t, "line_value")
+    touches = _column_values(t, "touches")
+    kinds = _column_values(t, "trendline_kind")
+    out = []
+    for i in range(len(t)):
+        try:
+            lv = float(line_values[i])
+            if int(float(touches[i])) >= 3:
+                out.append((lv, f"H1_trendline_{str(kinds[i]).lower()}"))
+                continue
+        except Exception:
+            pass
+        out.append(None)
+    return out
+
+
+def _zone_row_levels(z):
+    """Per-row [proximal, distal] levels, keeping partial rows like the original loop."""
+    proximal = _column_values(z, "proximal")
+    distal = _column_values(z, "distal")
+    zone_types = _column_values(z, "zone_type")
+    out = []
+    for i in range(len(z)):
+        row_levels = []
+        try:
+            zone_type = zone_types[i] if zone_types is not None else ""
+            row_levels.append((float(proximal[i]), f"H1_zone_{str(zone_type).lower()}"))
+            row_levels.append((float(distal[i]), f"H1_zone_{str(zone_type).lower()}"))
+        except Exception:
+            pass
+        out.append(row_levels)
+    return out
+
+
 def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
     """Precompute causal level lookups once for a batch of PA origins."""
     context = {"frames": {}, "trend": None, "zones": None}
@@ -237,7 +277,7 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
         if not t.empty:
             context["trend"] = {
                 "ts": t["timestamp"].array.asi8,
-                "frame": t,
+                "levels": _trend_row_levels(t),
             }
 
     if zones_h1 is not None and not zones_h1.empty:
@@ -253,8 +293,7 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
                 z = z.sort_values(time_col)
             context["zones"] = {
                 "ts": z[time_col].array.asi8,
-                "frame": z,
-                "time_col": time_col,
+                "levels": _zone_row_levels(z),
             }
 
     return context
@@ -289,25 +328,16 @@ def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None, p
     if trend is not None:
         pos = int(np.searchsorted(trend["ts"], target_ns, side="right"))
         if pos > 0:
-            row = trend["frame"].iloc[pos - 1]
-            try:
-                lv = float(row.line_value)
-                if int(float(row.touches)) >= 3:
-                    levels.append((lv, f"H1_trendline_{str(row.trendline_kind).lower()}"))
-            except Exception:
-                pass
+            level = trend["levels"][pos - 1]
+            if level is not None:
+                levels.append(level)
 
     zones = prepared.get("zones")
     if zones is not None:
         pos = int(np.searchsorted(zones["ts"], target_ns, side="right"))
         if pos > 0:
-            z = zones["frame"]
-            for _, r in z.iloc[max(0, pos - 10):pos].iterrows():
-                try:
-                    levels.append((float(r["proximal"]), f"H1_zone_{str(r.get('zone_type','')).lower()}"))
-                    levels.append((float(r["distal"]), f"H1_zone_{str(r.get('zone_type','')).lower()}"))
-                except Exception:
-                    continue
+            for row_levels in zones["levels"][max(0, pos - 10):pos]:
+                levels.extend(row_levels)
 
     return levels
 

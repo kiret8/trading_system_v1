@@ -307,3 +307,127 @@ def test_news_t3_force_close_closes_any_position_still_open_at_cutoff() -> None:
     assert set(forced["setup_id"].astype(str)) == {"p1", "p2"}
     assert all(pd.Timestamp(x) == pd.Timestamp("2026-01-05T20:57:00Z") for x in forced["exit_time"])
     assert result["trades_opened"] == 2
+
+
+@pytest.mark.parametrize(
+    ("stop", "expected_risk_fraction"),
+    [
+        (90.0, 0.01),   # 1% already buys the 0.01-lot minimum.
+        (89.0, 0.015),  # 1% is too small; 1.5% is the first valid tier.
+        (82.0, 0.02),   # 1% and 1.5% are too small; 2% is the first valid tier.
+    ],
+)
+def test_small_account_risk_ladder_uses_lowest_valid_tier(stop, expected_risk_fraction) -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    entry = 100.0
+    plans = pd.DataFrame([_plan(
+        f"risk-ladder-{expected_risk_fraction}",
+        entry_time,
+        entry=entry,
+        stop=stop,
+        target=200.0,
+    )])
+    bars = _bars(
+        [entry_time, "2026-01-05T01:01:00Z"],
+        opens=[entry, entry],
+        highs=[entry, 200.5],
+        lows=[entry, entry],
+        closes=[entry, 200.0],
+        spreads=[0.0, 0.0],
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans,
+        m1=bars,
+        config=PortfolioBacktestConfig(
+            initial_capital=1_000,
+            risk_fraction=0.01,
+            max_total_open_risk=0.04,
+            commission_rate_override=0.0,
+            entry_slippage_price=0.0,
+        ),
+    )
+
+    closed = log[log["status"] == "closed"]
+    assert len(closed) == 1
+    row = closed.iloc[0]
+    assert row["risk_fraction"] == pytest.approx(expected_risk_fraction)
+    assert row["volume_lots"] == pytest.approx(0.01)
+    assert row["risk_amount"] == pytest.approx(1_000 * expected_risk_fraction)
+    assert result["trades_opened"] == 1
+
+
+def test_small_account_risk_ladder_does_not_bypass_max_open_risk() -> None:
+    plans = pd.DataFrame([
+        _plan("risk-a", "2026-01-05T01:00:00Z", entry=100.0, stop=89.0, target=200.0),
+        _plan("risk-b", "2026-01-05T01:01:00Z", entry=100.0, stop=89.0, target=200.0),
+        _plan("risk-c", "2026-01-05T01:02:00Z", entry=100.0, stop=89.0, target=200.0),
+    ])
+    bars = _bars(
+        [
+            "2026-01-05T01:00:00Z",
+            "2026-01-05T01:01:00Z",
+            "2026-01-05T01:02:00Z",
+            "2026-01-05T01:03:00Z",
+        ],
+        opens=[100.0] * 4,
+        highs=[100.0] * 4,
+        lows=[100.0] * 4,
+        closes=[100.0] * 4,
+        spreads=[0.0] * 4,
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans,
+        m1=bars,
+        config=PortfolioBacktestConfig(
+            initial_capital=1_000,
+            risk_fraction=0.01,
+            max_total_open_risk=0.04,
+            commission_rate_override=0.0,
+            entry_slippage_price=0.0,
+        ),
+    )
+
+    opened = log[log["status"] == "open_at_end"]
+    skipped = log[log["status"] == "skipped_max_total_open_risk"]
+    assert len(opened) == 2
+    assert set(opened["risk_fraction"].astype(float)) == {pytest.approx(0.015), pytest.approx(0.015)}
+    assert len(skipped) == 1
+    assert result["trades_opened"] == 2
+    assert result["trades_skipped_max_total_open_risk"] == 1
+
+
+def test_risk_ladder_is_not_activated_for_non_1_percent_base_risk() -> None:
+    plans = pd.DataFrame([_plan(
+        "no-small-account-fallback",
+        "2026-01-05T01:00:00Z",
+        entry=100.0,
+        stop=89.0,
+        target=200.0,
+    )])
+    bars = _bars(
+        ["2026-01-05T01:00:00Z", "2026-01-05T01:01:00Z"],
+        opens=[100.0, 100.0],
+        highs=[100.0, 100.0],
+        lows=[100.0, 100.0],
+        closes=[100.0, 100.0],
+        spreads=[0.0, 0.0],
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans,
+        m1=bars,
+        config=PortfolioBacktestConfig(
+            initial_capital=1_000,
+            risk_fraction=0.005,
+            max_total_open_risk=0.04,
+            commission_rate_override=0.0,
+            entry_slippage_price=0.0,
+        ),
+    )
+
+    skipped = log[log["status"] == "skipped_volume_below_min"]
+    assert len(skipped) == 1
+    assert result["trades_opened"] == 0
+    assert result["trades_skipped"] == 1

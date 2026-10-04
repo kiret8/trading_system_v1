@@ -168,6 +168,16 @@ def _volume_for_risk(
     return round(stepped, 8)
 
 
+def _risk_fraction_candidates(cfg: PortfolioBacktestConfig) -> tuple[float, ...]:
+    base = float(cfg.risk_fraction)
+    # The small-account fallback is intentionally only for the final account
+    # model's 1% base risk. It never raises risk when 1% already supports the
+    # broker minimum 0.01-lot volume.
+    if math.isclose(base, 0.01, rel_tol=0.0, abs_tol=1e-12):
+        return (0.01, 0.015, 0.02)
+    return (base,)
+
+
 def _commission(notional: float, rate: float) -> float:
     return max(0.0, float(notional) * float(rate))
 
@@ -453,7 +463,6 @@ def simulate_portfolio_backtest(
                         continue
 
                     equity_before = _mark_equity(balance, active, float(bar.open), now)
-                    risk_amount = equity_before * cfg.risk_fraction
 
                     strategy_entry = float(raw["entry_price"])
                     slippage = float(cfg.entry_slippage_price)
@@ -464,30 +473,74 @@ def simulate_portfolio_backtest(
                     )
                     stop = float(raw["stop_price"])
                     risk_distance = abs(entry - stop)
-                    volume = _volume_for_risk(
-                        risk_amount,
-                        risk_distance,
-                        contract_size=cfg.contract_size,
-                        volume_step=cfg.volume_step,
-                        volume_min=cfg.volume_min,
-                    )
-                    if volume <= 0:
-                        skipped.add(setup_id)
-                        trade_rows.append(
-                            {
-                                "setup_id": setup_id,
-                                "strategy": str(raw.get("strategy", "")),
-                                "direction": str(raw["direction"]),
-                                "entry_time": now,
-                                "exit_time": pd.NaT,
-                                "risk_amount": risk_amount,
-                                "volume_lots": 0.0,
-                                "gross_pnl": 0.0,
-                                "costs": 0.0,
-                                "pnl": 0.0,
-                                "status": "skipped_volume_below_min",
-                            }
+
+                    selected_risk_fraction: float | None = None
+                    risk_amount = 0.0
+                    volume = 0.0
+                    fallback_blocked_by_open_risk = False
+
+                    for candidate_risk_fraction in _risk_fraction_candidates(cfg):
+                        if (
+                            open_risk + candidate_risk_fraction
+                            > cfg.max_total_open_risk + 1e-12
+                        ):
+                            fallback_blocked_by_open_risk = True
+                            break
+
+                        candidate_risk_amount = (
+                            equity_before * candidate_risk_fraction
                         )
+                        candidate_volume = _volume_for_risk(
+                            candidate_risk_amount,
+                            risk_distance,
+                            contract_size=cfg.contract_size,
+                            volume_step=cfg.volume_step,
+                            volume_min=cfg.volume_min,
+                        )
+
+                        if candidate_volume >= cfg.volume_min - 1e-12:
+                            selected_risk_fraction = candidate_risk_fraction
+                            risk_amount = candidate_risk_amount
+                            volume = candidate_volume
+                            break
+
+                    if selected_risk_fraction is None:
+                        if fallback_blocked_by_open_risk:
+                            skipped.add(setup_id)
+                            trade_rows.append(
+                                {
+                                    "setup_id": setup_id,
+                                    "strategy": str(raw.get("strategy", "")),
+                                    "direction": str(raw["direction"]),
+                                    "entry_time": now,
+                                    "exit_time": pd.NaT,
+                                    "risk_amount": 0.0,
+                                    "risk_fraction": 0.0,
+                                    "volume_lots": 0.0,
+                                    "gross_pnl": 0.0,
+                                    "costs": 0.0,
+                                    "pnl": 0.0,
+                                    "status": "skipped_max_total_open_risk",
+                                }
+                            )
+                        else:
+                            skipped.add(setup_id)
+                            trade_rows.append(
+                                {
+                                    "setup_id": setup_id,
+                                    "strategy": str(raw.get("strategy", "")),
+                                    "direction": str(raw["direction"]),
+                                    "entry_time": now,
+                                    "exit_time": pd.NaT,
+                                    "risk_amount": risk_amount,
+                                    "risk_fraction": 0.0,
+                                    "volume_lots": 0.0,
+                                    "gross_pnl": 0.0,
+                                    "costs": 0.0,
+                                    "pnl": 0.0,
+                                    "status": "skipped_volume_below_min",
+                                }
+                            )
                         continue
 
                     spread = float(getattr(bar, "spread", 0.0) or 0.0)
@@ -515,7 +568,7 @@ def simulate_portfolio_backtest(
                         current_stop=None if rollover else stop,
                         risk_distance=risk_distance,
                         risk_amount=risk_amount,
-                        risk_fraction=cfg.risk_fraction,
+                        risk_fraction=float(selected_risk_fraction),
                         volume_lots=volume,
                         entry_spread_points=spread,
                         remaining_fraction=1.0,
@@ -683,6 +736,7 @@ def _trade_record(
         "entry_price": pos.entry_price,
         "exit_price": exit_price,
         "risk_amount": pos.risk_amount,
+        "risk_fraction": pos.risk_fraction,
         "volume_lots": pos.volume_lots,
         "gross_pnl": pos.realized_gross_pnl,
         "costs": pos.realized_costs,

@@ -4,6 +4,7 @@ from trading_system.analysis.smc import (
     _prep,
     detect_fair_value_gaps,
     detect_displacement,
+    detect_liquidity_sweeps,
     detect_order_block_candidates,
 )
 from trading_system.analysis.price_action import prepare
@@ -30,6 +31,36 @@ def _reference_order_blocks(df, displacement_events):
                 event.timestamp, "ORDER_BLOCK_CANDIDATE", event.direction,
                 (low + high) / 2.0, prev.timestamp, event.strength,
             ))
+    return events
+
+
+def _reference_liquidity_sweeps(df, swings):
+    work = _prep(df)
+    if swings.empty:
+        return []
+    ordered = swings.copy()
+    ordered["timestamp"] = pd.to_datetime(ordered["timestamp"], utc=True, errors="raise")
+    ordered["confirmed_at"] = pd.to_datetime(ordered["confirmed_at"], utc=True, errors="raise")
+    ordered = ordered.sort_values("confirmed_at")
+    highs = ordered[ordered.kind == "high"].to_dict("records")
+    lows = ordered[ordered.kind == "low"].to_dict("records")
+    hi_ptr = lo_ptr = 0
+    active_high = active_low = None
+    events = []
+    for _, row in work.iterrows():
+        ts = row.timestamp
+        while hi_ptr < len(highs) and highs[hi_ptr]["confirmed_at"] <= ts:
+            active_high = highs[hi_ptr]
+            hi_ptr += 1
+        while lo_ptr < len(lows) and lows[lo_ptr]["confirmed_at"] <= ts:
+            active_low = lows[lo_ptr]
+            lo_ptr += 1
+        if active_high and active_high["timestamp"] < ts and float(row.high) > float(active_high["price"]) and float(row.close) < float(active_high["price"]):
+            events.append(SMCEvent(ts, "LIQUIDITY_SWEEP", "bearish", float(active_high["price"]), active_high["timestamp"], "strong"))
+            active_high = None
+        if active_low and active_low["timestamp"] < ts and float(row.low) < float(active_low["price"]) and float(row.close) > float(active_low["price"]):
+            events.append(SMCEvent(ts, "LIQUIDITY_SWEEP", "bullish", float(active_low["price"]), active_low["timestamp"], "strong"))
+            active_low = None
     return events
 
 
@@ -79,6 +110,26 @@ def test_order_block_lookup_matches_reference_with_normalized_input():
     ]
 
     assert detect_order_block_candidates(df, displacement) == _reference_order_blocks(df, displacement)
+
+
+def test_liquidity_sweeps_match_reference_at_confirmation_boundaries():
+    ts = pd.date_range("2025-01-01", periods=5, freq="min", tz="UTC")
+    df = pd.DataFrame({
+        "timestamp": ts,
+        "open": [100, 100, 100, 100, 100],
+        "high": [104, 106, 107, 108, 103],
+        "low": [96, 94, 93, 90, 97],
+        "close": [101, 100, 106, 100, 101],
+    })
+    swings = pd.DataFrame([
+        {"timestamp": ts[1], "price": 106.0, "kind": "high", "confirmed_at": ts[2]},
+        {"timestamp": ts[0], "price": 95.0, "kind": "low", "confirmed_at": ts[1]},
+        {"timestamp": ts[0], "price": 105.0, "kind": "high", "confirmed_at": ts[1]},
+        {"timestamp": ts[1], "price": 94.0, "kind": "low", "confirmed_at": ts[2]},
+    ])
+
+    assert detect_liquidity_sweeps(df, swings) == _reference_liquidity_sweeps(df, swings)
+    assert detect_liquidity_sweeps(df, pd.DataFrame()) == _reference_liquidity_sweeps(df, pd.DataFrame())
 
 
 def test_price_action_features_present_and_causal():

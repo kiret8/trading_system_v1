@@ -156,8 +156,11 @@ def detect_liquidity_sweeps(df: pd.DataFrame, swings: pd.DataFrame) -> list[SMCE
     active_high: dict | None = None
     active_low: dict | None = None
     events: list[SMCEvent] = []
-    for _, row in work.iterrows():
-        ts = row.timestamp
+    timestamps = work["timestamp"].array
+    highs_by_bar = work["high"].to_numpy()
+    lows_by_bar = work["low"].to_numpy()
+    closes = work["close"].to_numpy()
+    for i, ts in enumerate(timestamps):
         while hi_ptr < len(highs) and highs[hi_ptr]["confirmed_at"] <= ts:
             active_high = highs[hi_ptr]
             hi_ptr += 1
@@ -165,11 +168,21 @@ def detect_liquidity_sweeps(df: pd.DataFrame, swings: pd.DataFrame) -> list[SMCE
             active_low = lows[lo_ptr]
             lo_ptr += 1
         # Bearish sweep: price trades above a confirmed high and closes back below it.
-        if active_high and active_high["timestamp"] < ts and float(row.high) > float(active_high["price"]) and float(row.close) < float(active_high["price"]):
+        if (
+            active_high
+            and active_high["timestamp"] < ts
+            and float(highs_by_bar[i]) > float(active_high["price"])
+            and float(closes[i]) < float(active_high["price"])
+        ):
             events.append(SMCEvent(ts, "LIQUIDITY_SWEEP", "bearish", float(active_high["price"]), active_high["timestamp"], "strong"))
             active_high = None
         # Bullish sweep: price trades below a confirmed low and closes back above it.
-        if active_low and active_low["timestamp"] < ts and float(row.low) < float(active_low["price"]) and float(row.close) > float(active_low["price"]):
+        if (
+            active_low
+            and active_low["timestamp"] < ts
+            and float(lows_by_bar[i]) < float(active_low["price"])
+            and float(closes[i]) > float(active_low["price"])
+        ):
             events.append(SMCEvent(ts, "LIQUIDITY_SWEEP", "bullish", float(active_low["price"]), active_low["timestamp"], "strong"))
             active_low = None
     return events

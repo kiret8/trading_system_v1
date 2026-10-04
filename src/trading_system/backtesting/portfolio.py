@@ -15,6 +15,22 @@ from trading_system.fundamental.replay import (
 )
 
 
+def standard_account_spread_points(timestamps: pd.Series) -> pd.Series:
+    """Map each UTC M1 timestamp deterministically to 12, 13, or 14 points.
+
+    The UTC minute number modulo three selects the point spread. This avoids
+    random state and Python's process-randomized hash while leaving source bars
+    and their recorded historical spread values untouched.
+    """
+    utc_timestamps = pd.to_datetime(timestamps, utc=True, errors="raise")
+    if utc_timestamps.isna().any():
+        raise ValueError("M1 timestamps must not contain NaT")
+    utc_ns = utc_timestamps.astype("datetime64[ns, UTC]").array.asi8
+    minute_numbers = utc_ns // 60_000_000_000
+    spread_points = 12 + minute_numbers % 3
+    return pd.Series(spread_points, index=timestamps.index, dtype="int8")
+
+
 @dataclass(frozen=True)
 class PortfolioBacktestConfig:
     initial_capital: float = 100_000.0

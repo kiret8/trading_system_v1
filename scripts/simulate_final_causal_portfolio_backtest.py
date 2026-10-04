@@ -10,6 +10,7 @@ import pandas as pd
 from trading_system.backtesting.portfolio import (
     PortfolioBacktestConfig,
     simulate_portfolio_backtest,
+    standard_account_spread_points,
 )
 from trading_system.fundamental.replay import (
     prepare_daily_context,
@@ -524,6 +525,15 @@ def main() -> None:
         help="Override the historical commission schedule; use 0 for no commission.",
     )
     parser.add_argument(
+        "--spread-model",
+        choices=("historical", "standard-12-14"),
+        default="historical",
+        help=(
+            "M1 spread model: preserve recorded MT5 points, or deterministically "
+            "map UTC minute timestamps to 12, 13, or 14 points."
+        ),
+    )
+    parser.add_argument(
         "--entry-slippage",
         type=float,
         default=0.02,
@@ -698,10 +708,31 @@ def main() -> None:
         entry_slippage_price=float(args.entry_slippage),
     )
 
+    portfolio_m1 = frames["M1"]
+    spread_summary = {
+        "spread_model": args.spread_model,
+    }
+    if args.spread_model == "standard-12-14":
+        portfolio_m1 = portfolio_m1.copy()
+        portfolio_m1["spread"] = standard_account_spread_points(
+            portfolio_m1["timestamp"]
+        )
+        spread_counts = portfolio_m1["spread"].value_counts().sort_index()
+        spread_summary.update(
+            {
+                "applied_m1_spread_min_points": int(portfolio_m1["spread"].min()),
+                "applied_m1_spread_max_points": int(portfolio_m1["spread"].max()),
+                "applied_m1_spread_counts": {
+                    str(int(points)): int(count)
+                    for points, count in spread_counts.items()
+                },
+            }
+        )
+
     t_portfolio = perf_counter()
     equity, trade_log, result = simulate_portfolio_backtest(
         plans,
-        m1=frames["M1"],
+        m1=portfolio_m1,
         news_events=news,
         config=config,
     )
@@ -719,6 +750,7 @@ def main() -> None:
         "fundamental_breaking_events": breaking_count,
         "daily_context_rows": int(len(daily_context)),
         "entry_slippage_price": float(args.entry_slippage),
+        **spread_summary,
         "signal_generation_elapsed_seconds": float(signal_elapsed),
         "portfolio_execution_elapsed_seconds": float(portfolio_elapsed),
         "total_replay_elapsed_seconds": float(total_elapsed),
@@ -743,7 +775,15 @@ def main() -> None:
     print(f"BLOCKED_CYCLES={result['blocked_cycles']:,}")
     print(f"FUNDAMENTAL_SCHEDULED={scheduled_count:,}")
     print(f"FUNDAMENTAL_BREAKING={breaking_count:,}")
+    print(f"COMMISSION_RATE_OVERRIDE={args.commission_rate}")
     print(f"ENTRY_SLIPPAGE_PRICE={float(args.entry_slippage):.4f}")
+    print(f"SPREAD_MODEL={args.spread_model}")
+    if "applied_m1_spread_min_points" in spread_summary:
+        print(
+            "APPLIED_M1_SPREAD_POINTS="
+            f"{spread_summary['applied_m1_spread_min_points']}-"
+            f"{spread_summary['applied_m1_spread_max_points']}"
+        )
     print(f"PRODUCTION_PLANS={result['plans_considered']:,}")
     print(f"TRADES_OPENED={result['trades_opened']:,}")
     print(f"TRADES_SKIPPED={result['trades_skipped']:,}")

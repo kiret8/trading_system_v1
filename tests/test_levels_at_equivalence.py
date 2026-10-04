@@ -1,4 +1,4 @@
-import numpy as np
+﻿import numpy as np
 import pandas as pd
 
 from trading_system.strategy_v33.price_action_strategy import _frame, _levels_at
@@ -11,7 +11,7 @@ def _reference_trend_zone_levels(ts, trend_h1, zones_h1):
     if trend_h1 is not None and not trend_h1.empty:
         t = _frame(trend_h1)
         if not t.empty:
-            pos = int(np.searchsorted(t["timestamp"].array.asi8, target_ns, side="right"))
+            pos = int(np.searchsorted(t["timestamp"].astype("datetime64[ns, UTC]").array.asi8, target_ns, side="right"))
             if pos > 0:
                 row = t.iloc[pos - 1]
                 try:
@@ -28,7 +28,7 @@ def _reference_trend_zone_levels(ts, trend_h1, zones_h1):
             z[time_col] = pd.to_datetime(z[time_col], utc=True, errors="raise")
             if not z[time_col].is_monotonic_increasing:
                 z = z.sort_values(time_col)
-            pos = int(np.searchsorted(z[time_col].array.asi8, target_ns, side="right"))
+            pos = int(np.searchsorted(z[time_col].astype("datetime64[ns, UTC]").array.asi8, target_ns, side="right"))
             if pos > 0:
                 for _, r in z.iloc[max(0, pos - 10):pos].iterrows():
                     try:

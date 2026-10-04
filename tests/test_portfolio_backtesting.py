@@ -434,3 +434,39 @@ def test_risk_ladder_is_not_activated_for_non_1_percent_base_risk() -> None:
     assert len(skipped) == 1
     assert result["trades_opened"] == 0
     assert result["trades_skipped"] == 1
+
+
+def test_small_account_risk_ladder_skips_only_when_2_percent_still_misses_minimum_lot() -> None:
+    plans = pd.DataFrame([_plan(
+        "risk-ladder-skip",
+        "2026-01-05T01:00:00Z",
+        entry=100.0,
+        stop=79.0,  # 2% risk still sizes below 0.01 lot.
+        target=200.0,
+    )])
+    bars = _bars(
+        ["2026-01-05T01:00:00Z"],
+        opens=[100.0],
+        highs=[100.0],
+        lows=[100.0],
+        closes=[100.0],
+        spreads=[0.0],
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans,
+        m1=bars,
+        config=PortfolioBacktestConfig(
+            initial_capital=1_000,
+            risk_fraction=0.01,
+            max_total_open_risk=0.04,
+            commission_rate_override=0.0,
+            entry_slippage_price=0.0,
+        ),
+    )
+
+    skipped = log[log["status"] == "skipped_volume_below_min"]
+    assert len(skipped) == 1
+    assert skipped.iloc[0]["risk_amount"] == pytest.approx(20.0)
+    assert result["trades_opened"] == 0
+    assert result["trades_skipped"] == 1

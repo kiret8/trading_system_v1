@@ -392,7 +392,10 @@ def test_small_account_risk_ladder_does_not_bypass_max_open_risk() -> None:
     opened = log[log["status"] == "open_at_end"]
     skipped = log[log["status"] == "skipped_max_total_open_risk"]
     assert len(opened) == 2
-    assert set(opened["risk_fraction"].astype(float)) == {pytest.approx(0.015), pytest.approx(0.015)}
+    assert all(
+        float(value) == pytest.approx(0.015)
+        for value in opened["risk_fraction"]
+    )
     assert len(skipped) == 1
     assert result["trades_opened"] == 2
     assert result["trades_skipped_max_total_open_risk"] == 1

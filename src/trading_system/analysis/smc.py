@@ -124,14 +124,16 @@ def detect_displacement(df: pd.DataFrame, lookback: int = 20, multiplier: float 
     return events
 def detect_order_block_candidates(df: pd.DataFrame, displacement_events: list[SMCEvent]) -> list[SMCEvent]:
     work = _prep(df)
-    by_ts = {r.timestamp: r for _, r in work.iterrows()}
+    positions_by_ts = dict(zip(work["timestamp"], work.index))
     ordered = sorted(displacement_events, key=lambda e: e.timestamp)
     events: list[SMCEvent] = []
     for e in ordered:
-        pos = work.index[work.timestamp == e.timestamp]
-        if len(pos) == 0 or int(pos[0]) == 0:
+        if e.timestamp not in positions_by_ts:
             continue
-        prev = work.iloc[int(pos[0]) - 1]
+        pos = int(positions_by_ts[e.timestamp])
+        if pos == 0:
+            continue
+        prev = work.iloc[pos - 1]
         bullish_ob = e.direction == "bullish" and float(prev.close) < float(prev.open)
         bearish_ob = e.direction == "bearish" and float(prev.close) > float(prev.open)
         if bullish_ob or bearish_ob:

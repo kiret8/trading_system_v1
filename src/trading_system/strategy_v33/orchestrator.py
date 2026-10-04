@@ -3,6 +3,7 @@ from __future__ import annotations
 import pandas as pd
 import numpy as np
 import re
+import weakref
 from .schema import SetupLifecycle, TradePlanV33, STAGES
 from .smc_full import build_smc_setup_events
 from .utils import make_setup_id, prep, as_bool
@@ -110,18 +111,31 @@ class StrategyOrchestratorV33:
             return _BarIndex(pd.DataFrame())
         key=id(df)
         item=self._bar_cache.get(key)
-        if item is None:
-            item=_BarIndex(df); self._bar_cache[key]=item
-        return item
+        if item is not None and item[0]() is df:
+            return item[1]
+        return self._cache_frame_index(self._bar_cache, key, df, _BarIndex)
 
     def _signal_index(self, df):
         if df is None:
             return _SignalIndex(pd.DataFrame())
         key=id(df)
         item=self._signal_cache.get(key)
-        if item is None:
-            item=_SignalIndex(df); self._signal_cache[key]=item
-        return item
+        if item is not None and item[0]() is df:
+            return item[1]
+        return self._cache_frame_index(self._signal_cache, key, df, _SignalIndex)
+
+    @staticmethod
+    def _cache_frame_index(cache, key, frame, index_type):
+        index = index_type(frame)
+
+        def discard(reference):
+            current = cache.get(key)
+            if current is not None and current[0] is reference:
+                cache.pop(key, None)
+
+        reference = weakref.ref(frame, discard)
+        cache[key] = (reference, index)
+        return index
 
     @staticmethod
     def _event_frame(df):

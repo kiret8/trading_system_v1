@@ -518,6 +518,12 @@ def main() -> None:
     parser.add_argument("--risk-fraction", type=float, default=0.005)
     parser.add_argument("--max-total-open-risk", type=float, default=0.04)
     parser.add_argument(
+        "--commission-rate",
+        type=float,
+        default=None,
+        help="Override the historical commission schedule; use 0 for no commission.",
+    )
+    parser.add_argument(
         "--entry-slippage",
         type=float,
         default=0.02,
@@ -688,6 +694,7 @@ def main() -> None:
         initial_capital=float(args.initial_capital),
         risk_fraction=float(args.risk_fraction),
         max_total_open_risk=float(args.max_total_open_risk),
+        commission_rate_override=args.commission_rate,
         entry_slippage_price=float(args.entry_slippage),
     )
 

@@ -105,6 +105,52 @@ def test_execution_slippage_is_applied_without_delaying_entry() -> None:
     assert result["trades_opened"] == 1
 
 
+def test_commission_rate_can_be_overridden_to_zero() -> None:
+    plans = pd.DataFrame([_plan(
+        "zero-commission",
+        "2026-01-05T01:00:00Z",
+        entry=100.0,
+        stop=99.0,
+        target=102.0,
+    )])
+    bars = _bars(
+        ["2026-01-05T01:00:00Z", "2026-01-05T01:01:00Z"],
+        highs=[100.0, 102.5],
+        lows=[100.0, 100.0],
+        spreads=[2.0, 2.0],
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans,
+        m1=bars,
+        config=PortfolioBacktestConfig(
+            initial_capital=1_000,
+            risk_fraction=0.01,
+            max_total_open_risk=0.04,
+            commission_rate_override=0.0,
+            entry_slippage_price=0.02,
+        ),
+    )
+
+    closed = log[log["status"] == "closed"]
+    assert result["trades_opened"] == 1
+    assert len(closed) == 1
+    row = closed.iloc[0]
+    assert row["volume_lots"] > 0
+    assert row["slippage_price"] == pytest.approx(0.02)
+    assert row["costs"] == pytest.approx(2.0 * row["volume_lots"])
+
+
+@pytest.mark.parametrize("rate", [-0.1, float("nan"), float("inf")])
+def test_commission_rate_override_must_be_finite_and_non_negative(rate) -> None:
+    with pytest.raises(ValueError, match="commission_rate_override"):
+        simulate_portfolio_backtest(
+            pd.DataFrame(),
+            m1=_bars(["2026-01-05T01:00:00Z"]),
+            config=PortfolioBacktestConfig(commission_rate_override=rate),
+        )
+
+
 def test_execution_mark_does_not_replace_strategy_entry() -> None:
     plans = pd.DataFrame([{
         **_plan(

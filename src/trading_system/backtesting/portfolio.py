@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, asdict
 from typing import Any
 
@@ -32,6 +33,7 @@ class PortfolioBacktestConfig:
     session_end_minute_sk: int = 22 * 60 + 45
     timezone: str = "Europe/Skopje"
     commission_rate: float = 0.000005
+    commission_rate_override: float | None = None
     # Adverse entry slippage in XAUUSD price units; affects only the fill.
     entry_slippage_price: float = 0.0
 
@@ -196,6 +198,11 @@ def simulate_portfolio_backtest(
         raise ValueError("max_total_open_risk must be positive")
     if cfg.entry_slippage_price < 0:
         raise ValueError("entry_slippage_price must be non-negative")
+    if cfg.commission_rate_override is not None and (
+        not math.isfinite(cfg.commission_rate_override)
+        or cfg.commission_rate_override < 0
+    ):
+        raise ValueError("commission_rate_override must be finite and non-negative")
     if cfg.max_total_open_risk < cfg.risk_fraction:
         raise ValueError("max_total_open_risk must be >= risk_fraction")
     if m1 is None or m1.empty:
@@ -567,6 +574,8 @@ def simulate_portfolio_backtest(
 
 
 def _commission_rate_for_timestamp(ts: pd.Timestamp, cfg: PortfolioBacktestConfig) -> float:
+    if cfg.commission_rate_override is not None:
+        return float(cfg.commission_rate_override)
     # Historical reference-period runs through 2026-09-09. Keep the rate
     # configurable so later periods can use the published metals schedule.
     if _norm_ts(ts) < pd.Timestamp("2025-09-29T00:00:00Z"):

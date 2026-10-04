@@ -120,8 +120,8 @@ def _detect_raw_patterns(x: pd.DataFrame) -> list[tuple[pd.Timestamp, str, str]]
     if n > 1:
         prev_open = open_[:-1]
         prev_close = close[:-1]
-        engulf_bull[1:] = (prev_close < prev_open) & (close[1:] > open_[1:]) & (open_[1:] <= prev_close) & (close[1:] >= prev_open)
-        engulf_bear[1:] = (prev_close > prev_open) & (close[1:] < open_[1:]) & (open_[1:] >= prev_close) & (close[1:] <= prev_open)
+        engulf_bull[1:] = (rng[1:] > 0) & (prev_close < prev_open) & (close[1:] > open_[1:]) & (open_[1:] <= prev_close) & (close[1:] >= prev_open)
+        engulf_bear[1:] = (rng[1:] > 0) & (prev_close > prev_open) & (close[1:] < open_[1:]) & (open_[1:] >= prev_close) & (close[1:] <= prev_open)
 
     inside_bull = np.zeros(n, dtype=bool)
     inside_bear = np.zeros(n, dtype=bool)

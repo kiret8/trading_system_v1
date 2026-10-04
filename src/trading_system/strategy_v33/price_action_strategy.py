@@ -76,45 +76,90 @@ def _pattern_from_ohlc(prev: pd.Series | None, row: pd.Series) -> list[str]:
 
 
 def _detect_raw_patterns(x: pd.DataFrame) -> list[tuple[pd.Timestamp, str, str]]:
-    out: list[tuple[pd.Timestamp, str, str]] = []
+    """Detect raw OHLC patterns while preserving the original event semantics."""
     if x.empty:
-        return out
-    for i in range(len(x)):
-        row = x.iloc[i]
-        prev = x.iloc[i-1] if i > 0 else None
-        for pat in _pattern_from_ohlc(prev, row):
-            # Pin bar direction is inferred from close location; engulfing from candle direction.
-            direction = "bullish" if float(row.close) >= float(row.open) else "bearish"
-            if pat == "PINBAR":
-                rng = float(row.high)-float(row.low)
-                lower = min(float(row.open), float(row.close))-float(row.low)
-                upper = float(row.high)-max(float(row.open), float(row.close))
-                direction = "bullish" if lower > upper else "bearish"
-            out.append((row.timestamp, pat, direction))
-        if i >= 2:
-            mother = x.iloc[i-2]
-            inside = x.iloc[i-1]
-            c = float(row.close)
-            if float(inside.high) <= float(mother.high) and float(inside.low) >= float(mother.low):
-                if c > float(mother.high):
-                    out.append((row.timestamp, "INSIDE_BREAK", "bullish"))
-                elif c < float(mother.low):
-                    out.append((row.timestamp, "INSIDE_BREAK", "bearish"))
-        if i >= 2:
-            # Break + retest of the prior local level using two completed bars.
-            look = x.iloc[max(0, i-22):i-1]
-            if not look.empty:
-                c_prev = float(x.close.iloc[i-1])
-                c = float(row.close)
-                hi = float(look.high.max())
-                lo = float(look.low.min())
-                if c_prev > hi and float(row.low) <= hi and c > hi:
-                    out.append((row.timestamp, "BREAK_RETEST", "bullish"))
-                elif c_prev < lo and float(row.high) >= lo and c < lo:
-                    out.append((row.timestamp, "BREAK_RETEST", "bearish"))
+        return []
+
+    open_ = x["open"].astype(float).to_numpy()
+    high = x["high"].astype(float).to_numpy()
+    low = x["low"].astype(float).to_numpy()
+    close = x["close"].astype(float).to_numpy()
+    timestamps = x["timestamp"].to_numpy()
+    n = len(x)
+
+    rng = high - low
+    body = np.abs(close - open_)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        body_ratio = np.divide(body, rng, out=np.zeros_like(body), where=rng != 0)
+    upper = high - np.maximum(open_, close)
+    lower = np.minimum(open_, close) - low
+    close_pos = np.divide(
+        close - low,
+        rng,
+        out=np.full_like(close, 0.5),
+        where=rng != 0,
+    )
+
+    pin_bull = (
+        (rng > 0)
+        & (body_ratio <= 0.40)
+        & (lower >= np.maximum(2.0 * body, 0.50 * rng))
+        & (close_pos >= 0.65)
+        & (upper <= np.maximum(body, 0.20 * rng))
+    )
+    pin_bear = (
+        (rng > 0)
+        & (body_ratio <= 0.40)
+        & (upper >= np.maximum(2.0 * body, 0.50 * rng))
+        & (close_pos <= 0.35)
+        & (lower <= np.maximum(body, 0.20 * rng))
+    )
+
+    engulf_bull = np.zeros(n, dtype=bool)
+    engulf_bear = np.zeros(n, dtype=bool)
+    if n > 1:
+        prev_open = open_[:-1]
+        prev_close = close[:-1]
+        engulf_bull[1:] = (prev_close < prev_open) & (close[1:] > open_[1:]) & (open_[1:] <= prev_close) & (close[1:] >= prev_open)
+        engulf_bear[1:] = (prev_close > prev_open) & (close[1:] < open_[1:]) & (open_[1:] >= prev_close) & (close[1:] <= prev_open)
+
+    inside_bull = np.zeros(n, dtype=bool)
+    inside_bear = np.zeros(n, dtype=bool)
+    if n > 2:
+        inside_bull[2:] = (high[1:-1] <= high[:-2]) & (low[1:-1] >= low[:-2]) & (close[2:] > high[:-2])
+        inside_bear[2:] = (high[1:-1] <= high[:-2]) & (low[1:-1] >= low[:-2]) & (close[2:] < low[:-2])
+
+    # Original BREAK_RETEST scans rows [i-22, i-1), i.e. at most 21
+    # completed candles ending at i-2. Rolling(21) at i-2 reproduces that window.
+    rolling_hi = pd.Series(high, index=x.index).rolling(21, min_periods=1).max().to_numpy()
+    rolling_lo = pd.Series(low, index=x.index).rolling(21, min_periods=1).min().to_numpy()
+    break_bull = np.zeros(n, dtype=bool)
+    break_bear = np.zeros(n, dtype=bool)
+    if n > 2:
+        hi = rolling_hi[:-1]
+        lo = rolling_lo[:-1]
+        break_bull[2:] = (close[1:-1] > hi[:-1]) & (low[2:] <= hi[:-1]) & (close[2:] > hi[:-1])
+        break_bear[2:] = (close[1:-1] < lo[:-1]) & (high[2:] >= lo[:-1]) & (close[2:] < lo[:-1])
+
+    out: list[tuple[pd.Timestamp, str, str]] = []
+    for i in range(n):
+        if pin_bull[i]:
+            out.append((timestamps[i], "PINBAR", "bullish"))
+        if pin_bear[i]:
+            out.append((timestamps[i], "PINBAR", "bearish"))
+        if engulf_bull[i]:
+            out.append((timestamps[i], "ENGULF", "bullish"))
+        if engulf_bear[i]:
+            out.append((timestamps[i], "ENGULF", "bearish"))
+        if inside_bull[i]:
+            out.append((timestamps[i], "INSIDE_BREAK", "bullish"))
+        elif inside_bear[i]:
+            out.append((timestamps[i], "INSIDE_BREAK", "bearish"))
+        if break_bull[i]:
+            out.append((timestamps[i], "BREAK_RETEST", "bullish"))
+        elif break_bear[i]:
+            out.append((timestamps[i], "BREAK_RETEST", "bearish"))
     return out
-
-
 def _feature_patterns(row: pd.Series) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     ev = str(row.get("event", "")).upper()

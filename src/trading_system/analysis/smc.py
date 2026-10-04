@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -73,22 +74,54 @@ def detect_displacement(df: pd.DataFrame, lookback: int = 20, multiplier: float 
     if lookback < 5:
         raise ValueError("lookback must be >= 5")
     work = _prep(df)
-    ranges = (work.high.astype(float) - work.low.astype(float)).clip(lower=0.0)
+    ranges = (work["high"].astype(float) - work["low"].astype(float)).clip(lower=0.0)
     medians = ranges.rolling(lookback, min_periods=lookback).median().shift(1)
+
+    high = work["high"].astype(float).to_numpy()
+    low = work["low"].astype(float).to_numpy()
+    open_ = work["open"].astype(float).to_numpy()
+    close = work["close"].astype(float).to_numpy()
+    median_values = medians.to_numpy()
+
+    valid_median = np.isfinite(median_values) & (median_values > 0)
+    candle_ranges = np.maximum(high - low, 0.0)
+    bodies = np.abs(close - open_)
+    body_ratios = np.divide(
+        bodies,
+        candle_ranges,
+        out=np.zeros_like(bodies),
+        where=candle_ranges > 0,
+    )
+    qualifies = (
+        valid_median
+        & (candle_ranges >= multiplier * median_values)
+        & (body_ratios >= 0.60)
+    )
+
     events: list[SMCEvent] = []
-    for i, row in work.iterrows():
-        median_range = medians.iloc[i]
-        if pd.isna(median_range) or median_range <= 0:
+    for i in np.flatnonzero(qualifies):
+        direction = "bullish" if close[i] > open_[i] else "bearish" if close[i] < open_[i] else None
+        if direction is None:
             continue
-        rng = float(row.high) - float(row.low)
-        body = abs(float(row.close) - float(row.open))
-        if rng >= multiplier * float(median_range) and body / rng >= 0.60:
-            direction = "bullish" if row.close > row.open else "bearish" if row.close < row.open else None
-            if direction:
-                events.append(SMCEvent(row.timestamp, "DISPLACEMENT", direction, float(row.close), None, _strength(row, float(median_range))))
+
+        median_range = float(median_values[i])
+        rng = float(candle_ranges[i])
+        body = float(bodies[i])
+        close_pos = (float(close[i]) - float(low[i])) / rng if rng else 0.5
+        large = rng >= 1.5 * median_range
+        directional = close_pos >= 0.70 or close_pos <= 0.30
+        strength = "strong" if large and directional and body / rng >= 0.55 else "normal"
+        events.append(
+            SMCEvent(
+                work["timestamp"].iat[i],
+                "DISPLACEMENT",
+                direction,
+                float(close[i]),
+                None,
+                strength,
+            )
+        )
     return events
-
-
 def detect_order_block_candidates(df: pd.DataFrame, displacement_events: list[SMCEvent]) -> list[SMCEvent]:
     work = _prep(df)
     by_ts = {r.timestamp: r for _, r in work.iterrows()}

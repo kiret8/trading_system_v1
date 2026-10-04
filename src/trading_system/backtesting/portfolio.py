@@ -490,6 +490,7 @@ def simulate_portfolio_backtest(
                         candidate_risk_amount = (
                             equity_before * candidate_risk_fraction
                         )
+                        risk_amount = candidate_risk_amount
                         candidate_volume = _volume_for_risk(
                             candidate_risk_amount,
                             risk_distance,

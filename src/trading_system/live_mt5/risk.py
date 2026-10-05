@@ -12,6 +12,11 @@ class RiskDecision:
     risk_amount: float
     estimated_total_open_risk: float
     reason: str
+    execution_entry_price: float | None = None
+    execution_stop_price: float | None = None
+    execution_target_price: float | None = None
+    spread_points: float | None = None
+    risk_before_execution: float = 0.0
 
 
 @dataclass
@@ -100,6 +105,7 @@ class LiveRiskManager:
         *,
         entry_price: float,
         stop_price: float,
+        target_price: float | None = None,
         direction: str,
         positions: list[Any] | None = None,
     ) -> RiskDecision:
@@ -114,6 +120,14 @@ class LiveRiskManager:
         side = str(direction).lower()
         if side not in {"bullish", "bearish"}:
             return RiskDecision(False, 0.0, 0.0, 0.0, "invalid_direction")
+        if (
+            side == "bullish" and float(stop_price) >= float(entry_price)
+        ) or (
+            side == "bearish" and float(stop_price) <= float(entry_price)
+        ):
+            return RiskDecision(
+                False, 0.0, 0.0, 0.0, "invalid_logical_stop"
+            )
 
         order_type = (
             self.mt5.ORDER_TYPE_BUY
@@ -123,22 +137,51 @@ class LiveRiskManager:
         executable_entry = float(
             tick.ask if side == "bullish" else tick.bid
         )
-
-        if side == "bullish" and float(stop_price) >= executable_entry:
+        bid = float(tick.bid)
+        ask = float(tick.ask)
+        point = float(getattr(info, "point", 0.0))
+        if point <= 0 or ask < bid:
             return RiskDecision(
-                False,
-                0.0,
-                0.0,
-                0.0,
-                "stop_not_below_live_entry",
+                False, 0.0, 0.0, 0.0, "invalid_live_quote_or_point"
             )
-        if side == "bearish" and float(stop_price) <= executable_entry:
+        spread_price = ask - bid
+        spread_points = spread_price / point
+        execution_stop = (
+            float(stop_price) - spread_price
+            if side == "bullish"
+            else float(stop_price) + spread_price
+        )
+        digits = int(getattr(info, "digits", 2))
+        execution_stop = round(execution_stop, digits)
+        execution_target = (
+            None if target_price is None else float(target_price)
+        )
+        if execution_target is not None:
+            execution_target = round(execution_target, digits)
+
+        if side == "bullish" and execution_stop >= executable_entry:
             return RiskDecision(
                 False,
                 0.0,
                 0.0,
                 0.0,
-                "stop_not_above_live_entry",
+                "execution_stop_not_below_live_entry",
+                execution_entry_price=executable_entry,
+                execution_stop_price=execution_stop,
+                execution_target_price=execution_target,
+                spread_points=spread_points,
+            )
+        if side == "bearish" and execution_stop <= executable_entry:
+            return RiskDecision(
+                False,
+                0.0,
+                0.0,
+                0.0,
+                "execution_stop_not_above_live_entry",
+                execution_entry_price=executable_entry,
+                execution_stop_price=execution_stop,
+                execution_target_price=execution_target,
+                spread_points=spread_points,
             )
 
         open_fraction, risk_error = self.existing_open_risk_fraction(positions)
@@ -166,7 +209,7 @@ class LiveRiskManager:
             order_type,
             1.0,
             executable_entry,
-            float(stop_price),
+            execution_stop,
         )
         if loss_per_lot <= 0:
             return RiskDecision(
@@ -207,4 +250,9 @@ class LiveRiskManager:
             risk_amount,
             open_fraction + requested,
             "ok",
+            execution_entry_price=executable_entry,
+            execution_stop_price=execution_stop,
+            execution_target_price=execution_target,
+            spread_points=spread_points,
+            risk_before_execution=equity * requested,
         )

@@ -112,10 +112,17 @@ class MT5Executor:
         volume: float,
         stop_price: float,
         target_price: float,
+        executable_entry_price: float | None = None,
     ) -> ExecutionResult:
         info = self.mt5.symbol_info(self.symbol)
-        tick = self.mt5.symbol_info_tick(self.symbol)
-        if info is None or tick is None:
+        tick = (
+            None
+            if executable_entry_price is not None
+            else self.mt5.symbol_info_tick(self.symbol)
+        )
+        if info is None or (
+            executable_entry_price is None and tick is None
+        ):
             raise RuntimeError(
                 f"Unable to read symbol/tick: {self.mt5.last_error()}"
             )
@@ -123,10 +130,18 @@ class MT5Executor:
         side = str(direction).lower()
         if side == "bullish":
             order_type = int(self.mt5.ORDER_TYPE_BUY)
-            price = float(tick.ask)
+            price = (
+                float(executable_entry_price)
+                if executable_entry_price is not None
+                else float(tick.ask)
+            )
         elif side == "bearish":
             order_type = int(self.mt5.ORDER_TYPE_SELL)
-            price = float(tick.bid)
+            price = (
+                float(executable_entry_price)
+                if executable_entry_price is not None
+                else float(tick.bid)
+            )
         else:
             raise ValueError(f"Unsupported direction: {direction}")
 

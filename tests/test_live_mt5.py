@@ -201,6 +201,7 @@ class FakeMT5:
         return SimpleNamespace(
             visible=True,
             digits=2,
+            point=0.01,
             volume_min=0.01,
             volume_max=100.0,
             volume_step=0.01,

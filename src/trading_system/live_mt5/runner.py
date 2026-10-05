@@ -538,6 +538,7 @@ class LiveMT5Runner:
         decision = risk.decide(
             entry_price=float(plan.entry_price),
             stop_price=float(plan.stop_price),
+            target_price=float(plan.target_price),
             direction=plan.direction,
             positions=self._positions(),
         )
@@ -549,6 +550,15 @@ class LiveMT5Runner:
             volume=decision.volume,
             risk_amount=decision.risk_amount,
             estimated_total_open_risk=decision.estimated_total_open_risk,
+            logical_entry=float(plan.entry_price),
+            execution_entry=decision.execution_entry_price,
+            logical_sl=float(plan.stop_price),
+            execution_sl=decision.execution_stop_price,
+            logical_tp=float(plan.target_price),
+            execution_tp=decision.execution_target_price,
+            spread_points=decision.spread_points,
+            risk_before_execution=decision.risk_before_execution,
+            requested_volume=decision.volume,
             reason=decision.reason,
         )
         if not decision.allowed:
@@ -572,8 +582,9 @@ class LiveMT5Runner:
             strategy=plan.strategy,
             direction=plan.direction,
             volume=decision.volume,
-            stop_price=float(plan.stop_price),
-            target_price=float(plan.target_price),
+            stop_price=float(decision.execution_stop_price),
+            target_price=float(decision.execution_target_price),
+            executable_entry_price=float(decision.execution_entry_price),
         )
         self.audit.write(
             "order_result",
@@ -584,6 +595,19 @@ class LiveMT5Runner:
             order_ticket=result.order_ticket,
             deal_ticket=result.deal_ticket,
             comment=result.comment,
+            logical_entry=float(plan.entry_price),
+            requested_execution_entry=decision.execution_entry_price,
+            logical_sl=float(plan.stop_price),
+            execution_sl=decision.execution_stop_price,
+            logical_tp=float(plan.target_price),
+            execution_tp=decision.execution_target_price,
+            spread_points=decision.spread_points,
+            slippage_price=(
+                abs(float(result.raw.price) - float(decision.execution_entry_price))
+                if getattr(result.raw, "price", None) is not None
+                else None
+            ),
+            actual_executed_volume=getattr(result.raw, "volume", None),
         )
         if not result.success:
             return
@@ -594,10 +618,23 @@ class LiveMT5Runner:
                 "strategy": plan.strategy,
                 "direction": plan.direction,
                 "entry_time": str(plan.entry_time),
-                "entry_price": float(plan.entry_price),
-                "stop_price": float(plan.stop_price),
-                "target_price": float(plan.target_price),
-                "volume": float(decision.volume),
+                "logical_entry": float(plan.entry_price),
+                "execution_entry": decision.execution_entry_price,
+                "logical_sl": float(plan.stop_price),
+                "execution_sl": decision.execution_stop_price,
+                "logical_tp": float(plan.target_price),
+                "execution_tp": decision.execution_target_price,
+                "spread_points": decision.spread_points,
+                "risk_before_execution": decision.risk_before_execution,
+                "slippage_price": (
+                    abs(float(result.raw.price) - float(decision.execution_entry_price))
+                    if getattr(result.raw, "price", None) is not None
+                    else None
+                ),
+                "requested_volume": float(decision.volume),
+                "actual_executed_volume": getattr(
+                    result.raw, "volume", None
+                ),
                 "order_ticket": result.order_ticket,
                 "deal_ticket": result.deal_ticket,
             },
@@ -635,8 +672,8 @@ class LiveMT5Runner:
                             entry_time=entry_time.isoformat(),
                             entry_price=float(position.price_open),
                             volume=float(position.volume),
-                            stop_price=float(plan.stop_price),
-                            target_price=float(plan.target_price),
+                            stop_price=float(decision.execution_stop_price),
+                            target_price=float(decision.execution_target_price),
                             last_seen_sl=float(position.sl),
                             last_seen_tp=float(position.tp),
                         )

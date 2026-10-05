@@ -129,20 +129,25 @@ def test_standard_spread_portfolio_costs_are_spread_only_and_raw_data_is_preserv
     )
 
     trade = trade_log.iloc[0]
-    expected_spread_cost = sum(
-        _spread_cost(
-            points,
-            point=0.01,
-            contract_size=100.0,
-            volume_lots=float(trade["volume_lots"]),
-        )
-        for points in portfolio_bars["spread"]
+    expected_entry_ask = (
+        float(portfolio_bars["open"].iloc[0])
+        + float(portfolio_bars["spread"].iloc[0]) * 0.01
+        + 0.02
     )
     assert set(portfolio_bars["spread"].unique()) <= {12, 13, 14}
     assert original_bars["spread"].tolist() == [0, 2290]
     assert trade["status"] == "closed"
     assert trade["volume_lots"] > 0
     assert trade["slippage_price"] == pytest.approx(0.02)
-    assert trade["costs"] == pytest.approx(expected_spread_cost)
+    assert trade["spread_points"] == pytest.approx(
+        float(portfolio_bars["spread"].iloc[0])
+    )
+    assert trade["execution_entry"] == pytest.approx(expected_entry_ask)
+    assert trade["execution_sl"] == pytest.approx(
+        99.0 - float(portfolio_bars["spread"].iloc[0]) * 0.01
+    )
+    # The quote-side prices already include spread; no separate spread debit
+    # is applied to P/L.
+    assert trade["costs"] == pytest.approx(0.0)
     assert result["commission_rate_override"] == 0.0
     assert result["trades_opened"] == 1

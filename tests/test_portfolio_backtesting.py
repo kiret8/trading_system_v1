@@ -97,11 +97,12 @@ def test_execution_slippage_is_applied_without_delaying_entry() -> None:
     # Entry time remains the plan's entry time; only execution price changes.
     assert pd.Timestamp(row["entry_time"]) == pd.Timestamp("2026-01-05T01:00:00Z")
     assert row["strategy_entry_price"] == pytest.approx(100.00)
-    assert row["execution_entry_price"] == pytest.approx(100.02)
-    assert row["entry_price"] == pytest.approx(100.02)
-    # Risk distance is measured from the actual slipped fill (100.02) to the same stop (99.00).
-    # 500 / (1.02 * 100) = 4.9019 lots, stepped down to 4.90.
-    assert row["volume_lots"] == pytest.approx(4.90)
+    # A buy fills at M1 Ask (100.02) plus adverse slippage (0.02); the
+    # execution stop is one spread farther below the logical stop.
+    assert row["execution_entry_price"] == pytest.approx(100.04)
+    assert row["execution_sl"] == pytest.approx(98.98)
+    # $500 / (1.06 * 100) = 4.7169 lots, stepped down to 4.71.
+    assert row["volume_lots"] == pytest.approx(4.71)
     assert result["trades_opened"] == 1
 
 
@@ -138,7 +139,12 @@ def test_commission_rate_can_be_overridden_to_zero() -> None:
     row = closed.iloc[0]
     assert row["volume_lots"] > 0
     assert row["slippage_price"] == pytest.approx(0.02)
-    assert row["costs"] == pytest.approx(2.0 * row["volume_lots"])
+    # Spread is reflected in executable Ask/Bid prices, not debited again as
+    # a synthetic spread cost.
+    assert row["costs"] == pytest.approx(0.0)
+    assert row["gross_pnl"] == pytest.approx(
+        (102.0 - row["execution_entry"]) * 100.0 * row["volume_lots"]
+    )
 
 
 @pytest.mark.parametrize("rate", [-0.1, float("nan"), float("inf")])
@@ -160,7 +166,7 @@ def test_execution_mark_does_not_replace_strategy_entry() -> None:
             stop=99.0,
             target=102.0,
         ),
-        # Informational only; it must not become the simulated entry price.
+        # The M1 open is the historical Bid quote used to simulate a market fill.
         "execution_mark_price_m1_open": 101.0,
     }])
     bars = _bars(
@@ -181,11 +187,13 @@ def test_execution_mark_does_not_replace_strategy_entry() -> None:
     assert len(closed) == 1
     row = closed.iloc[0]
 
-    # The strategy entry remains exactly 100.0 despite the M1 open being 101.0.
-    assert row["entry_price"] == 100.0
-    assert row["volume_lots"] == pytest.approx(5.0)
+    # Logical strategy entry remains unchanged; the buy executes at Ask.
+    assert row["logical_entry"] == 100.0
+    assert row["execution_entry"] == pytest.approx(101.02)
+    assert row["volume_lots"] == pytest.approx(2.45)
     assert row["risk_amount"] == pytest.approx(500.0)
-    assert row["gross_pnl"] == pytest.approx(1000.0)
+    assert row["execution_sl"] == pytest.approx(98.98)
+    assert row["gross_pnl"] == pytest.approx(240.1)
     assert result["trades_opened"] == 1
 
 

@@ -62,13 +62,19 @@ class _Position:
     entry_time: pd.Timestamp
     entry_price: float
     strategy_entry_price: float
+    logical_stop: float
     original_stop: float
+    logical_target: float
+    execution_target: float
     current_stop: float | None
     risk_distance: float
     risk_amount: float
+    risk_before_execution: float
     risk_fraction: float
     volume_lots: float
+    contract_size: float
     entry_spread_points: float
+    slippage_price: float
     remaining_fraction: float
     stop_moved_to_be: bool
     target_events: list[tuple[int, float, float]]
@@ -288,19 +294,24 @@ def simulate_portfolio_backtest(
                 pos = active.get(setup_id)
                 if pos is None or pos.entry_time >= now:
                     continue
-                spread = float(getattr(bar, "spread", 0.0) or 0.0)
-                weekend_price = float(bar.open)
+                spread_price = (
+                    max(0.0, float(getattr(bar, "spread", 0.0) or 0.0))
+                    * cfg.point
+                )
+                weekend_price = (
+                    float(bar.open)
+                    if pos.direction == "long"
+                    else float(bar.open) + spread_price
+                )
                 remaining = pos.remaining_fraction
                 balance_holder = {"balance": balance}
                 _close_fraction(
                     pos,
                     remaining,
                     weekend_price,
-                    spread,
                     now,
                     balance_holder,
                     cfg=cfg,
-                    force_stop=False,
                 )
                 balance = float(balance_holder["balance"])
                 trade_rows.append(
@@ -333,17 +344,25 @@ def simulate_portfolio_backtest(
                 # Setup reading is already blocked during T-15..T+15. Therefore
                 # any position still open at the T-3 cutoff is a position that was
                 # already open when the news lock began and must be force-closed.
+                spread_price = (
+                    max(0.0, float(getattr(bar, "spread", 0.0) or 0.0))
+                    * cfg.point
+                )
+                exit_price = (
+                    float(bar.open)
+                    if pos.direction == "long"
+                    else float(bar.open) + spread_price
+                )
                 _close_fraction(
                     pos,
                     1.0,
-                    float(bar.open),
-                    float(getattr(bar, "spread", 0.0) or 0.0),
+                    exit_price,
                     now,
                     balance_holder := {"balance": balance},
                     cfg=cfg,
                 )
                 balance = float(balance_holder["balance"])
-                trade_rows.append(_trade_record(pos, now, float(bar.open), forced_reason, "closed"))
+                trade_rows.append(_trade_record(pos, now, exit_price, forced_reason, "closed"))
                 active.pop(setup_id, None)
 
         # Existing positions consume this M1 candle before new entries, matching
@@ -356,19 +375,28 @@ def simulate_portfolio_backtest(
 
             high = float(bar.high)
             low = float(bar.low)
-            spread = float(getattr(bar, "spread", 0.0) or 0.0)
+            spread_points = max(
+                0.0, float(getattr(bar, "spread", 0.0) or 0.0)
+            )
+            spread_price = spread_points * cfg.point
+            ask_high = high + spread_price
+            ask_low = low + spread_price
 
             hit_targets = [
                 t for t in pos.target_events
                 if t[0] not in pos.target_hit
-                and ((high >= t[1]) if pos.direction == "long" else (low <= t[1]))
+                and (
+                    high >= t[1]
+                    if pos.direction == "long"
+                    else ask_low <= t[1]
+                )
             ]
 
             if pos.current_stop is not None:
                 stop_hit = (
                     low <= float(pos.current_stop)
                     if pos.direction == "long"
-                    else high >= float(pos.current_stop)
+                    else ask_high >= float(pos.current_stop)
                 )
             else:
                 stop_hit = False
@@ -379,16 +407,21 @@ def simulate_portfolio_backtest(
                 if hit_targets:
                     hit_targets = []
                 remaining = pos.remaining_fraction
-                stop_price = float(pos.current_stop)
+                stop_price = (
+                    min(float(bar.open), float(pos.current_stop))
+                    if pos.direction == "long"
+                    else max(
+                        float(bar.open) + spread_price,
+                        float(pos.current_stop),
+                    )
+                )
                 _close_fraction(
                     pos,
                     remaining,
                     stop_price,
-                    spread,
                     now,
                     balance_holder := {"balance": balance},
                     cfg=cfg,
-                    force_stop=True,
                 )
                 balance = float(balance_holder["balance"])
                 trade_rows.append(_trade_record(pos, now, stop_price, "stop", "closed"))
@@ -399,11 +432,18 @@ def simulate_portfolio_backtest(
                 if pos.remaining_fraction <= 1e-12:
                     break
                 close_frac = min(float(target_fraction), pos.remaining_fraction)
+                target_fill = (
+                    max(float(bar.open), float(target_price))
+                    if pos.direction == "long"
+                    else min(
+                        float(bar.open) + spread_price,
+                        float(target_price),
+                    )
+                )
                 _close_fraction(
                     pos,
                     close_frac,
-                    float(target_price),
-                    spread,
+                    target_fill,
                     now,
                     balance_holder := {"balance": balance},
                     cfg=cfg,
@@ -414,7 +454,7 @@ def simulate_portfolio_backtest(
                     pos.stop_moved_to_be = True
                     pos.current_stop = pos.entry_price
                 if pos.remaining_fraction <= 1e-12:
-                    trade_rows.append(_trade_record(pos, now, float(target_price), "targets", "closed"))
+                    trade_rows.append(_trade_record(pos, now, target_fill, "targets", "closed"))
                     active.pop(setup_id, None)
                     break
 
@@ -442,37 +482,127 @@ def simulate_portfolio_backtest(
                     if setup_id in accepted or setup_id in skipped:
                         continue
 
-                    open_risk = sum(pos.open_risk_fraction() for pos in active.values())
+                    direction = str(raw["direction"])
+                    logical_entry = float(raw["entry_price"])
+                    logical_stop = float(raw["stop_price"])
+                    logical_target = float(raw["target_price"])
+                    spread_points = max(
+                        0.0,
+                        float(getattr(bar, "spread", 0.0) or 0.0),
+                    )
+                    spread_price = spread_points * cfg.point
+                    malformed_logical_stop = (
+                        not math.isfinite(logical_entry)
+                        or not math.isfinite(logical_stop)
+                        or (
+                            direction == "long"
+                            and logical_stop >= logical_entry
+                        )
+                        or (
+                            direction == "short"
+                            and logical_stop <= logical_entry
+                        )
+                    )
+                    if malformed_logical_stop:
+                        skipped.add(setup_id)
+                        trade_rows.append(
+                            {
+                                "setup_id": setup_id,
+                                "strategy": str(raw.get("strategy", "")),
+                                "direction": direction,
+                                "entry_time": now,
+                                "exit_time": pd.NaT,
+                                "logical_entry": logical_entry,
+                                "execution_entry": None,
+                                "logical_sl": logical_stop,
+                                "execution_sl": None,
+                                "logical_tp": logical_target,
+                                "execution_tp": logical_target,
+                                "spread_points": spread_points,
+                                "slippage_price": 0.0,
+                                "risk_before_execution": 0.0,
+                                "volume_lots": 0.0,
+                                "reason": "invalid_logical_stop",
+                                "status": "skipped_invalid_stop",
+                            }
+                        )
+                        continue
+
+                    bid_open = float(bar.open)
+                    ask_open = bid_open + spread_price
+                    equity_before = _mark_equity(
+                        balance, active, bid_open, ask_open, now
+                    )
+                    open_risk = sum(
+                        pos.open_risk_fraction() for pos in active.values()
+                    )
                     if open_risk + cfg.risk_fraction > cfg.max_total_open_risk + 1e-12:
                         skipped.add(setup_id)
                         trade_rows.append(
                             {
                                 "setup_id": setup_id,
                                 "strategy": str(raw.get("strategy", "")),
-                                "direction": str(raw["direction"]),
+                                "direction": direction,
                                 "entry_time": now,
                                 "exit_time": pd.NaT,
-                                "risk_amount": 0.0,
+                                "logical_entry": logical_entry,
+                                "execution_entry": None,
+                                "logical_sl": logical_stop,
+                                "execution_sl": None,
+                                "logical_tp": logical_target,
+                                "execution_tp": logical_target,
+                                "spread_points": spread_points,
+                                "risk_before_execution": 0.0,
                                 "volume_lots": 0.0,
-                                "gross_pnl": 0.0,
-                                "costs": 0.0,
-                                "pnl": 0.0,
+                                "reason": "max_total_open_risk_exceeded",
                                 "status": "skipped_max_total_open_risk",
                             }
                         )
                         continue
 
-                    equity_before = _mark_equity(balance, active, float(bar.open), now)
-
-                    strategy_entry = float(raw["entry_price"])
                     slippage = float(cfg.entry_slippage_price)
                     entry = (
-                        strategy_entry + slippage
-                        if str(raw["direction"]) == "long"
-                        else strategy_entry - slippage
+                        ask_open + slippage
+                        if direction == "long"
+                        else bid_open - slippage
                     )
-                    stop = float(raw["stop_price"])
-                    risk_distance = abs(entry - stop)
+                    stop = (
+                        logical_stop - spread_price
+                        if direction == "long"
+                        else logical_stop + spread_price
+                    )
+                    invalid_execution_stop = (
+                        stop >= entry
+                        if direction == "long"
+                        else stop <= entry
+                    )
+                    if invalid_execution_stop:
+                        skipped.add(setup_id)
+                        trade_rows.append(
+                            {
+                                "setup_id": setup_id,
+                                "strategy": str(raw.get("strategy", "")),
+                                "direction": direction,
+                                "entry_time": now,
+                                "exit_time": pd.NaT,
+                                "logical_entry": logical_entry,
+                                "execution_entry": entry,
+                                "logical_sl": logical_stop,
+                                "execution_sl": stop,
+                                "logical_tp": logical_target,
+                                "execution_tp": logical_target,
+                                "spread_points": spread_points,
+                                "slippage_price": slippage,
+                                "risk_before_execution": 0.0,
+                                "volume_lots": 0.0,
+                                "reason": "invalid_execution_stop",
+                                "status": "skipped_invalid_stop",
+                            }
+                        )
+                        continue
+                    risk_distance = (
+                        entry - stop if direction == "long" else stop - entry
+                    )
 
                     selected_risk_fraction: float | None = None
                     risk_amount = 0.0
@@ -546,13 +676,7 @@ def simulate_portfolio_backtest(
 
                     spread = float(getattr(bar, "spread", 0.0) or 0.0)
                     entry_costs = (
-                        _spread_cost(
-                            spread,
-                            point=cfg.point,
-                            contract_size=cfg.contract_size,
-                            volume_lots=volume,
-                        )
-                        + _commission(
+                        _commission(
                             entry * cfg.contract_size * volume,
                             _commission_rate_for_timestamp(now, cfg),
                         )
@@ -564,14 +688,20 @@ def simulate_portfolio_backtest(
                         direction=str(raw["direction"]),
                         entry_time=now,
                         entry_price=entry,
-                        strategy_entry_price=strategy_entry,
+                        strategy_entry_price=logical_entry,
+                        logical_stop=logical_stop,
                         original_stop=stop,
+                        logical_target=logical_target,
+                        execution_target=logical_target,
                         current_stop=None if rollover else stop,
                         risk_distance=risk_distance,
                         risk_amount=risk_amount,
+                        risk_before_execution=risk_amount,
                         risk_fraction=float(selected_risk_fraction),
                         volume_lots=volume,
+                        contract_size=cfg.contract_size,
                         entry_spread_points=spread,
+                        slippage_price=slippage,
                         remaining_fraction=1.0,
                         stop_moved_to_be=False,
                         target_events=_targets_for_plan(pd.Series(raw)),
@@ -587,8 +717,16 @@ def simulate_portfolio_backtest(
         # Direction-specific adverse mark for every open position. This is the
         # conservative intrabar equity mark used for drawdown analytics.
         current_equity = float(balance)
+        spread_price = (
+            max(0.0, float(getattr(bar, "spread", 0.0) or 0.0))
+            * cfg.point
+        )
         for pos in active.values():
-            adverse_price = float(bar.low) if pos.direction == "long" else float(bar.high)
+            adverse_price = (
+                float(bar.low)
+                if pos.direction == "long"
+                else float(bar.high) + spread_price
+            )
             current_equity += _floating_pnl(pos, adverse_price, now)
 
         peak_equity = max(peak_equity, current_equity)
@@ -604,7 +742,9 @@ def simulate_portfolio_backtest(
                 "equity": float(current_equity),
                 "daily_start_balance": float(daily_start_balance),
                 "open_positions": int(len(active)),
-                "open_risk_fraction": float(sum(pos.open_risk_fraction() for pos in active.values())),
+                "open_risk_fraction": float(
+                    sum(pos.open_risk_fraction() for pos in active.values())
+                ),
                 "peak_equity": float(peak_equity),
                 "drawdown": float(current_equity - peak_equity),
                 "daily_drawdown": float(daily_dd),
@@ -656,15 +796,26 @@ def _commission_rate_for_timestamp(ts: pd.Timestamp, cfg: PortfolioBacktestConfi
 def _floating_pnl(pos: _Position, price: float, now: pd.Timestamp) -> float:
     if pos.remaining_fraction <= 1e-12:
         return 0.0
-    rr = _price_r(pos.direction, pos.entry_price, price, pos.risk_distance)
-    # Realized partial P/L and costs are already reflected in balance when a
-    # target is closed. Only the remaining open fraction is marked to market.
-    return float(pos.risk_amount * pos.remaining_fraction * rr)
+    direction_sign = 1.0 if pos.direction == "long" else -1.0
+    return float(
+        (float(price) - pos.entry_price)
+        * direction_sign
+        * pos.contract_size
+        * pos.volume_lots
+        * pos.remaining_fraction
+    )
 
 
-def _mark_equity(balance: float, active: dict[str, _Position], price: float, now: pd.Timestamp) -> float:
+def _mark_equity(
+    balance: float,
+    active: dict[str, _Position],
+    bid_price: float,
+    ask_price: float,
+    now: pd.Timestamp,
+) -> float:
     total = float(balance)
     for pos in active.values():
+        price = bid_price if pos.direction == "long" else ask_price
         total += _floating_pnl(pos, price, now)
     return total
 
@@ -673,45 +824,30 @@ def _close_fraction(
     pos: _Position,
     fraction: float,
     exit_price: float,
-    exit_spread_points: float,
     exit_time: pd.Timestamp,
     balance_holder: dict[str, float],
     *,
     cfg: PortfolioBacktestConfig,
-    force_stop: bool = False,
-    target_r_override: float | None = None,
 ) -> None:
     close_frac = min(max(float(fraction), 0.0), pos.remaining_fraction)
     if close_frac <= 0:
         return
 
+    direction_sign = 1.0 if pos.direction == "long" else -1.0
     gross = (
-        -pos.risk_amount * close_frac
-        if force_stop and not pos.stop_moved_to_be
-        else 0.0
-        if force_stop and pos.stop_moved_to_be
-        else pos.risk_amount
+        (float(exit_price) - pos.entry_price)
+        * direction_sign
+        * pos.contract_size
+        * pos.volume_lots
         * close_frac
-        * (
-            float(target_r_override)
-            if target_r_override is not None
-            else _price_r(pos.direction, pos.entry_price, float(exit_price), pos.risk_distance)
-        )
     )
 
-    spread = _spread_cost(
-        exit_spread_points,
-        point=cfg.point,
-        contract_size=cfg.contract_size,
-        volume_lots=pos.volume_lots,
-        fraction=close_frac,
-    )
     rate = _commission_rate_for_timestamp(exit_time, cfg)
     commission = _commission(
         float(exit_price) * cfg.contract_size * pos.volume_lots * close_frac,
         rate,
     )
-    costs = spread + commission
+    costs = commission
     balance_holder["balance"] += gross - costs
     pos.realized_gross_pnl += gross
     pos.realized_costs += costs
@@ -733,10 +869,21 @@ def _trade_record(
         "exit_time": exit_time,
         "strategy_entry_price": pos.strategy_entry_price,
         "execution_entry_price": pos.entry_price,
-        "slippage_price": abs(pos.entry_price - pos.strategy_entry_price),
+        "logical_entry": pos.strategy_entry_price,
+        "execution_entry": pos.entry_price,
+        "logical_sl": pos.logical_stop,
+        "execution_sl": pos.original_stop,
+        "logical_tp": pos.logical_target,
+        "execution_tp": pos.execution_target,
+        "spread_points": pos.entry_spread_points,
+        "risk_before_execution": pos.risk_before_execution,
+        "slippage_price": pos.slippage_price,
         "entry_price": pos.entry_price,
         "exit_price": exit_price,
         "risk_amount": pos.risk_amount,
+        "execution_risk_amount": (
+            pos.risk_distance * pos.contract_size * pos.volume_lots
+        ),
         "risk_fraction": pos.risk_fraction,
         "volume_lots": pos.volume_lots,
         "gross_pnl": pos.realized_gross_pnl,

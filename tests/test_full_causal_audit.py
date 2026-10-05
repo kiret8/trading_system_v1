@@ -394,6 +394,11 @@ def test_live_news_gate_uses_signal_availability_not_candle_open(monkeypatch) ->
                 risk_amount=0.0,
                 estimated_total_open_risk=0.0,
                 reason="stop_after_gate_test",
+                execution_entry_price=None,
+                execution_stop_price=None,
+                execution_target_price=None,
+                spread_points=None,
+                risk_before_execution=0.0,
             )
 
     monkeypatch.setattr(runner_module, "setup_reading_allowed", gate)

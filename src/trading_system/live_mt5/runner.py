@@ -490,8 +490,11 @@ class LiveMT5Runner:
             )
             return
 
-        entry_allowed, entry_reason = setup_reading_allowed(
-            pd.Timestamp(plan.entry_time),
+        signal_available_time = (
+            pd.Timestamp(plan.entry_time) + pd.Timedelta(minutes=5)
+        )
+        signal_allowed, signal_reason = setup_reading_allowed(
+            signal_available_time,
             news_events,
         )
         now_allowed, now_reason = setup_reading_allowed(
@@ -499,12 +502,13 @@ class LiveMT5Runner:
             news_events,
         )
 
-        if not entry_allowed or not now_allowed:
+        if not signal_allowed or not now_allowed:
             self.audit.write(
                 "entry_gate_blocked",
                 setup_id=plan.setup_id,
                 strategy=plan.strategy,
-                entry_reason=entry_reason,
+                signal_available_time=signal_available_time,
+                signal_reason=signal_reason,
                 now_reason=now_reason,
             )
             return

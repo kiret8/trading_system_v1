@@ -56,8 +56,10 @@ def test_levels_at_is_causal_for_any_timestamp_resolution(unit):
     h1 = pd.DataFrame(
         {"timestamp": ts, "open": 1.0, "high": np.arange(100, dtype=float), "low": -np.arange(100, dtype=float), "close": 1.0}
     )
-    when = pd.Timestamp("2025-01-01 10:00", tz="UTC")
-    levels = dict((name, value) for value, name in _levels_at(when, h1=h1))
-    # bars up to and including index 10 only; later bars must not leak in
+    available_at = pd.Timestamp("2025-01-01 11:00", tz="UTC")
+    levels = dict(
+        (name, value) for value, name in _levels_at(available_at, h1=h1)
+    )
+    # The index-10 H1 candle closes at 11:00; index 11 is not yet available.
     assert levels["H1_swing_high"] == 10.0
     assert levels["H1_swing_low"] == -10.0

@@ -6,7 +6,11 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .utils import prep, as_bool, make_setup_id
-from .context import latest_at_or_before, infer_direction
+from .context import (
+    candle_availability_times,
+    infer_direction,
+    latest_at_or_before,
+)
 
 SKOPJE = ZoneInfo("Europe/Skopje")
 DEFAULT_XAUUSD_SL_BUFFER = 0.25
@@ -89,17 +93,24 @@ def _time_in_killzone(ts: pd.Timestamp) -> bool:
     return (8 * 60 <= hm < 11 * 60) or (14 * 60 <= hm < 17 * 60)
 
 
-def _confirmed_pivots(frame: pd.DataFrame, *, left: int = 2, right: int = 2):
+def _confirmed_pivots(
+    frame: pd.DataFrame,
+    *,
+    timeframe: str,
+    left: int = 2,
+    right: int = 2,
+):
     """Return causally confirmed pivots as (available_at, pivot_at, price)."""
     x = prep(frame)
+    availability_times = candle_availability_times(x["timestamp"], timeframe)
     highs: list[tuple[pd.Timestamp, pd.Timestamp, float]] = []
     lows: list[tuple[pd.Timestamp, pd.Timestamp, float]] = []
     for i in range(left, len(x) - right):
         hi = float(x.high.iat[i]); lo = float(x.low.iat[i])
         if hi >= float(x.high.iloc[i-left:i].max()) and hi >= float(x.high.iloc[i+1:i+right+1].max()):
-            highs.append((x.timestamp.iat[i+right], x.timestamp.iat[i], hi))
+            highs.append((availability_times[i + right], x.timestamp.iat[i], hi))
         if lo <= float(x.low.iloc[i-left:i].min()) and lo <= float(x.low.iloc[i+1:i+right+1].min()):
-            lows.append((x.timestamp.iat[i+right], x.timestamp.iat[i], lo))
+            lows.append((availability_times[i + right], x.timestamp.iat[i], lo))
     return highs, lows
 
 
@@ -131,8 +142,8 @@ def build_liquidity_pools(d1: pd.DataFrame, h1: pd.DataFrame, m15: pd.DataFrame,
         ts = pd.Timestamp(week.index[i], tz="UTC") if pd.Timestamp(week.index[i]).tzinfo is None else pd.Timestamp(week.index[i])
         rows.append({"available_at": ts, "kind": "PWH", "level": float(week.high.iat[i-1]), "source": "previous_week"})
         rows.append({"available_at": ts, "kind": "PWL", "level": float(week.low.iat[i-1]), "source": "previous_week"})
-    h_highs, h_lows = _confirmed_pivots(h)
-    m_highs, m_lows = _confirmed_pivots(m)
+    h_highs, h_lows = _confirmed_pivots(h, timeframe="H1")
+    m_highs, m_lows = _confirmed_pivots(m, timeframe="M15")
     rows.extend(_eq_pools(h_highs, "EQH", eq_tolerance, "h1_equal_highs"))
     rows.extend(_eq_pools(h_lows, "EQL", eq_tolerance, "h1_equal_lows"))
     rows.extend(_eq_pools(m_highs, "M15_EQH", eq_tolerance, "m15_equal_highs"))
@@ -163,7 +174,7 @@ def _latest_htf_bias(ts, d1, h4, h1, pivots, d1_feature=None, h4_feature=None, h
     for tf, raw, feat in (("D1", d1, d1_feature), ("H4", h4, h4_feature), ("H1", h1, h1_feature)):
         d = None
         if feat is not None and not feat.empty:
-            d = infer_direction(latest_at_or_before(feat, ts))
+            d = infer_direction(latest_at_or_before(feat, ts, timeframe=tf))
         if not d:
             d = _structure_bias_from_pivots(ts, *pivots[tf])
         vals[tf] = d
@@ -171,7 +182,11 @@ def _latest_htf_bias(ts, d1, h4, h1, pivots, d1_feature=None, h4_feature=None, h
 
 
 def _swing_range_at(ts, h4, d1, *, h4_pivots=None):
-    highs, lows = h4_pivots if h4_pivots is not None else _confirmed_pivots(h4)
+    highs, lows = (
+        h4_pivots
+        if h4_pivots is not None
+        else _confirmed_pivots(h4, timeframe="H4")
+    )
     t = pd.Timestamp(ts)
     ht = [r[0] for r in highs]; lt = [r[0] for r in lows]
     hi = bisect_right(ht, t); li = bisect_right(lt, t)
@@ -363,10 +378,11 @@ class _PivotCache:
             self.prefix_max_idx[i] = best_idx
 
 
-def _direction_arrays_at_times(times, raw, feature, pivot_cache):
+def _direction_arrays_at_times(times, raw, feature, pivot_cache, *, timeframe=None):
     """Return causal direction arrays, feature-first with pivot fallback."""
     import numpy as np
 
+    times = _as_ns_ints(times)
     out = np.empty(len(times), dtype=object)
     out[:] = None
     def apply_source(source):
@@ -375,7 +391,12 @@ def _direction_arrays_at_times(times, raw, feature, pivot_cache):
         x = source.copy()
         x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
         x = x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
-        src_ns = _as_ns_ints(x["timestamp"].array.asi8)
+        source_times = (
+            candle_availability_times(x["timestamp"], timeframe)
+            if timeframe is not None
+            else x["timestamp"]
+        )
+        src_ns = _as_ns_ints(source_times.asi8)
         pos = np.searchsorted(src_ns, times, side="right") - 1
         valid = pos >= 0
         for idx in np.flatnonzero(valid):
@@ -401,8 +422,9 @@ def _direction_arrays_at_times(times, raw, feature, pivot_cache):
     return out
 
 
-def _liquidity_sweep_flags_at_times(times, raw, feature):
+def _liquidity_sweep_flags_at_times(times, raw, feature, *, timeframe=None):
     import numpy as np
+    times = _as_ns_ints(times)
     out = np.zeros(len(times), dtype=bool)
     for source in (feature, raw):
         if source is None or source.empty or "timestamp" not in source.columns:
@@ -410,7 +432,12 @@ def _liquidity_sweep_flags_at_times(times, raw, feature):
         x = source.copy()
         x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
         x = x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
-        src_ns = _as_ns_ints(x["timestamp"].array.asi8)
+        source_times = (
+            candle_availability_times(x["timestamp"], timeframe)
+            if timeframe is not None
+            else x["timestamp"]
+        )
+        src_ns = _as_ns_ints(source_times.asi8)
         pos = np.searchsorted(src_ns, times, side="right") - 1
         for idx in np.flatnonzero(pos >= 0):
             row = x.iloc[int(pos[idx])]
@@ -849,11 +876,11 @@ def generate_smc_setups(
             diagnostics.update(diag)
         return []
 
-    d1_highs, d1_lows = _confirmed_pivots(D1)
-    h4_highs, h4_lows = _confirmed_pivots(H4)
-    h1_highs, h1_lows = _confirmed_pivots(H1)
-    m15_highs, m15_lows = _confirmed_pivots(M15)
-    m5_highs, m5_lows = _confirmed_pivots(M5)
+    d1_highs, d1_lows = _confirmed_pivots(D1, timeframe="D1")
+    h4_highs, h4_lows = _confirmed_pivots(H4, timeframe="H4")
+    h1_highs, h1_lows = _confirmed_pivots(H1, timeframe="H1")
+    m15_highs, m15_lows = _confirmed_pivots(M15, timeframe="M15")
+    m5_highs, m5_lows = _confirmed_pivots(M5, timeframe="M5")
 
     d1_high_cache, d1_low_cache = _PivotCache(d1_highs), _PivotCache(d1_lows)
     h4_high_cache, h4_low_cache = _PivotCache(h4_highs), _PivotCache(h4_lows)
@@ -898,9 +925,15 @@ def generate_smc_setups(
         m5_kz = np.ones(len(M5), dtype=bool)
 
     # Feature-first D1/H4 bias is resolved once for all M15 bars.
-    d1_dir = _direction_arrays_at_times(m15_ts_ns, D1, d1_feature, _PivotCache(d1_highs + []))
-    h4_dir = _direction_arrays_at_times(m15_ts_ns, H4, h4_feature, _PivotCache(h4_highs + []))
-    h4_sweep = _liquidity_sweep_flags_at_times(m15_ts_ns, H4, h4_feature)
+    d1_dir = _direction_arrays_at_times(
+        m15_ts_ns, D1, d1_feature, _PivotCache(d1_highs + []), timeframe="D1"
+    )
+    h4_dir = _direction_arrays_at_times(
+        m15_ts_ns, H4, h4_feature, _PivotCache(h4_highs + []), timeframe="H4"
+    )
+    h4_sweep = _liquidity_sweep_flags_at_times(
+        m15_ts_ns, H4, h4_feature, timeframe="H4"
+    )
     # Replace generic pivot fallback from a single-side cache with true swing-pair fallback.
     for arr, high_cache, low_cache in ((d1_dir, d1_high_cache, d1_low_cache), (h4_dir, h4_high_cache, h4_low_cache)):
         for idx in np.flatnonzero(pd.isna(arr)):

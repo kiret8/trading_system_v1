@@ -19,6 +19,12 @@ DIRECTION_COLUMNS = (
 )
 STATE_COLUMNS = ("state", "context_state", "market_state", "trend_state")
 SCORE_COLUMNS = ("score", "mean_score", "htf_mean_score", "agreement", "htf_agreement")
+TIMEFRAME_DURATIONS = {
+    "H4": pd.Timedelta(hours=4),
+    "H1": pd.Timedelta(hours=1),
+    "M15": pd.Timedelta(minutes=15),
+    "M5": pd.Timedelta(minutes=5),
+}
 
 
 def _norm_direction(value: Any) -> str | None:
@@ -37,16 +43,39 @@ def _norm_direction(value: Any) -> str | None:
     return None
 
 
-def latest_at_or_before(df: pd.DataFrame | None, ts) -> pd.Series | None:
+def candle_availability_times(timestamps, timeframe: str) -> pd.DatetimeIndex:
+    """Return UTC close times for OHLC rows labeled by their open time."""
+    tf = str(timeframe).upper()
+    values = pd.DatetimeIndex(pd.to_datetime(timestamps, utc=True, errors="raise"))
+    if tf == "D1":
+        local = values.tz_convert("Europe/Athens")
+        return (local + pd.DateOffset(days=1)).tz_convert("UTC")
+    try:
+        duration = TIMEFRAME_DURATIONS[tf]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported timeframe: {timeframe}") from exc
+    return values + duration
+
+
+def latest_at_or_before(
+    df: pd.DataFrame | None,
+    ts,
+    *,
+    timeframe: str | None = None,
+) -> pd.Series | None:
     if df is None or df.empty or "timestamp" not in df.columns:
         return None
-    x = df
-    if not pd.api.types.is_datetime64_any_dtype(x["timestamp"]):
-        x = x.copy()
-        x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
-        x = x.sort_values("timestamp").drop_duplicates("timestamp", keep="last")
+    x = df.copy()
+    x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
+    x = x.sort_values("timestamp").drop_duplicates("timestamp", keep="last")
+    availability = (
+        candle_availability_times(x["timestamp"], timeframe)
+        if timeframe is not None
+        else pd.DatetimeIndex(x["timestamp"])
+    )
     t = pd.Timestamp(ts)
-    pos = x["timestamp"].searchsorted(t, side="right") - 1
+    t = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    pos = availability.searchsorted(t, side="right") - 1
     if pos < 0 or pos >= len(x):
         return None
     return x.iloc[int(pos)]
@@ -121,8 +150,8 @@ def context_snapshot(
     }
     snapshot = {}
     for tf, (feature, raw) in sources.items():
-        feature_row = latest_at_or_before(feature, ts) if feature is not None and not feature.empty else None
-        raw_row = latest_at_or_before(raw, ts) if raw is not None and not raw.empty else None
+        feature_row = latest_at_or_before(feature, ts, timeframe=tf) if feature is not None and not feature.empty else None
+        raw_row = latest_at_or_before(raw, ts, timeframe=tf) if raw is not None and not raw.empty else None
         primary = summarize_row(tf, feature_row) if feature_row is not None else {"available": False, "direction": None}
         fallback = summarize_row(tf, raw_row) if raw_row is not None else {"available": False, "direction": None}
         if not primary.get("direction") and fallback.get("direction"):

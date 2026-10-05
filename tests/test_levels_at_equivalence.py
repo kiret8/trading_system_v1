@@ -1,6 +1,7 @@
 ﻿import numpy as np
 import pandas as pd
 
+from trading_system.strategy_v33.context import candle_availability_times
 from trading_system.strategy_v33.price_action_strategy import _frame, _levels_at
 
 
@@ -11,7 +12,10 @@ def _reference_trend_zone_levels(ts, trend_h1, zones_h1):
     if trend_h1 is not None and not trend_h1.empty:
         t = _frame(trend_h1)
         if not t.empty:
-            pos = int(np.searchsorted(t["timestamp"].astype("datetime64[ns, UTC]").array.asi8, target_ns, side="right"))
+            available_ns = candle_availability_times(
+                t["timestamp"], "H1"
+            ).as_unit("ns").asi8
+            pos = int(np.searchsorted(available_ns, target_ns, side="right"))
             if pos > 0:
                 row = t.iloc[pos - 1]
                 try:
@@ -28,7 +32,10 @@ def _reference_trend_zone_levels(ts, trend_h1, zones_h1):
             z[time_col] = pd.to_datetime(z[time_col], utc=True, errors="raise")
             if not z[time_col].is_monotonic_increasing:
                 z = z.sort_values(time_col)
-            pos = int(np.searchsorted(z[time_col].astype("datetime64[ns, UTC]").array.asi8, target_ns, side="right"))
+            available_ns = candle_availability_times(
+                z[time_col], "H1"
+            ).as_unit("ns").asi8
+            pos = int(np.searchsorted(available_ns, target_ns, side="right"))
             if pos > 0:
                 for _, r in z.iloc[max(0, pos - 10):pos].iterrows():
                     try:
@@ -48,6 +55,8 @@ def _probe_times(frames):
         if col is None:
             continue
         for v in pd.to_datetime(f[col], utc=True):
+            stamps.update({v - pd.Timedelta(seconds=1), v, v + pd.Timedelta(seconds=1)})
+        for v in candle_availability_times(f[col], "H1"):
             stamps.update({v - pd.Timedelta(seconds=1), v, v + pd.Timedelta(seconds=1)})
     return sorted(stamps)
 
@@ -108,7 +117,7 @@ def test_levels_at_unsorted_and_duplicate_inputs_match_reference():
 
 def test_levels_at_only_latest_ten_zones_are_used():
     zones = _zones(15)
-    ts = pd.Timestamp(zones["created_at"].iloc[-1])
+    ts = candle_availability_times(zones["created_at"], "H1")[-1]
     got = _levels_at(ts, zones_h1=zones)
     assert got == _reference_trend_zone_levels(ts, None, zones)
     assert len(got) <= 20

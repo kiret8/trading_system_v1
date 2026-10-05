@@ -40,17 +40,40 @@ TF_MINUTES = {
 }
 
 TRENDLINE_MAX_M5_AGE = 64
+PRICE_ACTION_MAX_M5_AGE = 112
 
 
 def _trendline_feature_cutoff(
     m5_frame: pd.DataFrame,
     timeframe: str,
+    *,
+    max_m5_age: int = TRENDLINE_MAX_M5_AGE,
 ) -> pd.Timestamp:
-    """Retain all breaks whose closing time can remain inside the lifecycle."""
+    """Earliest event-bar label whose close can remain inside the lifecycle."""
     close_lag = TF_MINUTES[timeframe] // TF_MINUTES["M5"]
-    history = TRENDLINE_MAX_M5_AGE + close_lag
+    history = int(max_m5_age) + close_lag
     position = max(0, len(m5_frame) - 1 - history)
     return pd.Timestamp(m5_frame["timestamp"].iloc[position])
+
+
+def _trendline_feature_start(
+    m5_frame: pd.DataFrame,
+    timeframe: str,
+    source_frame: pd.DataFrame,
+    *,
+    max_m5_age: int,
+) -> pd.Timestamp:
+    """Include one source bar before the oldest eligible event for crossings."""
+    event_cutoff = _trendline_feature_cutoff(
+        m5_frame,
+        timeframe,
+        max_m5_age=max_m5_age,
+    )
+    source_ts = pd.to_datetime(
+        source_frame["timestamp"], utc=True, errors="raise"
+    ).astype("datetime64[ns, UTC]")
+    position = int(source_ts.searchsorted(event_cutoff, side="left"))
+    return pd.Timestamp(source_ts.iloc[max(0, position - 1)])
 
 
 class CausalCycleCache:
@@ -68,10 +91,30 @@ class CausalCycleCache:
     def _signature(frame: pd.DataFrame) -> tuple:
         if frame is None or frame.empty:
             return (0, None, None)
+        time_column = next(
+            (
+                column
+                for column in (
+                    "timestamp",
+                    "created_at",
+                    "event_at",
+                    "origin_timestamp",
+                )
+                if column in frame.columns
+            ),
+            None,
+        )
+        if time_column is None:
+            return (
+                len(frame),
+                tuple(frame.columns),
+                frame.index[0],
+                frame.index[-1],
+            )
         return (
             len(frame),
-            frame["timestamp"].iloc[0],
-            frame["timestamp"].iloc[-1],
+            frame[time_column].iloc[0],
+            frame[time_column].iloc[-1],
         )
 
     def windows(self, frames: dict[str, pd.DataFrame], observation_time: pd.Timestamp) -> dict[str, pd.DataFrame]:
@@ -92,13 +135,20 @@ class CausalCycleCache:
                 out[tf] = candidate
         return out
 
-    def _feature(self, name: str, frame: pd.DataFrame, builder) -> pd.DataFrame:
-        key = (name, self._signature(frame))
+    def _feature(
+        self,
+        name: str,
+        frame: pd.DataFrame,
+        builder,
+        *,
+        cache_context: tuple = (),
+    ) -> pd.DataFrame:
+        key = (self._signature(frame), cache_context)
         cached = self._feature_cache.get(name)
-        if cached is not None and cached[0] == key[1]:
+        if cached is not None and cached[0] == key:
             return cached[1]
         value = builder(frame)
-        self._feature_cache[name] = (key[1], value)
+        self._feature_cache[name] = (key, value)
         return value
 
     def features(self, windows: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
@@ -163,8 +213,18 @@ class CausalCycleCache:
         # Trendline outputs are only consumed for origins that can still
         # reach the current M5 cycle. The detector retains exactly the historical
         # pivots needed to reconstruct the same active lines at that cutoff.
-        h1_trend_cutoff = _trendline_feature_cutoff(windows["M5"], "H1")
-        m15_trend_cutoff = _trendline_feature_cutoff(windows["M5"], "M15")
+        h1_trend_cutoff = _trendline_feature_start(
+            windows["M5"],
+            "H1",
+            windows["H1"],
+            max_m5_age=PRICE_ACTION_MAX_M5_AGE,
+        )
+        m15_trend_cutoff = _trendline_feature_start(
+            windows["M5"],
+            "M15",
+            windows["M15"],
+            max_m5_age=TRENDLINE_MAX_M5_AGE,
+        )
         trend_cutoffs = {"H1": h1_trend_cutoff, "M15": m15_trend_cutoff}
         for tf in ("H1", "M15"):
             cutoff = trend_cutoffs[tf]
@@ -176,6 +236,7 @@ class CausalCycleCache:
                     min_touches=3,
                     min_timestamp=cutoff,
                 ),
+                cache_context=(cutoff,),
             )
 
         out["supply_demand_H1"] = self._feature(
@@ -196,6 +257,13 @@ class CausalCycleCache:
 
         pa_key = ("pa_origins",) + tuple(
             self._signature(windows[tf]) for tf in ("D1", "H4", "H1")
+        ) + tuple(
+            self._signature(features.get(name))
+            for name in (
+                "price_action_H1",
+                "trendlines_H1",
+                "supply_demand_H1",
+            )
         )
         pa_cached = self._origin_cache.get("pa_origins")
         pa = pa_cached[1] if pa_cached is not None and pa_cached[0] == pa_key else None
@@ -213,12 +281,19 @@ class CausalCycleCache:
 
         tl_key = ("tl_origins",) + tuple(
             self._signature(windows[tf]) for tf in ("H1", "M15")
+        ) + tuple(
+            self._signature(features.get(name))
+            for name in ("trendlines_H1", "trendlines_M15")
         )
         tl_cached = self._origin_cache.get("tl_origins")
         tl = tl_cached[1] if tl_cached is not None and tl_cached[0] == tl_key else None
         if tl is None:
             # One shared cutoff must preserve the longer H1 bar-close offset.
-            tl_cutoff = _trendline_feature_cutoff(windows["M5"], "H1")
+            tl_cutoff = _trendline_feature_cutoff(
+                windows["M5"],
+                "H1",
+                max_m5_age=TRENDLINE_MAX_M5_AGE,
+            )
             tl = build_trendline_origins(
                 features.get("trendlines_H1"),
                 features.get("trendlines_M15"),
@@ -292,8 +367,11 @@ def _causal_closed_window(
     if frame.empty:
         return frame.iloc[0:0].copy()
     duration = pd.Timedelta(minutes=TF_MINUTES[timeframe])
-    cutoff = observation_time - duration
-    idx = frame["timestamp"].searchsorted(cutoff, side="right")
+    cutoff = pd.Timestamp(observation_time) - duration
+    timestamps = pd.to_datetime(
+        frame["timestamp"], utc=True, errors="raise"
+    ).astype("datetime64[ns, UTC]")
+    idx = timestamps.searchsorted(cutoff, side="right")
     start = max(0, int(idx) - int(max_bars))
     # Feature/strategy helpers use positional .iloc access. Reset the sliced
     # window index so reusing already-normalized frames is safe.
@@ -447,7 +525,10 @@ def _attach_execution_and_fundamental_context(
 ) -> list[dict]:
     rows: list[dict] = []
     for plan in plans:
-        signal_allowed, signal_reason = setup_reading_allowed(signal_time, news)
+        signal_available_time = pd.Timestamp(execution_time)
+        signal_allowed, signal_reason = setup_reading_allowed(
+            signal_available_time, news
+        )
         execution_allowed, execution_reason = setup_reading_allowed(
             execution_time, news
         )
@@ -461,6 +542,7 @@ def _attach_execution_and_fundamental_context(
         )
         row = dict(plan.__dict__)
         row["signal_time"] = pd.Timestamp(signal_time)
+        row["signal_available_time"] = signal_available_time
         row["live_execution_time"] = pd.Timestamp(execution_time)
 
         # Preserve the production strategy entry model exactly. The M1 open
@@ -687,13 +769,19 @@ def main() -> None:
     # Causal invariants: plans cannot execute before the candle closes, and
     # the fundamental snapshot is taken at the same logical moment as live
     # execution. The raw signal candle timestamp remains preserved separately.
-    execution_ok = plans["live_execution_time"] > plans["signal_time"]
+    execution_ok = (
+        plans["signal_available_time"] > plans["signal_time"]
+    ) & (
+        plans["live_execution_time"] >= plans["signal_available_time"]
+    )
     if not bool(execution_ok.all()):
         raise SystemExit("Causal execution invariant failed.")
     snapshot_times = pd.to_datetime(
         plans["live_execution_time"], utc=True
     )
-    if snapshot_times.lt(pd.to_datetime(plans["signal_time"], utc=True)).any():
+    if snapshot_times.lt(
+        pd.to_datetime(plans["signal_available_time"], utc=True)
+    ).any():
         raise SystemExit("Fundamental snapshot timestamp is not causal.")
 
     plans_path = output_dir / "generated_production_trade_plans.parquet"
@@ -702,7 +790,8 @@ def main() -> None:
 
     audit_cols = [
         "setup_id", "strategy", "direction", "signal_time",
-        "live_execution_time", "execution_mark_price_m1_open",
+        "signal_available_time", "live_execution_time",
+        "execution_mark_price_m1_open",
         "fundamental_available", "gold_bias",
         "usd_bias", "geopolitical_risk", "inflation_pressure",
         "monetary_policy_bias", "energy_pressure", "macro_confidence",

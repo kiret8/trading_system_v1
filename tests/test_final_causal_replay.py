@@ -102,6 +102,9 @@ def test_final_replay_keeps_signal_and_live_execution_timestamps_separate() -> N
 
     assert len(out) == 1
     assert out[0]["signal_time"] == pd.Timestamp("2026-10-02 12:30:00+00:00")
+    assert out[0]["signal_available_time"] == pd.Timestamp(
+        "2026-10-02 12:35:00+00:00"
+    )
     assert out[0]["live_execution_time"] == pd.Timestamp("2026-10-02 12:35:00+00:00")
     assert out[0]["entry_time"] == pd.Timestamp("2026-10-02 12:35:00+00:00")
     assert out[0]["execution_mark_price_m1_open"] == 2001.0

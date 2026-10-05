@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import pandas as pd
 import numpy as np
+from .context import candle_availability_times
 from .utils import as_bool
 
 PATTERN_TOKENS = ("ENGULF", "REJECTION", "PINBAR", "OUTSIDE", "INSIDE_BREAK", "BREAK_RETEST")
@@ -260,14 +261,20 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
     """Precompute causal level lookups once for a batch of PA origins."""
     context = {"frames": {}, "trend": None, "zones": None}
 
-    for tf, frame, lb in (("D1", d1, 20), ("H4", h4, 30), ("H1", h1, 50)):
+    for tf, frame, lb in (
+        ("D1", d1, 20),
+        ("H4", h4, 30),
+        ("H1", h1, 50),
+    ):
         x = _frame(frame)
         if x.empty:
             continue
         # Rolling lookup reproduces the historical last-lb-rows semantics
         # without slicing a DataFrame for every candidate timestamp.
         context["frames"][tf] = {
-            "ts": x["timestamp"].astype("datetime64[ns, UTC]").array.asi8,
+            "ts": candle_availability_times(
+                x["timestamp"], tf
+            ).as_unit("ns").asi8,
             "high_max": x["high"].astype(float).rolling(lb, min_periods=1).max().to_numpy(),
             "low_min": x["low"].astype(float).rolling(lb, min_periods=1).min().to_numpy(),
         }
@@ -276,7 +283,9 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
         t = _frame(trend_h1)
         if not t.empty:
             context["trend"] = {
-                "ts": t["timestamp"].astype("datetime64[ns, UTC]").array.asi8,
+                "ts": candle_availability_times(
+                    t["timestamp"], "H1"
+                ).as_unit("ns").asi8,
                 "levels": _trend_row_levels(t),
             }
 
@@ -292,17 +301,19 @@ def _prepare_level_context(*, d1=None, h4=None, h1=None, trend_h1=None, zones_h1
             if not z[time_col].is_monotonic_increasing:
                 z = z.sort_values(time_col)
             context["zones"] = {
-                "ts": z[time_col].astype("datetime64[ns, UTC]").array.asi8,
+                "ts": candle_availability_times(
+                    z[time_col], "H1"
+                ).as_unit("ns").asi8,
                 "levels": _zone_row_levels(z),
             }
 
     return context
 
 
-def _levels_at(ts, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None, prepared=None):
-    """Collect causal nearby levels from higher timeframes and existing level engines."""
+def _levels_at(available_at, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None, prepared=None):
+    """Collect only levels whose source candle had closed by ``available_at``."""
     levels: list[tuple[float, str]] = []
-    target_ns = pd.Timestamp(ts).value
+    target_ns = pd.Timestamp(available_at).value
 
     if prepared is None:
         prepared = _prepare_level_context(
@@ -423,7 +434,8 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
             row = row_map.loc[ts] if row_map is not None and ts in row_map.index else None
             if row is None:
                 continue
-            levels = _levels_at(ts, d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1, prepared=level_context)
+            origin_time, available_at = _origin_times(ts, "H1")
+            levels = _levels_at(available_at, d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1, prepared=level_context)
             seen = set()
             for pat, direction in pats:
                 near, level = _near_key_level(row, levels=levels, atr_value=atr_map.get(ts), direction=direction)
@@ -435,7 +447,6 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
                 if key in seen:
                     continue
                 seen.add(key)
-                origin_time, available_at = _origin_times(ts, "H1")
                 rows.append({
                     "timestamp": ts,
                     "origin_time": origin_time,

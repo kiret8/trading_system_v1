@@ -1,10 +1,15 @@
 import pandas as pd
-from trading_system.strategy_v33.context import context_snapshot, context_compatibility
+from trading_system.strategy_v33.context import (
+    candle_availability_times,
+    context_compatibility,
+    context_snapshot,
+)
 from trading_system.strategy_v33.david_paul_reverse import build_reverse_divergence_setups, find_confirmation, find_execution_trigger, _pivot_pair_reference
 
 
 def raw(tf, direction=None, n=30):
-    ts = pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC")
+    freq = {"D1": "1D", "H4": "4h", "H1": "1h"}[tf]
+    ts = pd.date_range("2024-01-01", periods=n, freq=freq, tz="UTC")
     close = pd.Series(range(n), dtype=float) + 100
     return pd.DataFrame({"timestamp": ts, "open": close, "high": close+1, "low": close-1, "close": close, "is_complete": True, "structure_direction": direction})
 
@@ -13,7 +18,7 @@ def test_context_is_causal_and_no_forward_fill():
     d1 = raw("D1", "bullish")
     h4 = raw("H4", "bullish")
     h1 = raw("H1", "bullish")
-    ts = d1.timestamp.iloc[10] + pd.Timedelta(minutes=30)
+    ts = candle_availability_times(d1.timestamp, "D1")[10]
     snap = context_snapshot(ts, d1=d1, h4=h4, h1=h1)
     assert snap["D1"]["direction"] == "bullish"
     assert context_compatibility(snap, "bullish") == "aligned"
@@ -94,7 +99,7 @@ def test_trendline_break_receives_all_mtf_context(monkeypatch):
     smc15 = pd.DataFrame(columns=["timestamp", "direction", "event"])
     st15 = pa15.copy()
     pa5 = pd.DataFrame([{
-        "timestamp": origin_ts + pd.Timedelta(minutes=20),
+        "timestamp": origin_ts + pd.Timedelta(minutes=35),
         "direction": "bullish",
         "event": "ENGULF",
     }])
@@ -136,19 +141,19 @@ def test_price_action_receives_all_mtf_context(monkeypatch):
         "event": "ENGULF",
     }])
     pa15 = pd.DataFrame([{
-        "timestamp": origin_ts + pd.Timedelta(minutes=15),
+        "timestamp": origin_ts + pd.Timedelta(hours=1),
         "direction": "bullish",
         "event": "ENGULF",
     }])
     smc15 = pd.DataFrame(columns=["timestamp", "direction", "event"])
     st15 = pa15.copy()
     pa5 = pd.DataFrame([{
-        "timestamp": origin_ts + pd.Timedelta(minutes=20),
+        "timestamp": origin_ts + pd.Timedelta(hours=1, minutes=20),
         "direction": "bullish",
         "event": "ENGULF",
     }])
 
-    base = _ohlc(n=12)
+    base = _ohlc(n=36)
     ctx_d1 = _ohlc(freq="1D", n=3)
     ctx_h4 = _ohlc(freq="4h", n=3)
     ctx_h1 = _ohlc(freq="1h", n=3)

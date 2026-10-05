@@ -323,8 +323,13 @@ def _recent_production_origins(
     if latest_pos < 0:
         return origins.iloc[0:0].copy()
 
+    age_timestamp = (
+        "availability_time"
+        if "availability_time" in origins.columns
+        else "timestamp"
+    )
     origin_ts = (
-        pd.to_datetime(origins["timestamp"], utc=True, errors="raise")
+        pd.to_datetime(origins[age_timestamp], utc=True, errors="raise")
         .astype("datetime64[ns, UTC]")
         .array.asi8
     )

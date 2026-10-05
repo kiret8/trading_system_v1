@@ -446,21 +446,31 @@ class StrategyOrchestratorV33:
             setups=pd.concat(origins,ignore_index=True).sort_values(["timestamp","setup_tf"]).drop_duplicates(["timestamp","direction","setup_tf"]).reset_index(drop=True)
         for i,o in setups.iterrows():
             sid=make_setup_id("david_paul_reverse_divergence",o.direction,o.timestamp,o.reference)
-            meta=self._context(ts=o.timestamp,direction=o.direction,d1=d1,h4=h4,h1=h1,d1_feature=d1_feature,h4_feature=h4_feature,h1_feature=h1_feature)
+            pivot_time = pd.Timestamp(o.get("pivot_time", o.timestamp))
+            availability_time = pd.Timestamp(
+                o.get("availability_time", pivot_time)
+            )
+            meta=self._context(ts=pivot_time,direction=o.direction,d1=d1,h4=h4,h1=h1,d1_feature=d1_feature,h4_feature=h4_feature,h1_feature=h1_feature)
             meta.update({"method":"user_specified_david_paul_baseline","trend_filter":"89EMA","oscillator":"stochastic_14_3_3","reverse_divergence":"price_HL_vs_oscillator_LL" if o.direction=="bullish" else "price_LH_vs_oscillator_HH","ma_value":float(o.ma_value),"setup_tf":str(o.setup_tf),"price_extreme":float(o.price_extreme)})
-            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"context",o.timestamp,None,None,"ready","d1_h4_h1_context",meta))
-            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"setup",o.timestamp,None,None,"ready",str(o.event),meta.copy()))
-            conf,creason=find_confirmation(m15,o.timestamp,o.direction,max_bars=16,allow_next_candle=False,prepared=dp_m15)
+            meta.update(
+                {
+                    "pivot_time": pivot_time.isoformat(),
+                    "availability_time": availability_time.isoformat(),
+                }
+            )
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"context",pivot_time,None,None,"ready","d1_h4_h1_context",meta))
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"setup",pivot_time,None,None,"ready",str(o.event),meta.copy()))
+            conf,creason=find_confirmation(m15,availability_time,o.direction,max_bars=16,allow_next_candle=False,prepared=dp_m15)
             if conf is None:
-                lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting",creason)); continue
-            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf.timestamp,None,"confirmed",creason,{"confirmation_modes":"stochastic|short_term_swing_break|four_bar_fractal_reversal"}))
+                lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",pivot_time,None,None,"waiting",creason,{"availability_time":availability_time.isoformat()})); continue
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",pivot_time,conf.timestamp,None,"confirmed",creason,{"confirmation_modes":"stochastic|short_term_swing_break|four_bar_fractal_reversal","availability_time":availability_time.isoformat()}))
             trigger,treason=find_execution_trigger(m5,conf.timestamp,o.direction,max_bars=24,allow_next_candle=False,prepared=m5)
             if trigger is None:
-                lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf.timestamp,None,"waiting",treason); continue
+                lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",pivot_time,conf.timestamp,None,"waiting",treason,{"availability_time":availability_time.isoformat()}); continue
             entry=float(trigger.close); stop=float(o.price_extreme); risk=abs(entry-stop)
             if risk<=0: continue
             target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
-            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"execution",o.timestamp,conf.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"divergence_pivot_extreme"}))
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"execution",pivot_time,conf.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"divergence_pivot_extreme","availability_time":availability_time.isoformat()}))
             plans.append(TradePlanV33(sid,"david_paul_reverse_divergence",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="divergence_pivot_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":f"D1|H4|H1->{str(o.setup_tf)}->M15->M5","entry_confirmation":"short_term_swing_or_4bar_fractal"}))
         return lifecycles, plans
 

@@ -44,6 +44,13 @@ def _pivot_pair_reference(timeframe, x, a, b, kind):
     return f"{timeframe}:{tb}:{kind}{ta}-{tb}"
 
 
+def _pivot_availability_time(x, pivot_index, timeframe, *, right=2):
+    """Return the close time of the last bar required to confirm a pivot."""
+    duration = pd.Timedelta(hours={"H1": 1, "H4": 4}[timeframe])
+    confirmation_bar = pivot_index + right
+    return pd.Timestamp(x.timestamp.iat[confirmation_bar]) + duration
+
+
 def _trend_ok(row):
     try:
         if row.direction == "bullish":
@@ -69,6 +76,7 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
 
     lows = _pivot_lows(x)
     highs = _pivot_highs(x)
+    timeframe = str(timeframe).upper()
     for a, b in _pairing(lows, max_gap=max_gap):
         p1, p2 = float(x.low.iat[a]), float(x.low.iat[b])
         k1, k2 = x.stoch_k.iat[a], x.stoch_k.iat[b]
@@ -80,6 +88,10 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
             if _trend_ok(r):
                 rows.append({
                     "timestamp": r.timestamp,
+                    "pivot_time": r.timestamp,
+                    "availability_time": _pivot_availability_time(
+                        x, b, timeframe
+                    ),
                     "direction": "bullish",
                     "event": "david_paul_reverse_bullish",
                     "reference": _pivot_pair_reference(timeframe, x, a, b, "HL"),
@@ -101,6 +113,10 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
             if _trend_ok(r):
                 rows.append({
                     "timestamp": r.timestamp,
+                    "pivot_time": r.timestamp,
+                    "availability_time": _pivot_availability_time(
+                        x, b, timeframe
+                    ),
                     "direction": "bearish",
                     "event": "david_paul_reverse_bearish",
                     "reference": _pivot_pair_reference(timeframe, x, a, b, "LH"),
@@ -113,7 +129,8 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
                 })
     if not rows:
         return pd.DataFrame(columns=[
-            "timestamp", "direction", "event", "reference", "setup_tf",
+            "timestamp", "pivot_time", "availability_time", "direction",
+            "event", "reference", "setup_tf",
             "price_extreme", "previous_extreme", "oscillator_previous",
             "oscillator_current", "ma_value",
         ])

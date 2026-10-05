@@ -139,6 +139,32 @@ def prepare_daily_context(events: pd.DataFrame | None) -> pd.DataFrame:
     return out
 
 
+def daily_context_missing_days(
+    events: pd.DataFrame | None,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    *,
+    warmup_hours: int = 72,
+) -> list[str]:
+    """UTC days in the replay window (plus warm-up) with no daily-context row."""
+    start = pd.Timestamp(start)
+    end = pd.Timestamp(end)
+    start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+    end = end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
+    expected = pd.date_range(
+        (start - pd.Timedelta(hours=warmup_hours)).date(),
+        (end - pd.Timedelta(days=1)).date(),
+        freq="D",
+    ).date
+    x = prepare_daily_context(events)
+    present = (
+        set(pd.to_datetime(x["day"], errors="coerce").dt.date.dropna())
+        if not x.empty and "day" in x.columns
+        else set()
+    )
+    return [day.isoformat() for day in expected if day not in present]
+
+
 def _daily_context_events_at(events: pd.DataFrame | None, now: pd.Timestamp) -> pd.DataFrame:
     x = prepare_daily_context(events)
     if x.empty:

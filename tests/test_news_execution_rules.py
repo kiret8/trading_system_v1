@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pandas as pd
 
@@ -265,3 +266,111 @@ def test_daily_gdelt_context_handles_missing_scalar_columns():
     assert out.iloc[0]["impact"] == "medium"
     assert bool(out.iloc[0]["scheduled"]) is False
     assert out.iloc[0]["source"] == "GDELT_DAILY_CONTEXT"
+
+
+def test_daily_context_missing_days_detects_truncated_context():
+    from trading_system.fundamental.replay import daily_context_missing_days
+
+    one_row = pd.DataFrame(
+        {"day": ["2025-01-06"], "available_at": ["2025-01-07T00:00:00+00:00"]}
+    )
+    start = pd.Timestamp("2025-01-08T00:00:00Z")
+    end = pd.Timestamp("2025-01-10T00:00:00Z")
+    # expected: 2025-01-05 (72h warm-up) .. 2025-01-09
+    assert daily_context_missing_days(one_row, start, end) == [
+        "2025-01-05",
+        "2025-01-07",
+        "2025-01-08",
+        "2025-01-09",
+    ]
+    full = pd.DataFrame(
+        {
+            "day": ["2025-01-05", "2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"],
+            "available_at": [f"2025-01-{d:02d}T00:00:00+00:00" for d in range(6, 11)],
+        }
+    )
+    assert daily_context_missing_days(full, start, end) == []
+    assert daily_context_missing_days(None, start, end)[0] == "2025-01-05"
+
+
+from trading_system.fundamental.replay import setup_reading_allowed
+
+
+def _news_row(published, *, event_at=None, scheduled=False, impact="high", currency=None, bias="bullish"):
+    return {
+        "event_id": f"e-{published}",
+        "published_at": pd.Timestamp(published),
+        "event_at": pd.Timestamp(event_at) if event_at else pd.NaT,
+        "impact": impact,
+        "currency": currency,
+        "scheduled": scheduled,
+        "gold_bias": bias,
+        "usd_bias": "neutral",
+        "gold_relevance": 0.9,
+        "usd_relevance": 0.1,
+        "confidence": 0.9,
+        "topics": ["geopolitics"],
+    }
+
+
+def test_snapshot_at_ignores_breaking_events_published_after_now():
+    from trading_system.fundamental.replay import snapshot_at
+
+    now = pd.Timestamp("2025-01-06T12:00:00Z")
+    past = _news_row("2025-01-06T11:45:00Z")
+    future_events = [
+        _news_row("2025-01-06T12:00:01Z", bias="bearish"),
+        _news_row("2025-01-06T13:00:00Z", bias="bearish"),
+    ]
+    base = snapshot_at(pd.DataFrame([past]), now)
+    with_future = snapshot_at(pd.DataFrame([past, *future_events]), now)
+    assert with_future == base
+    only_future = snapshot_at(pd.DataFrame(future_events), now)
+    assert not only_future.available
+
+
+def test_snapshot_at_breaking_event_boundary_is_inclusive_of_publication_time():
+    from trading_system.fundamental.replay import snapshot_at
+
+    events = pd.DataFrame([_news_row("2025-01-06T12:00:00Z")])
+    assert not snapshot_at(events, pd.Timestamp("2025-01-06T11:59:59Z")).available
+    assert snapshot_at(events, pd.Timestamp("2025-01-06T12:00:00Z")).available
+
+
+def test_scheduled_calendar_lock_uses_event_time_not_publication_time():
+    """Schedules are public in advance; only event_at drives the T-15/T+15 lock."""
+    events = pd.DataFrame([
+        _news_row(
+            "2025-01-01T00:00:00Z",
+            event_at="2025-01-06T13:30:00Z",
+            scheduled=True,
+            currency="USD",
+        )
+    ])
+    assert setup_reading_allowed(pd.Timestamp("2025-01-06T13:14:59Z"), events)[0]
+    assert not setup_reading_allowed(pd.Timestamp("2025-01-06T13:15:00Z"), events)[0]
+    assert not setup_reading_allowed(pd.Timestamp("2025-01-06T13:45:00Z"), events)[0]
+    assert setup_reading_allowed(pd.Timestamp("2025-01-06T13:45:01Z"), events)[0]
+
+
+def test_unscheduled_high_impact_never_gates_setup_reading():
+    events = pd.DataFrame([_news_row("2025-01-06T13:30:00Z", currency="USD")])
+    assert setup_reading_allowed(pd.Timestamp("2025-01-06T13:30:00Z"), events)[0]
+
+
+def test_production_generation_has_no_fundamental_inputs():
+    """Fundamentals gate cycles/plans outside generation; they never enter strategy code."""
+    import inspect
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import simulate_final_causal_portfolio_backtest as sim
+    from trading_system.strategy_v33.orchestrator import StrategyOrchestratorV33
+
+    params = set(inspect.signature(sim._production_plans_at_cycle).parameters)
+    assert not {p for p in params if "news" in p or "fundamental" in p or "daily" in p}
+    for name in ("price_action", "trendline_break", "david_paul_reverse_divergence"):
+        method = getattr(StrategyOrchestratorV33, name, None)
+        if method is not None:
+            sig = set(inspect.signature(method).parameters)
+            assert not {p for p in sig if "news" in p or "fundamental" in p or "daily" in p}

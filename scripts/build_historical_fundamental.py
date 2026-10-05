@@ -98,6 +98,24 @@ def _normalize_output(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+def merge_daily_context(output: Path, new_rows: pd.DataFrame) -> pd.DataFrame:
+    """Upsert rebuilt days into the existing daily context by ``day``.
+
+    A narrow rebuild must never truncate previously built coverage.
+    """
+    if not output.exists():
+        return new_rows.sort_values("day").reset_index(drop=True)
+    existing = pd.read_parquet(output)
+    if existing.empty or "day" not in existing.columns:
+        return new_rows.sort_values("day").reset_index(drop=True)
+    existing["day"] = (
+        pd.to_datetime(existing["day"], errors="raise").dt.date.astype("string")
+    )
+    kept = existing[~existing["day"].isin(set(new_rows["day"]))]
+    merged = pd.concat([kept, new_rows], ignore_index=True, sort=False)
+    return merged.sort_values("day").reset_index(drop=True)
+
+
 def _build_macro_context(
     start: date,
     end: date,
@@ -167,6 +185,7 @@ def _build_macro_context(
             "No macro-context parquet was written."
         )
     frame["day"] = pd.to_datetime(frame["day"], errors="raise").dt.date.astype("string")
+    frame = merge_daily_context(output, frame)
     output.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(output, index=False)
     print(

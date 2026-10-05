@@ -13,6 +13,7 @@ from trading_system.backtesting.portfolio import (
     standard_account_spread_points,
 )
 from trading_system.fundamental.replay import (
+    daily_context_missing_days,
     prepare_daily_context,
     prepare_news_events,
     setup_reading_allowed,
@@ -674,6 +675,13 @@ def main() -> None:
     )
     if daily_context.empty:
         raise SystemExit(f"Daily context is empty: {args.daily_context_path}")
+    missing_daily = daily_context_missing_days(daily_context, start, end)
+    if missing_daily:
+        raise SystemExit(
+            f"Daily context {args.daily_context_path} has {len(missing_daily):,} "
+            f"missing days for the replay window (first: {missing_daily[0]}). "
+            "Rebuild it with scripts/build_historical_fundamental.py."
+        )
 
     m5_labels = frames["M5"].loc[
         (frames["M5"]["timestamp"] >= start)

@@ -173,6 +173,8 @@ def test_builder_does_not_write_empty_parquet(tmp_path, monkeypatch):
             "2025-01-06",
             "--output",
             str(output),
+            "--breaking-source",
+            "gdelt",
         ],
     )
 
@@ -312,3 +314,61 @@ def test_builder_daily_context_mode_avoids_intraday_gdelt_requests(tmp_path, mon
     context = pd.read_parquet(context_output)
     assert len(context) == 2
     assert not events_output.exists()
+
+
+def _fake_context(day):
+    return type(
+        "Context",
+        (),
+        {
+            "to_dict": lambda self: {
+                "day": day.isoformat(),
+                "available_at": f"{day.isoformat()}T00:00:00+00:00",
+                "raw_rows": 10,
+                "causal": False,
+            }
+        },
+    )()
+
+
+def test_narrow_daily_context_rebuild_preserves_existing_days(tmp_path, monkeypatch):
+    """Regression: a one-day rebuild used to truncate the file to one row."""
+    context_output = tmp_path / "gdelt_daily_context.parquet"
+    pd.DataFrame(
+        {
+            "day": ["2025-01-05", "2025-01-06", "2025-01-08"],
+            "raw_rows": [1, 2, 3],
+        }
+    ).to_parquet(context_output, index=False)
+    monkeypatch.setattr(builder, "fetch_gdelt_daily_context", _fake_context)
+    monkeypatch.setattr(
+        builder,
+        "ensure_forexfactory_calendar_months",
+        lambda start, end: {"missing": 0, "fetched": 0, "failed": 0},
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_historical_fundamental.py",
+            "--start",
+            "2025-01-06",
+            "--end",
+            "2025-01-06",
+            "--output",
+            str(tmp_path / "news.parquet"),
+            "--calendar-source",
+            "none",
+            "--breaking-source",
+            "gdelt_daily_context",
+            "--gdelt-daily-context-output",
+            str(context_output),
+        ],
+    )
+
+    builder.main()
+
+    context = pd.read_parquet(context_output)
+    assert context["day"].tolist() == ["2025-01-05", "2025-01-06", "2025-01-08"]
+    assert int(context.loc[context["day"] == "2025-01-06", "raw_rows"].iloc[0]) == 10
+    assert int(context.loc[context["day"] == "2025-01-05", "raw_rows"].iloc[0]) == 1

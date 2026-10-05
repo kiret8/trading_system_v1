@@ -64,6 +64,12 @@ def touches(row):
     return _num(row, ("touch_count", "touches", "n_touches", "num_touches", "confirmed_touches"))
 
 
+def _event_times(timestamp, timeframe):
+    duration = pd.Timedelta(minutes={"H1": 60, "M15": 15}[timeframe])
+    event_time = pd.Timestamp(timestamp) + duration
+    return event_time, event_time
+
+
 def _geometric_breaks(trend_df: pd.DataFrame, base_df: pd.DataFrame, tf: str, *, min_timestamp=None) -> list[dict]:
     t = _event_frame(trend_df)
     b = prep(base_df) if base_df is not None and not base_df.empty else pd.DataFrame()
@@ -102,8 +108,12 @@ def _geometric_breaks(trend_df: pd.DataFrame, base_df: pd.DataFrame, tf: str, *,
             crossed = (kind == "resistance" and prev_close <= prev_line and cur_close > cur_line) or (kind == "support" and prev_close >= prev_line and cur_close < cur_line)
             if not crossed:
                 continue
+            event_time, available_at = _event_times(ts[i], tf)
             rows.append({
                 "timestamp": pd.Timestamp(ts[i]),
+                "origin_time": pd.Timestamp(ts[i]),
+                "event_time": event_time,
+                "availability_time": available_at,
                 "timeframe": tf,
                 "direction": "bullish" if kind == "resistance" else "bearish",
                 "event": "trendline_break",
@@ -135,8 +145,12 @@ def build_trendline_origins(trend_h1=None, trend_m15=None, *, base_h1=None, base
             d = _direction(r)
             if not d:
                 continue
+            event_time, available_at = _event_times(r.timestamp, tf)
             rows.append({
                 "timestamp": r.timestamp,
+                "origin_time": r.timestamp,
+                "event_time": event_time,
+                "availability_time": available_at,
                 "timeframe": tf,
                 "direction": d,
                 "event": "trendline_break",
@@ -149,6 +163,10 @@ def build_trendline_origins(trend_h1=None, trend_m15=None, *, base_h1=None, base
         # V16 files have no event column: reconstruct the break causally from line geometry + OHLC.
         rows.extend(_geometric_breaks(x, base, tf, min_timestamp=min_timestamp))
     if not rows:
-        return pd.DataFrame(columns=["timestamp", "timeframe", "direction", "event", "reference", "touches", "trendline_kind", "line_value", "break_source"])
+        return pd.DataFrame(columns=[
+            "timestamp", "origin_time", "event_time", "availability_time",
+            "timeframe", "direction", "event", "reference", "touches",
+            "trendline_kind", "line_value", "break_source",
+        ])
     out = pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)
     return out.drop_duplicates(["timestamp", "timeframe", "direction", "reference"], keep="first")

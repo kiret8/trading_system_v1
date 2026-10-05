@@ -381,6 +381,13 @@ def _cooldown_dedup(rows: list[dict], bars: int = 6) -> list[dict]:
     return kept
 
 
+def _origin_times(timestamp, timeframe):
+    duration = pd.Timedelta(minutes={"H1": 60, "M15": 15}[timeframe])
+    origin_time = pd.Timestamp(timestamp)
+    available_at = origin_time + duration
+    return origin_time, available_at
+
+
 def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
     """Build strict H1 price-action setup origins.
 
@@ -428,8 +435,12 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
                 if key in seen:
                     continue
                 seen.add(key)
+                origin_time, available_at = _origin_times(ts, "H1")
                 rows.append({
                     "timestamp": ts,
+                    "origin_time": origin_time,
+                    "event_time": available_at,
+                    "availability_time": available_at,
                     "timeframe": "H1",
                     "direction": direction,
                     "event": f"price_action_{pat.lower()}",
@@ -445,8 +456,13 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
             if not _quality(r):
                 continue
             for pat, direction in _feature_patterns(r):
+                origin_time, available_at = _origin_times(r.timestamp, "H1")
                 rows.append({
-                    "timestamp": r.timestamp, "timeframe": "H1", "direction": direction,
+                    "timestamp": r.timestamp,
+                    "origin_time": origin_time,
+                    "event_time": available_at,
+                    "availability_time": available_at,
+                    "timeframe": "H1", "direction": direction,
                     "event": f"price_action_{pat.lower()}", "pattern": pat,
                     "reference": f"H1:{r.timestamp.isoformat()}:{pat}:{i}", "level_type": "legacy_feature"
                 })
@@ -458,13 +474,22 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
                 if not _quality(r):
                     continue
                 for pat, direction in _feature_patterns(r):
+                    origin_time, available_at = _origin_times(r.timestamp, "M15")
                     rows.append({
-                        "timestamp": r.timestamp, "timeframe": "M15", "direction": direction,
+                        "timestamp": r.timestamp,
+                        "origin_time": origin_time,
+                        "event_time": available_at,
+                        "availability_time": available_at,
+                        "timeframe": "M15", "direction": direction,
                         "event": f"price_action_{pat.lower()}", "pattern": pat,
                         "reference": f"M15:{r.timestamp.isoformat()}:{pat}:{i}", "level_type": "legacy_feature"
                     })
     rows = _cooldown_dedup(rows, bars=6)
     if not rows:
-        return pd.DataFrame(columns=["timestamp", "timeframe", "direction", "event", "pattern", "reference", "level_type"])
+        return pd.DataFrame(columns=[
+            "timestamp", "origin_time", "event_time", "availability_time",
+            "timeframe", "direction", "event", "pattern", "reference",
+            "level_type",
+        ])
     out = pd.DataFrame(rows).sort_values(["timestamp", "pattern", "direction"])
     return out.drop_duplicates(["timestamp", "pattern", "direction"], keep="first").reset_index(drop=True)

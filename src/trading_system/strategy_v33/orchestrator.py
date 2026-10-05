@@ -369,25 +369,39 @@ class StrategyOrchestratorV33:
         if origins.empty: return lifecycles, plans
         pa15=self._event_frame(pa_m15); smc15=self._event_frame(smc_m15); st15=self._event_frame(structure_m15)
         for _,o in origins.iterrows():
+            availability_time = pd.Timestamp(
+                o.get("availability_time", o.timestamp)
+            )
             sid=make_setup_id("trendline_break",o.direction,o.timestamp,o.reference)
             ctx=self._context_row(sid,"trendline_break",o.direction,o.timeframe,o.timestamp,d1,h4,h1,d1_feature,h4_feature,h1_feature,enabled=context_enabled,touches=int(o.touches));
             if ctx is not None: lifecycles.append(ctx)
-            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"setup",o.timestamp,None,None,"ready","trendline_break",{"touches":int(o.touches)}))
-            confirm,reason=self._first_event_confirmation(m15,o.timestamp,o.direction,max_bars=16,signal_maps=[
+            lifecycle_metadata = {
+                "touches": int(o.touches),
+                "origin_time": pd.Timestamp(o.get("origin_time", o.timestamp)).isoformat(),
+                "event_time": pd.Timestamp(o.get("event_time", availability_time)).isoformat(),
+                "availability_time": availability_time.isoformat(),
+            }
+            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"setup",o.timestamp,None,None,"ready","trendline_break",lifecycle_metadata))
+            confirm,reason=self._first_event_confirmation(m15,availability_time,o.direction,max_bars=16,inclusive=True,signal_maps=[
                 (self._signal_index(pa_m15), {"ENGULF","REJECTION","PINBAR","OUTSIDE"}, "m15_price_action"),
                 (self._signal_index(smc_m15), {"DISPLACEMENT","FVG","ORDER_BLOCK_CANDIDATE","LIQUIDITY_SWEEP"}, "m15_smc_event"),
                 (self._signal_index(structure_m15), {"BOS","CHOCH"}, "m15_structure_event"),
             ])
             if confirm is None:
-                lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,None,None,"waiting",reason)); continue
-            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"confirmed",reason))
-            trigger,treason=self._m5_trigger(confirm.timestamp,o.direction,m5,pa_m5,smc_m5,structure_m5,16)
+                lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,None,None,"waiting",reason,lifecycle_metadata.copy())); continue
+            confirmation_available_at = pd.Timestamp(confirm.timestamp) + pd.Timedelta(minutes=15)
+            confirmation_metadata = {
+                **lifecycle_metadata,
+                "confirmation_available_time": confirmation_available_at.isoformat(),
+            }
+            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"confirmed",reason,confirmation_metadata))
+            trigger,treason=self._m5_trigger(confirmation_available_at,o.direction,m5,pa_m5,smc_m5,structure_m5,16)
             if trigger is None:
-                lifecycles[-1]=SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"waiting",treason); continue
+                lifecycles[-1]=SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"waiting",treason,confirmation_metadata); continue
             recent=self._bar_index(m5).history(trigger.timestamp,12); entry=float(trigger.close); stop=float(recent.low.min()) if o.direction=="bullish" else float(recent.high.max()); risk=abs(entry-stop)
             if risk<=0: continue
             target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
-            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"execution",o.timestamp,confirm.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"m5_recent_extreme"}))
+            lifecycles.append(SetupLifecycle(sid,"trendline_break",o.direction,o.timeframe,"execution",o.timestamp,confirm.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"m5_recent_extreme",**confirmation_metadata}))
             plans.append(TradePlanV33(sid,"trendline_break",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5","touches":int(o.touches)}))
         return lifecycles, plans
 
@@ -401,19 +415,32 @@ class StrategyOrchestratorV33:
         if origins.empty: return lifecycles, plans
         pa15=self._event_frame(pa_m15); smc15=self._event_frame(smc_m15); st15=self._event_frame(structure_m15)
         for _,o in origins.iterrows():
+            availability_time = pd.Timestamp(
+                o.get("availability_time", o.timestamp)
+            )
             sid=make_setup_id("price_action",o.direction,o.timestamp,o.reference)
             ctx=self._context_row(sid,"price_action",o.direction,o.timeframe,o.timestamp,d1,h4,h1,d1_feature,h4_feature,h1_feature,enabled=context_enabled,origin_event=o.event);
             if ctx is not None: lifecycles.append(ctx)
-            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"setup",o.timestamp,None,None,"ready",str(o.event)))
-            confirm,reason=self._first_event_confirmation(m15,o.timestamp,o.direction,max_bars=32,signal_maps=[
+            lifecycle_metadata = {
+                "origin_time": pd.Timestamp(o.get("origin_time", o.timestamp)).isoformat(),
+                "event_time": pd.Timestamp(o.get("event_time", availability_time)).isoformat(),
+                "availability_time": availability_time.isoformat(),
+            }
+            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"setup",o.timestamp,None,None,"ready",str(o.event),lifecycle_metadata))
+            confirm,reason=self._first_event_confirmation(m15,availability_time,o.direction,max_bars=32,inclusive=True,signal_maps=[
                 (self._signal_index(pa_m15), {"ENGULF","REJECTION","PINBAR","OUTSIDE","INSIDE_BREAK","BREAK_RETEST"}, "m15_price_action"),
             ])
             if confirm is None:
-                lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,None,None,"waiting",reason)); continue
-            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"confirmed",reason))
-            trigger,treason=self._m5_trigger(confirm.timestamp,o.direction,m5,pa_m5,smc_m5,structure_m5,16)
+                lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,None,None,"waiting",reason,lifecycle_metadata.copy())); continue
+            confirmation_available_at = pd.Timestamp(confirm.timestamp) + pd.Timedelta(minutes=15)
+            confirmation_metadata = {
+                **lifecycle_metadata,
+                "confirmation_available_time": confirmation_available_at.isoformat(),
+            }
+            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"confirmed",reason,confirmation_metadata))
+            trigger,treason=self._m5_trigger(confirmation_available_at,o.direction,m5,pa_m5,smc_m5,structure_m5,16)
             if trigger is None:
-                lifecycles[-1]=SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"waiting",treason); continue
+                lifecycles[-1]=SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"confirmation",o.timestamp,confirm.timestamp,None,"waiting",treason,confirmation_metadata); continue
             entry=float(trigger.close)
             # Stop behind the M15 confirmation structure, with M5 only providing execution.
             cb_low=float(confirm.low) if hasattr(confirm,"low") else entry
@@ -422,7 +449,7 @@ class StrategyOrchestratorV33:
             risk=abs(entry-stop)
             if risk<=0: continue
             target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
-            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"execution",o.timestamp,confirm.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"m5_recent_extreme"}))
+            lifecycles.append(SetupLifecycle(sid,"price_action",o.direction,o.timeframe,"execution",o.timestamp,confirm.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"m5_recent_extreme",**confirmation_metadata}))
             plans.append(TradePlanV33(sid,"price_action",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5"}))
         return lifecycles, plans
 

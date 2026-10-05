@@ -39,6 +39,19 @@ TF_MINUTES = {
     "D1": 1440,
 }
 
+TRENDLINE_MAX_M5_AGE = 64
+
+
+def _trendline_feature_cutoff(
+    m5_frame: pd.DataFrame,
+    timeframe: str,
+) -> pd.Timestamp:
+    """Retain all breaks whose closing time can remain inside the lifecycle."""
+    close_lag = TF_MINUTES[timeframe] // TF_MINUTES["M5"]
+    history = TRENDLINE_MAX_M5_AGE + close_lag
+    position = max(0, len(m5_frame) - 1 - history)
+    return pd.Timestamp(m5_frame["timestamp"].iloc[position])
+
 
 class CausalCycleCache:
     """Reuse unchanged causal windows/features/origin sets across adjacent M5 cycles."""
@@ -150,12 +163,8 @@ class CausalCycleCache:
         # Trendline outputs are only consumed for origins that can still
         # reach the current M5 cycle. The detector retains exactly the historical
         # pivots needed to reconstruct the same active lines at that cutoff.
-        h1_trend_cutoff = pd.Timestamp(
-            windows["M5"]["timestamp"].iloc[max(0, len(windows["M5"]) - 113)]
-        )
-        m15_trend_cutoff = pd.Timestamp(
-            windows["M5"]["timestamp"].iloc[max(0, len(windows["M5"]) - 65)]
-        )
+        h1_trend_cutoff = _trendline_feature_cutoff(windows["M5"], "H1")
+        m15_trend_cutoff = _trendline_feature_cutoff(windows["M5"], "M15")
         trend_cutoffs = {"H1": h1_trend_cutoff, "M15": m15_trend_cutoff}
         for tf in ("H1", "M15"):
             cutoff = trend_cutoffs[tf]
@@ -208,8 +217,8 @@ class CausalCycleCache:
         tl_cached = self._origin_cache.get("tl_origins")
         tl = tl_cached[1] if tl_cached is not None and tl_cached[0] == tl_key else None
         if tl is None:
-            latest_m5 = windows["M5"]["timestamp"].max()
-            tl_cutoff = pd.Timestamp(windows["M5"]["timestamp"].iloc[max(0, len(windows["M5"]) - 65)])
+            # One shared cutoff must preserve the longer H1 bar-close offset.
+            tl_cutoff = _trendline_feature_cutoff(windows["M5"], "H1")
             tl = build_trendline_origins(
                 features.get("trendlines_H1"),
                 features.get("trendlines_M15"),
@@ -375,7 +384,7 @@ def _production_plans_at_cycle(
         tl_origins,
         m5_frame=frames["M5"],
         latest_m5=latest_m5,
-        max_m5_age=64,
+        max_m5_age=TRENDLINE_MAX_M5_AGE,
     )
     dp_origins = _recent_production_origins(
         dp_origins,

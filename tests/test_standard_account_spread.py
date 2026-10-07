@@ -90,7 +90,7 @@ def test_standard_spread_points_convert_to_price_cost(points, expected_cost):
     ) == pytest.approx(expected_cost)
 
 
-def test_standard_spread_portfolio_costs_are_spread_only_and_raw_data_is_preserved():
+def test_standard_spread_is_embedded_in_quote_side_fills_without_duplicate_debit():
     original_bars = _bars(
         ["2025-09-10T10:00:00Z", "2025-09-10T10:01:00Z"],
         highs=[100.0, 102.5],
@@ -129,20 +129,14 @@ def test_standard_spread_portfolio_costs_are_spread_only_and_raw_data_is_preserv
     )
 
     trade = trade_log.iloc[0]
-    expected_spread_cost = sum(
-        _spread_cost(
-            points,
-            point=0.01,
-            contract_size=100.0,
-            volume_lots=float(trade["volume_lots"]),
-        )
-        for points in portfolio_bars["spread"]
-    )
     assert set(portfolio_bars["spread"].unique()) <= {12, 13, 14}
     assert original_bars["spread"].tolist() == [0, 2290]
     assert trade["status"] == "closed"
     assert trade["volume_lots"] > 0
     assert trade["slippage_price"] == pytest.approx(0.02)
-    assert trade["costs"] == pytest.approx(expected_spread_cost)
+    assert trade["execution_entry"] == pytest.approx(
+        100.0 + float(portfolio_bars["spread"].iloc[0]) * 0.01 + 0.02
+    )
+    assert trade["costs"] == pytest.approx(0.0)
     assert result["commission_rate_override"] == 0.0
     assert result["trades_opened"] == 1

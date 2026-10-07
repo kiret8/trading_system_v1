@@ -97,11 +97,13 @@ def test_execution_slippage_is_applied_without_delaying_entry() -> None:
     # Entry time remains the plan's entry time; only execution price changes.
     assert pd.Timestamp(row["entry_time"]) == pd.Timestamp("2026-01-05T01:00:00Z")
     assert row["strategy_entry_price"] == pytest.approx(100.00)
-    assert row["execution_entry_price"] == pytest.approx(100.02)
-    assert row["entry_price"] == pytest.approx(100.02)
-    # Risk distance is measured from the actual slipped fill (100.02) to the same stop (99.00).
-    # 500 / (1.02 * 100) = 4.9019 lots, stepped down to 4.90.
-    assert row["volume_lots"] == pytest.approx(4.90)
+    assert row["execution_entry_price"] == pytest.approx(100.04)
+    assert row["entry_price"] == pytest.approx(100.04)
+    assert row["logical_sl"] == pytest.approx(99.00)
+    assert row["execution_sl"] == pytest.approx(98.98)
+    assert row["slippage_price"] == pytest.approx(0.02)
+    # Entry Ask plus slippage and the outward-buffered execution stop set risk.
+    assert row["volume_lots"] == pytest.approx(4.71)
     assert result["trades_opened"] == 1
 
 
@@ -138,7 +140,7 @@ def test_commission_rate_can_be_overridden_to_zero() -> None:
     row = closed.iloc[0]
     assert row["volume_lots"] > 0
     assert row["slippage_price"] == pytest.approx(0.02)
-    assert row["costs"] == pytest.approx(2.0 * row["volume_lots"])
+    assert row["costs"] == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize("rate", [-0.1, float("nan"), float("inf")])
@@ -181,11 +183,12 @@ def test_execution_mark_does_not_replace_strategy_entry() -> None:
     assert len(closed) == 1
     row = closed.iloc[0]
 
-    # The strategy entry remains exactly 100.0 despite the M1 open being 101.0.
-    assert row["entry_price"] == 100.0
-    assert row["volume_lots"] == pytest.approx(5.0)
+    # The strategy entry remains separately recorded; execution uses the M1 Ask.
+    assert row["logical_entry"] == 100.0
+    assert row["entry_price"] == pytest.approx(101.02)
+    assert row["volume_lots"] == pytest.approx(2.45)
     assert row["risk_amount"] == pytest.approx(500.0)
-    assert row["gross_pnl"] == pytest.approx(1000.0)
+    assert row["gross_pnl"] == pytest.approx((102.0 - 101.02) * 100 * 2.45)
     assert result["trades_opened"] == 1
 
 
@@ -208,6 +211,242 @@ def test_portfolio_target_closes_position_from_m1_path() -> None:
     assert closed.iloc[0]["resolution"] == "targets"
     assert closed.iloc[0]["pnl"] > 0
     assert result["trades_opened"] == 1
+
+
+def _zero_cost_config(**kwargs):
+    return PortfolioBacktestConfig(
+        initial_capital=10_000.0,
+        risk_fraction=0.01,
+        max_total_open_risk=0.04,
+        commission_rate_override=0.0,
+        entry_slippage_price=0.02,
+        **kwargs,
+    )
+
+
+def test_long_entry_candle_execution_stop_closes_at_bid_stop() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    plans = pd.DataFrame([
+        _plan("long-entry-stop", entry_time, entry=100, stop=99, target=110)
+    ])
+    bars = _bars(
+        [entry_time, "2026-01-05T01:01:00Z"],
+        opens=[100, 100],
+        highs=[100.5, 100],
+        lows=[98.5, 100],
+        spreads=[2, 2],
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+    row = log.loc[log["setup_id"] == "long-entry-stop"].iloc[0]
+
+    assert row["status"] == "closed"
+    assert row["resolution"] == "stop"
+    assert pd.Timestamp(row["exit_time"]) == pd.Timestamp(entry_time)
+    assert row["entry_price"] == pytest.approx(100.04)  # Ask open + 0.02 slippage.
+    assert row["execution_sl"] == pytest.approx(98.98)
+    assert row["exit_price"] == pytest.approx(98.98)  # Stop is filled on Bid.
+    assert row["execution_risk_amount"] == pytest.approx(
+        (100.04 - 98.98) * 100 * row["volume_lots"]
+    )
+    assert result["open_positions_at_end"] == 0
+
+
+def test_short_entry_candle_stop_uses_ask_high_and_ask_stop_fill() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    plans = pd.DataFrame([
+        _plan(
+            "short-entry-stop",
+            entry_time,
+            direction="bearish",
+            entry=100,
+            stop=101,
+            target=90,
+        )
+    ])
+    bars = _bars(
+        [entry_time, "2026-01-05T01:01:00Z"],
+        opens=[100, 100],
+        highs=[101.1, 100],
+        lows=[99.9, 100],
+        spreads=[2, 2],
+    )
+
+    _, log, _ = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+    row = log.loc[log["setup_id"] == "short-entry-stop"].iloc[0]
+
+    assert row["status"] == "closed"
+    assert row["resolution"] == "stop"
+    assert pd.Timestamp(row["exit_time"]) == pd.Timestamp(entry_time)
+    assert row["entry_price"] == pytest.approx(99.98)  # Bid open - slippage.
+    assert row["execution_sl"] == pytest.approx(101.02)
+    assert row["exit_price"] == pytest.approx(101.02)  # Stop is filled on Ask.
+
+
+def test_entry_candle_target_uses_bid_quote_and_closes_once() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    plans = pd.DataFrame([
+        _plan("long-entry-target", entry_time, entry=100, stop=99, target=100.5)
+    ])
+    bars = _bars(
+        [entry_time, "2026-01-05T01:01:00Z"],
+        opens=[100, 100],
+        highs=[100.6, 100],
+        lows=[99.5, 100],
+        spreads=[2, 2],
+    )
+
+    _, log, _ = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+    row = log.loc[log["setup_id"] == "long-entry-target"].iloc[0]
+
+    assert row["status"] == "closed"
+    assert row["resolution"] == "targets"
+    assert pd.Timestamp(row["exit_time"]) == pd.Timestamp(entry_time)
+    assert row["exit_price"] == pytest.approx(100.5)
+    assert len(log.loc[log["setup_id"] == "long-entry-target"]) == 1
+
+
+def test_short_entry_candle_target_uses_ask_quote() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    plans = pd.DataFrame([
+        _plan(
+            "short-entry-target",
+            entry_time,
+            direction="bearish",
+            entry=100,
+            stop=101,
+            target=99.5,
+        )
+    ])
+    bars = _bars(
+        [entry_time, "2026-01-05T01:01:00Z"],
+        opens=[100, 100],
+        highs=[100.1, 100],
+        lows=[99.4, 100],
+        spreads=[2, 2],
+    )
+
+    _, log, _ = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+    row = log.loc[log["setup_id"] == "short-entry-target"].iloc[0]
+
+    assert row["status"] == "closed"
+    assert row["resolution"] == "targets"
+    assert pd.Timestamp(row["exit_time"]) == pd.Timestamp(entry_time)
+    assert row["entry_price"] == pytest.approx(99.98)
+    assert row["exit_price"] == pytest.approx(99.5)
+
+
+def test_entry_candle_both_touch_resolves_stop_first() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    plans = pd.DataFrame([
+        _plan("ambiguous-entry-bar", entry_time, entry=100, stop=99, target=101)
+    ])
+    # M1 OHLC cannot reveal whether target or stop came first; the replay
+    # deliberately resolves this same-candle ambiguity as STOP FIRST.
+    bars = _bars(
+        [entry_time, "2026-01-05T01:01:00Z"],
+        opens=[100, 100],
+        highs=[101.5, 100],
+        lows=[98.5, 100],
+        spreads=[2, 2],
+    )
+
+    _, log, _ = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+    row = log.loc[log["setup_id"] == "ambiguous-entry-bar"].iloc[0]
+
+    assert row["status"] == "closed"
+    assert row["resolution"] == "stop"
+    assert row["exit_price"] == pytest.approx(98.98)
+    assert len(log.loc[log["setup_id"] == "ambiguous-entry-bar"]) == 1
+
+
+def test_entry_open_on_execution_stop_is_not_a_post_entry_cross() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    plans = pd.DataFrame([
+        _plan("open-only-touch", entry_time, entry=100, stop=99, target=110)
+    ])
+    bars = _bars(
+        [entry_time],
+        opens=[98.98],
+        highs=[98.98],
+        lows=[98.98],
+        spreads=[2],
+    )
+
+    _, log, result = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+    row = log.loc[log["setup_id"] == "open-only-touch"].iloc[0]
+
+    assert row["status"] == "open_at_end"
+    assert result["open_positions_at_end"] == 1
+
+
+def test_entry_bar_without_touch_continues_to_next_bar() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    next_time = "2026-01-05T01:01:00Z"
+    plans = pd.DataFrame([
+        _plan("next-bar-stop", entry_time, entry=100, stop=99, target=110)
+    ])
+    bars = _bars(
+        [entry_time, next_time, "2026-01-05T01:02:00Z"],
+        opens=[100, 100, 100],
+        highs=[100.5, 100.5, 100],
+        lows=[99.5, 98.5, 100],
+        spreads=[2, 2, 2],
+    )
+
+    _, log, _ = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+    row = log.loc[log["setup_id"] == "next-bar-stop"].iloc[0]
+
+    assert row["status"] == "closed"
+    assert row["resolution"] == "stop"
+    assert pd.Timestamp(row["exit_time"]) == pd.Timestamp(next_time)
+
+
+def test_same_candle_stop_releases_risk_before_later_entries() -> None:
+    entry_time = "2026-01-05T01:00:00Z"
+    plans = pd.DataFrame([
+        _plan("a-immediate-stop", entry_time, entry=100, stop=99, target=110),
+        *[
+            _plan(f"{letter}-held", entry_time, entry=100, stop=90, target=110)
+            for letter in "bcdef"
+        ],
+    ])
+    bars = _bars(
+        [entry_time, "2026-01-05T01:01:00Z"],
+        opens=[100, 100],
+        highs=[100.5, 100],
+        lows=[98.5, 100],
+        spreads=[2, 2],
+    )
+
+    equity, log, result = simulate_portfolio_backtest(
+        plans, m1=bars, config=_zero_cost_config()
+    )
+
+    stopped = log.loc[log["setup_id"] == "a-immediate-stop"].iloc[0]
+    assert stopped["status"] == "closed"
+    assert pd.Timestamp(stopped["exit_time"]) == pd.Timestamp(entry_time)
+    assert result["trades_opened"] == 5
+    assert result["trades_skipped_max_total_open_risk"] == 1
+    assert result["open_positions_at_end"] == 4
+    assert equity["open_risk_fraction"].max() == pytest.approx(0.04)
+    assert log.loc[log["setup_id"] == "f-held", "status"].iloc[0] == (
+        "skipped_max_total_open_risk"
+    )
 
 
 def test_rollover_removes_stop_until_0015() -> None:

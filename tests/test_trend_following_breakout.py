@@ -1,0 +1,427 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from trading_system.strategy_v33.trend_following_breakout import (
+    VARIANT_OPPOSITE_D1,
+    VARIANT_TRAILING_ONLY,
+    TrendFollowingBreakoutConfig,
+    bar_close_times,
+    compute_metrics,
+    d1_regime_table,
+    generate_signals,
+    h4_breakout_table,
+    map_signal_to_m1,
+    regime_at,
+    simulate_trend_following,
+    size_position,
+    trail_stop,
+    wilder_atr,
+)
+
+T0 = pd.Timestamp("2026-01-06T10:00:00Z")  # Tuesday 11:00 Skopje: no lock, no rollover.
+CFG = TrendFollowingBreakoutConfig(commission_rate_override=0.0, entry_slippage_price=0.0)
+
+
+def _m1(times, opens, highs=None, lows=None, closes=None, spread=0.0):
+    highs = highs or opens
+    lows = lows or opens
+    closes = closes or opens
+    return pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(times, utc=True),
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "spread": [spread] * len(opens),
+        }
+    )
+
+
+def _minutes(n, start=T0):
+    return [start + pd.Timedelta(minutes=i) for i in range(n)]
+
+
+def _signal(time=T0, direction="long", atr=5.0):
+    return pd.DataFrame(
+        [{"signal_id": "s1", "direction": direction, "signal_time": time, "atr": atr}]
+    )
+
+
+def _h4_atr(*rows):
+    return pd.DataFrame(rows, columns=["close_time", "atr"])
+
+
+def _d1(*rows):
+    return pd.DataFrame(rows, columns=["close_time", "regime"])
+
+
+def _run(signals, m1, *, atr=((T0 - pd.Timedelta(hours=1), 2.0),), regimes=(), news=None, cfg=CFG):
+    return simulate_trend_following(
+        signals,
+        m1=m1,
+        h4_atr=_h4_atr(*atr),
+        d1_regimes=_d1(*regimes),
+        news_events=news,
+        config=cfg,
+    )
+
+
+# ------------------------------------------------------------- indicators
+
+def test_wilder_atr_uses_sma_seed_then_wilder_smoothing() -> None:
+    high = [10, 12, 13, 12, 14, 15]
+    low = [8, 9, 11, 10, 11, 13]
+    close = [9, 11, 12, 11, 13, 14]
+    atr = wilder_atr(high, low, close, period=3)
+
+    assert np.isnan(atr[:3]).all()
+    assert atr[3] == pytest.approx(7 / 3)  # mean of TR[1..3] = (3+2+2)/3
+    assert atr[4] == pytest.approx(23 / 9)  # (7/3 * 2 + 3) / 3
+    assert atr[5] == pytest.approx(64 / 27)  # (23/9 * 2 + 2) / 3
+
+
+def _flat_h4(n, high=100.0, low=90.0, close=95.0):
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01T01:00:00Z", periods=n, freq="4h"),
+            "open": close,
+            "high": [high] * n,
+            "low": [low] * n,
+            "close": [close] * n,
+        }
+    )
+
+
+def test_breakout_window_is_previous_20_bars_and_excludes_signal_bar() -> None:
+    h4 = _flat_h4(22)
+    h4.loc[20, ["high", "close"]] = [102.0, 101.0]  # closes above prior 20 highs (100)
+    h4.loc[21, ["high", "close"]] = [101.5, 101.5]  # below the 102 high of bar 20
+
+    table = h4_breakout_table(h4)
+
+    assert (table["breakout"].iloc[:20] == "").all()
+    assert table["breakout"].iloc[20] == "long"
+    assert table["window_high"].iloc[20] == 100.0  # own 102 high is excluded
+    assert table["window_high"].iloc[21] == 102.0  # but later bars see it
+    assert table["breakout"].iloc[21] == ""
+
+    equal = _flat_h4(21)
+    equal.loc[20, "close"] = 100.0  # equals the prior max: strict inequality required
+    assert h4_breakout_table(equal)["breakout"].iloc[20] == ""
+
+
+def test_short_breakout_below_previous_20_lows() -> None:
+    h4 = _flat_h4(21)
+    h4.loc[20, ["low", "close"]] = [88.0, 89.0]
+    table = h4_breakout_table(h4)
+    assert table["breakout"].iloc[20] == "short"
+    assert table["window_low"].iloc[20] == 90.0
+
+
+def _d1_frame(closes):
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2025-01-01T21:00:00Z", periods=len(closes), freq="1D"),
+            "close": closes,
+        }
+    )
+
+
+def test_d1_regime_bullish_bearish_and_neutral_on_slope() -> None:
+    up = d1_regime_table(_d1_frame(np.linspace(1000, 1300, 260)))
+    down = d1_regime_table(_d1_frame(np.linspace(1300, 1000, 260)))
+    assert up["regime"].iloc[-1] == "bullish"
+    assert down["regime"].iloc[-1] == "bearish"
+    assert (up["regime"].iloc[:199] == "neutral").all()  # EMA warm-up
+
+    # Close is above a falling EMA200: the slope condition must veto bullish.
+    closes = [1000.0] * 200 + list(np.linspace(1000, 960, 25)[1:]) + [1100.0]
+    mixed = d1_regime_table(_d1_frame(closes))
+    last = mixed.iloc[-1]
+    assert last["close"] > last["ema"]
+    assert last["ema"] < last["ema_prev"]
+    assert last["regime"] == "neutral"
+
+
+def test_regime_is_only_known_after_the_d1_bar_closes() -> None:
+    table = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-05T21:00Z", "2026-01-06T21:00Z"]),
+            "close_time": pd.to_datetime(["2026-01-06T21:00Z", "2026-01-07T21:00Z"]),
+            "regime": ["bullish", "bearish"],
+        }
+    )
+    assert regime_at(table, pd.Timestamp("2026-01-06T20:59:59Z")) == "neutral"
+    assert regime_at(table, pd.Timestamp("2026-01-06T21:00:00Z")) == "bullish"
+    assert regime_at(table, pd.Timestamp("2026-01-07T20:59:59Z")) == "bullish"
+    assert regime_at(table, pd.Timestamp("2026-01-07T21:00:00Z")) == "bearish"
+
+
+def test_generate_signals_requires_regime_alignment_and_uses_close_time() -> None:
+    h4 = _flat_h4(21)
+    h4.loc[20, ["high", "close"]] = [102.0, 101.0]
+    h4_table = h4_breakout_table(h4)
+    d1_table = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-01T21:00Z"]),
+            "close_time": pd.to_datetime(["2026-01-02T21:00Z"]),
+            "regime": ["bullish"],
+        }
+    )
+    expected_close = h4_table["close_time"].iloc[20]
+    assert expected_close == h4_table["timestamp"].iloc[20] + pd.Timedelta(hours=4)
+
+    signals, stats = generate_signals(d1_table, h4_table, start="2026-01-01", end="2027-01-01")
+    assert list(signals["direction"]) == ["long"]
+    assert signals["signal_time"].iloc[0] == expected_close
+    assert stats["blocked_by_d1_regime"] == 0
+
+    d1_table["regime"] = ["bearish"]
+    signals, stats = generate_signals(d1_table, h4_table, start="2026-01-01", end="2027-01-01")
+    assert signals.empty
+    assert stats["blocked_by_d1_regime"] == 1
+
+
+def test_bar_close_time_is_bounded_by_next_open() -> None:
+    ts = pd.Series(pd.to_datetime(["2026-01-05T17:00Z", "2026-01-05T19:00Z", "2026-01-05T23:00Z"]))
+    closes = bar_close_times(ts, pd.Timedelta(hours=4))
+    assert list(closes) == list(pd.to_datetime(["2026-01-05T19:00Z", "2026-01-05T23:00Z", "2026-01-06T03:00Z"]))
+
+
+# --------------------------------------------------------- signal mapping
+
+def test_signal_maps_to_first_m1_at_or_after_h4_close() -> None:
+    times = pd.to_datetime(["2026-01-06T11:58Z", "2026-01-06T11:59Z", "2026-01-06T12:01Z", "2026-01-06T12:02Z"])
+    assert map_signal_to_m1(times, pd.Timestamp("2026-01-06T11:59Z")) == 1
+    assert map_signal_to_m1(times, pd.Timestamp("2026-01-06T12:00Z")) == 2  # 12:00 bar missing
+    assert map_signal_to_m1(times, pd.Timestamp("2026-01-06T12:03Z")) is None
+
+
+def test_entry_uses_mapped_m1_open_not_signal_bar_close() -> None:
+    signal_time = pd.Timestamp("2026-01-06T12:00:00Z")
+    m1 = _m1(
+        ["2026-01-06T11:59Z", "2026-01-06T12:01Z", "2026-01-06T12:02Z"],
+        [1900.0, 2000.0, 2000.0],
+        spread=2,
+    )
+    _, trades, decisions, _ = _run(_signal(signal_time), m1, atr=((signal_time - pd.Timedelta(hours=1), 2.0),))
+
+    assert pd.Timestamp(decisions.iloc[0]["entry_bar_time"]) == pd.Timestamp("2026-01-06T12:01Z")
+    assert decisions.iloc[0]["entry_delay_minutes"] == pytest.approx(1.0)
+    assert trades.iloc[0]["entry_price"] == pytest.approx(2000.02)  # Ask = Bid open + 2 points
+
+
+# --------------------------------------------------------- trailing stop
+
+def test_trail_stop_only_ratchets_in_profit_direction() -> None:
+    assert trail_stop("long", 1990.0, 2010.0, 2.0, 3.0) == 2004.0
+    assert trail_stop("long", 2004.0, 2005.0, 2.0, 3.0) == 2004.0  # lower candidate ignored
+    assert trail_stop("long", 2004.0, 2010.0, 10.0, 3.0) == 2004.0  # wider ATR never loosens
+    assert trail_stop("short", 2010.0, 1990.0, 2.0, 3.0) == 1996.0
+    assert trail_stop("short", 1996.0, 1995.0, 2.0, 3.0) == 1996.0
+    assert trail_stop("short", 1996.0, 1990.0, 10.0, 3.0) == 1996.0
+
+
+def test_trailing_stop_tightens_and_never_widens_with_atr_growth() -> None:
+    m1 = _m1(
+        _minutes(3),
+        [2000.0, 2000.0, 2005.0],
+        highs=[2000.0, 2010.0, 2006.0],
+        lows=[2000.0, 2001.0, 2005.0],
+    )
+    atr = ((T0 - pd.Timedelta(hours=1), 2.0), (T0 + pd.Timedelta(minutes=2), 10.0))
+    _, trades, _, _ = _run(_signal(), m1, atr=atr)
+
+    row = trades.iloc[0]
+    assert row["initial_sl"] == pytest.approx(1990.0)  # entry - 2 * signal ATR(5)
+    assert row["status"] == "open_at_end"
+    assert row["final_sl"] == pytest.approx(2004.0)  # 2010 - 3 * 2; ATR jump to 10 does not loosen it
+    assert row["sl_updates"] == 2
+
+
+def test_tightened_stop_is_not_retroactive_and_stop_first_wins() -> None:
+    # Bar 1 makes a 2010 high (trail -> 2004) and also touches the OLD stop 1994.
+    m1 = _m1(
+        _minutes(3),
+        [2000.0, 2000.0, 2000.0],
+        highs=[2000.0, 2010.0, 2000.0],
+        lows=[2000.0, 1993.0, 2000.0],
+    )
+    _, trades, _, _ = _run(_signal(), m1)
+    row = trades.iloc[0]
+    assert row["exit_reason"] == "stop"
+    assert pd.Timestamp(row["exit_time"]) == T0 + pd.Timedelta(minutes=1)
+    assert row["exit_price"] == pytest.approx(1994.0)
+
+
+def test_stop_tightened_by_bar_is_active_only_from_next_bar() -> None:
+    # Bar 1: high 2010 tightens the stop to 2004 and its low (2000) is below that, but must not stop out.
+    m1 = _m1(
+        _minutes(3),
+        [2000.0, 2000.0, 2005.0],
+        highs=[2000.0, 2010.0, 2006.0],
+        lows=[2000.0, 2000.0, 2003.0],
+    )
+    _, trades, _, _ = _run(_signal(), m1)
+    row = trades.iloc[0]
+    assert row["exit_reason"] == "stop"
+    assert pd.Timestamp(row["exit_time"]) == T0 + pd.Timedelta(minutes=2)
+    assert row["exit_price"] == pytest.approx(2004.0)
+    assert row["pnl"] == pytest.approx(4.0 * 100 * row["volume_lots"])
+
+
+def test_short_trailing_stop_fills_on_ask() -> None:
+    m1 = _m1(
+        _minutes(3),
+        [2000.0, 2000.0, 1990.0],
+        highs=[2000.0, 2000.0, 1999.0],
+        lows=[2000.0, 1990.0, 1989.0],
+    )
+    _, trades, _, _ = _run(_signal(direction="short"), m1)
+    row = trades.iloc[0]
+    assert row["initial_sl"] == pytest.approx(2010.0)
+    # low 1990 -> trail 1996 from bar 2; ask high 1999 >= 1996 hits it, fill at max(ask open, stop).
+    assert row["exit_reason"] == "stop"
+    assert row["exit_price"] == pytest.approx(1996.0)
+
+
+# --------------------------------------------------------------- rollover
+
+def test_rollover_restores_latest_trailing_stop_not_original() -> None:
+    times = pd.to_datetime(
+        [
+            "2026-01-06T21:40Z",  # 22:40 Skopje: entry allowed
+            "2026-01-06T21:41Z",
+            "2026-01-06T21:45Z",  # 22:45 Skopje: rollover, stop suspended
+            "2026-01-06T22:00Z",
+            "2026-01-06T23:15Z",  # 00:15 Skopje: stop restored
+        ]
+    )
+    m1 = _m1(
+        times,
+        [2000.0, 2000.0, 2000.0, 2000.0, 2001.0],
+        highs=[2000.0, 2010.0, 2005.0, 2000.0, 2002.0],
+        lows=[2000.0, 2000.0, 1980.0, 1950.0, 2000.5],
+    )
+    signal_time = times[0]
+    _, trades, _, result = _run(
+        _signal(signal_time), m1, atr=((signal_time - pd.Timedelta(hours=1), 2.0),)
+    )
+
+    restored = result["rollover_stop_restorations"]
+    assert len(restored) == 1
+    assert restored[0]["restored_sl"] == pytest.approx(2004.0)
+    assert restored[0]["initial_sl"] == pytest.approx(1990.0)
+    row = trades.iloc[0]
+    assert row["exit_reason"] == "stop"  # would survive if the original 1990 stop were restored
+    assert pd.Timestamp(row["exit_time"]) == times[4]
+    assert row["exit_price"] == pytest.approx(2001.0)  # gap below the restored stop fills at the open
+
+
+# ----------------------------------------------------------------- sizing
+
+def test_sizing_is_strictly_within_one_percent_including_commissions() -> None:
+    free = size_position(equity=10_000, entry=2000.0, stop=1990.0, commission_rate=0.0, cfg=CFG)
+    assert free["risk_budget"] == pytest.approx(100.0)
+    assert free["volume"] == pytest.approx(0.10)
+    assert free["risk_with_costs"] <= 100.0 + 1e-9
+
+    costly = size_position(equity=10_000, entry=2000.0, stop=1990.0, commission_rate=7e-6, cfg=CFG)
+    assert costly["volume"] == pytest.approx(0.09)  # commissions push 0.10 lots over budget
+    assert costly["risk_with_costs"] <= 100.0
+
+
+def test_risk_fraction_above_one_percent_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        TrendFollowingBreakoutConfig(risk_fraction=0.015)
+
+
+def test_min_lot_over_budget_skips_without_1_5_or_2_percent_fallback() -> None:
+    # Stop distance 120 -> min lot risks $120 (1.2%): above 1% but inside a 1.5% fallback.
+    m1 = _m1(_minutes(3), [2000.0] * 3)
+    equity, trades, decisions, _ = _run(_signal(atr=60.0), m1)
+
+    assert trades.empty
+    row = decisions.iloc[0]
+    assert row["decision"] == "skipped"
+    assert row["reason"] == "min_lot_exceeds_1pct_risk_budget"
+    assert row["risk_budget"] == pytest.approx(100.0)
+    assert row["min_lot_risk"] == pytest.approx(120.0)
+    assert equity["balance"].iloc[-1] == pytest.approx(10_000.0)
+
+
+def test_opened_trade_risk_never_exceeds_one_percent_of_equity() -> None:
+    cfg = TrendFollowingBreakoutConfig()  # real commission schedule and slippage
+    m1 = _m1(_minutes(3), [2000.0] * 3, spread=13)
+    _, trades, _, _ = _run(_signal(), m1, cfg=cfg)
+    assert trades.iloc[0]["risk_with_costs"] <= 100.0 + 1e-9
+
+
+# ------------------------------------------------------- rules and variants
+
+def test_second_signal_is_skipped_while_a_position_is_open() -> None:
+    signals = pd.concat(
+        [_signal(T0), _signal(T0 + pd.Timedelta(minutes=1)).assign(signal_id="s2")], ignore_index=True
+    )
+    _, trades, decisions, _ = _run(signals, _m1(_minutes(4), [2000.0] * 4))
+    assert len(trades) == 1
+    assert decisions.set_index("signal_id").loc["s2", "reason"] == "position_already_open"
+
+
+def test_high_impact_news_blocks_entry_and_forces_close_at_t_minus_3() -> None:
+    event = T0 + pd.Timedelta(minutes=30)
+    news = pd.DataFrame(
+        [{"published_at": event, "event_at": event, "impact": "high", "currency": "USD",
+          "scheduled": True, "importance_stars": 3}]
+    )
+    m1 = _m1(_minutes(40), [2000.0] * 40)
+    _, trades, decisions, _ = _run(_signal(T0), m1, news=news)
+    assert trades.iloc[0]["exit_reason"] == "high_impact_news_force_close_scheduled"
+    assert pd.Timestamp(trades.iloc[0]["exit_time"]) == event - pd.Timedelta(minutes=3)
+
+    locked = _signal(event - pd.Timedelta(minutes=10))
+    _, trades, decisions, _ = _run(locked, _m1(_minutes(40), [2000.0] * 40), news=news)
+    assert trades.empty
+    assert decisions.iloc[0]["reason"] == "high_impact_news_window"
+
+
+def test_opposite_d1_regime_exit_variant_vs_trailing_only() -> None:
+    times = _minutes(6)
+    m1 = _m1(times, [2000.0] * 6, highs=[2000.5] * 6, lows=[1999.9] * 6)
+    regimes = (
+        (T0 - pd.Timedelta(hours=1), "bullish"),
+        (times[2], "neutral"),  # neutral is not an exit
+        (times[4], "bearish"),
+    )
+    trailing_cfg = CFG.variant(VARIANT_TRAILING_ONLY)
+    d1_cfg = CFG.variant(VARIANT_OPPOSITE_D1)
+
+    _, base, _, _ = _run(_signal(), m1, regimes=regimes, cfg=trailing_cfg)
+    _, exits, _, _ = _run(_signal(), m1, regimes=regimes, cfg=d1_cfg)
+
+    assert base.iloc[0]["status"] == "open_at_end"
+    row = exits.iloc[0]
+    assert row["exit_reason"] == "opposite_d1_regime"
+    assert pd.Timestamp(row["exit_time"]) == times[4]
+    assert row["exit_price"] == pytest.approx(2000.0)
+
+
+# ---------------------------------------------------------------- metrics
+
+def test_max_drawdown_pct_is_true_minimum_not_pct_at_largest_cash_drawdown() -> None:
+    eq = [200.0, 150.0, 1000.0, 900.0]  # -25% / -$50 first, then -10% / -$100
+    equity = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-06", periods=4, freq="1min", tz="UTC"),
+            "equity": eq,
+            "equity_adverse": eq,
+        }
+    )
+    empty = pd.DataFrame(columns=["status"])
+    metrics = compute_metrics(
+        variant="v", signals_count=0, decisions=empty, trades=empty, equity=equity, initial_capital=100.0
+    )
+    assert metrics["max_drawdown_amount"] == pytest.approx(-100.0)
+    assert metrics["max_drawdown_pct"] == pytest.approx(-0.25)

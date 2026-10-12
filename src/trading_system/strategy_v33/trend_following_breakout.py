@@ -1,0 +1,759 @@
+"""Self-contained D1-filtered H4 breakout trend-following strategy (XAUUSD).
+
+Isolated from ``backtesting.portfolio`` on purpose: that engine has fixed
+targets, a break-even stop model, restores the *original* stop after rollover
+and falls back to 1.5%/2% risk. This module owns its own M1 execution loop and
+only reuses the existing session/news helpers, the commission schedule and the
+standard spread model.
+
+Timestamp convention (verified against the M1 aggregation of the project data):
+every D1/H4/M1 ``timestamp`` is the bar OPEN time. A bar is complete and
+usable only from ``close_time = min(open + period, next_open)``.
+
+Execution is an M1 approximation, not a tick-by-tick simulation.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from zoneinfo import ZoneInfo
+
+from trading_system.backtesting.portfolio import (
+    PortfolioBacktestConfig,
+    _commission,
+    _commission_rate_for_timestamp,
+)
+from trading_system.fundamental.replay import (
+    high_impact_exit_cutoffs,
+    prepare_news_events,
+    setup_reading_allowed,
+)
+
+STRATEGY_NAME = "TrendFollowingBreakoutStrategy"
+VARIANT_TRAILING_ONLY = "trailing_stop_only"
+VARIANT_OPPOSITE_D1 = "exit_on_opposite_d1_regime"
+
+_FAR_FUTURE = pd.Timestamp("2100-01-01T00:00:00Z")
+
+
+@dataclass(frozen=True)
+class TrendFollowingBreakoutConfig:
+    initial_capital: float = 10_000.0
+    risk_fraction: float = 0.01
+    # Kept for parity with the portfolio engine; never binding with one position at <=1% risk.
+    max_total_open_risk: float = 0.04
+    max_open_positions: int = 1
+    point: float = 0.01
+    contract_size: float = 100.0
+    volume_step: float = 0.01
+    volume_min: float = 0.01
+    atr_period: int = 20
+    breakout_lookback: int = 20
+    ema_period: int = 200
+    ema_slope_lookback: int = 20
+    initial_stop_atr: float = 2.0
+    trail_atr: float = 3.0
+    entry_slippage_price: float = 0.02
+    commission_rate_override: float | None = None
+    pre_news_minutes: int = 15
+    post_news_minutes: int = 15
+    news_exit_pre_minutes: int = 3
+    rollover_start_minute_sk: int = 22 * 60 + 45
+    rollover_restore_minute_sk: int = 15
+    session_end_minute_sk: int = 22 * 60 + 45
+    timezone: str = "Europe/Skopje"
+    exit_on_opposite_d1_regime: bool = False
+
+    def __post_init__(self) -> None:
+        if not 0 < self.risk_fraction <= 0.01:
+            raise ValueError("risk_fraction must be > 0 and <= 1%; no fallback risk is allowed")
+        if self.initial_capital <= 0:
+            raise ValueError("initial_capital must be positive")
+        if self.max_open_positions != 1:
+            raise ValueError("exactly one open position is supported")
+        if self.max_total_open_risk < self.risk_fraction:
+            raise ValueError("max_total_open_risk must be >= risk_fraction")
+        if self.entry_slippage_price < 0:
+            raise ValueError("entry_slippage_price must be non-negative")
+
+    def engine_config(self) -> PortfolioBacktestConfig:
+        """Existing-engine config object used only for the commission schedule."""
+        return PortfolioBacktestConfig(
+            initial_capital=self.initial_capital,
+            risk_fraction=self.risk_fraction,
+            max_total_open_risk=self.max_total_open_risk,
+            point=self.point,
+            contract_size=self.contract_size,
+            volume_step=self.volume_step,
+            volume_min=self.volume_min,
+            commission_rate_override=self.commission_rate_override,
+            entry_slippage_price=self.entry_slippage_price,
+        )
+
+    def variant(self, name: str) -> "TrendFollowingBreakoutConfig":
+        if name == VARIANT_TRAILING_ONLY:
+            return replace(self, exit_on_opposite_d1_regime=False)
+        if name == VARIANT_OPPOSITE_D1:
+            return replace(self, exit_on_opposite_d1_regime=True)
+        raise ValueError(f"unknown variant: {name}")
+
+
+# ---------------------------------------------------------------- indicators
+
+def _ns(values: Any) -> np.ndarray:
+    return pd.DatetimeIndex(pd.to_datetime(values, utc=True)).as_unit("ns").asi8
+
+
+def _utc(value: Any) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def bar_close_times(timestamps: pd.Series, period: pd.Timedelta) -> pd.Series:
+    """Close time of bars stamped with their open time: ``min(open + period, next_open)``."""
+    ts = pd.Series(pd.to_datetime(timestamps, utc=True)).reset_index(drop=True).dt.as_unit("ns")
+    nominal = ts + period
+    nxt = ts.shift(-1)
+    return nominal.where(nxt.isna() | (nominal <= nxt), nxt)
+
+
+def wilder_atr(high: Any, low: Any, close: Any, period: int = 20) -> np.ndarray:
+    """Wilder ATR seeded with the simple mean of the first ``period`` true ranges.
+
+    The first bar has no previous close, so its true range is skipped: the seed
+    is the mean of TR[1..period] and the first ATR value sits at index ``period``.
+    """
+    h = np.asarray(high, dtype=float)
+    lo = np.asarray(low, dtype=float)
+    c = np.asarray(close, dtype=float)
+    n = len(h)
+    out = np.full(n, np.nan)
+    if n <= period:
+        return out
+    prev = c[:-1]
+    tr = np.full(n, np.nan)
+    tr[1:] = np.maximum.reduce([h[1:] - lo[1:], np.abs(h[1:] - prev), np.abs(lo[1:] - prev)])
+    out[period] = tr[1 : period + 1].mean()
+    for i in range(period + 1, n):
+        out[i] = (out[i - 1] * (period - 1) + tr[i]) / period
+    return out
+
+
+def seeded_ema(values: Any, period: int) -> np.ndarray:
+    """EMA seeded with the SMA of the first ``period`` values (NaN before that)."""
+    v = np.asarray(values, dtype=float)
+    out = np.full(len(v), np.nan)
+    if len(v) < period:
+        return out
+    out[period - 1] = v[:period].mean()
+    alpha = 2.0 / (period + 1)
+    for i in range(period, len(v)):
+        out[i] = alpha * v[i] + (1.0 - alpha) * out[i - 1]
+    return out
+
+
+def d1_regime_table(d1: pd.DataFrame, cfg: TrendFollowingBreakoutConfig | None = None) -> pd.DataFrame:
+    """Regime of every D1 bar, usable from that bar's ``close_time``.
+
+    bullish: close > EMA and EMA > EMA ``slope_lookback`` bars earlier;
+    bearish: mirrored; everything else (including warm-up) is neutral.
+    """
+    cfg = cfg or TrendFollowingBreakoutConfig()
+    x = d1.copy()
+    x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True)
+    x = x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    ema = seeded_ema(x["close"].to_numpy(float), cfg.ema_period)
+    ema_prev = np.full(len(x), np.nan)
+    k = cfg.ema_slope_lookback
+    if len(x) > k:
+        ema_prev[k:] = ema[:-k]
+    close = x["close"].to_numpy(float)
+    bull = (close > ema) & (ema > ema_prev)
+    bear = (close < ema) & (ema < ema_prev)
+    regime = np.where(bull, "bullish", np.where(bear, "bearish", "neutral"))
+    return pd.DataFrame(
+        {
+            "timestamp": x["timestamp"],
+            "close_time": bar_close_times(x["timestamp"], pd.Timedelta(days=1)),
+            "close": close,
+            "ema": ema,
+            "ema_prev": ema_prev,
+            "regime": regime,
+        }
+    )
+
+
+def h4_breakout_table(h4: pd.DataFrame, cfg: TrendFollowingBreakoutConfig | None = None) -> pd.DataFrame:
+    """H4 ATR and 20-bar breakout levels; the signal bar is excluded from its own window."""
+    cfg = cfg or TrendFollowingBreakoutConfig()
+    x = h4.copy()
+    x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True)
+    x = x.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    n = cfg.breakout_lookback
+    window_high = x["high"].rolling(n).max().shift(1)
+    window_low = x["low"].rolling(n).min().shift(1)
+    close = x["close"]
+    breakout = np.where(close > window_high, "long", np.where(close < window_low, "short", ""))
+    return pd.DataFrame(
+        {
+            "timestamp": x["timestamp"],
+            "close_time": bar_close_times(x["timestamp"], pd.Timedelta(hours=4)),
+            "high": x["high"],
+            "low": x["low"],
+            "close": close,
+            "atr": wilder_atr(x["high"], x["low"], close, cfg.atr_period),
+            "window_high": window_high,
+            "window_low": window_low,
+            "breakout": breakout,
+        }
+    )
+
+
+def regime_at(d1_table: pd.DataFrame, when: Any) -> str:
+    """Regime of the last D1 bar completed at or before ``when``."""
+    idx = int(np.searchsorted(_ns(d1_table["close_time"]), _ns([when])[0], side="right")) - 1
+    return "neutral" if idx < 0 else str(d1_table["regime"].iloc[idx])
+
+
+def generate_signals(
+    d1_table: pd.DataFrame,
+    h4_table: pd.DataFrame,
+    *,
+    start: Any,
+    end: Any,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Regime-aligned breakout signals whose H4 close lies in ``[start, end)``."""
+    t = h4_table[h4_table["breakout"].ne("") & h4_table["atr"].notna()]
+    t = t[(t["close_time"] >= _utc(start)) & (t["close_time"] < _utc(end))]
+    idx = np.searchsorted(_ns(d1_table["close_time"]), _ns(t["close_time"]), side="right") - 1
+    d1_reg = d1_table["regime"].tolist()
+    d1_stamp = d1_table["timestamp"].tolist()
+    regimes = np.array([d1_reg[j] if j >= 0 else "neutral" for j in idx], dtype=object)
+    d1_open = [d1_stamp[j] if j >= 0 else pd.NaT for j in idx]
+    expected = np.where(t["breakout"].to_numpy() == "long", "bullish", "bearish")
+    aligned = regimes == expected
+    out = pd.DataFrame(
+        {
+            "signal_id": [
+                f"TFB_{d}_{pd.Timestamp(c).strftime('%Y%m%dT%H%M%SZ')}"
+                for d, c in zip(t["breakout"], t["close_time"])
+            ],
+            "direction": t["breakout"].to_numpy(),
+            "h4_open_time": t["timestamp"].tolist(),
+            "signal_time": t["close_time"].tolist(),
+            "signal_close": t["close"].to_numpy(),
+            "window_high": t["window_high"].to_numpy(),
+            "window_low": t["window_low"].to_numpy(),
+            "atr": t["atr"].to_numpy(),
+            "d1_regime": regimes,
+            "d1_regime_bar_open": d1_open,
+            "regime_aligned": aligned,
+        }
+    )
+    stats = {
+        "raw_breakouts": int(len(out)),
+        "blocked_by_d1_regime": int((~aligned).sum()),
+        "long_signals": int((aligned & (out["direction"] == "long")).to_numpy().sum()),
+        "short_signals": int((aligned & (out["direction"] == "short")).to_numpy().sum()),
+    }
+    signals = out[aligned].drop(columns="regime_aligned").reset_index(drop=True)
+    for col in ("h4_open_time", "signal_time", "d1_regime_bar_open"):
+        signals[col] = pd.to_datetime(signals[col], utc=True)
+    return signals, stats
+
+
+def map_signal_to_m1(m1_timestamps: Any, signal_time: Any) -> int | None:
+    """Index of the first M1 bar opening at or after ``signal_time`` (None if absent)."""
+    ts = _ns(m1_timestamps)
+    i = int(np.searchsorted(ts, _ns([signal_time])[0], side="left"))
+    return None if i >= len(ts) else i
+
+
+# ------------------------------------------------------------------- sizing
+
+def trail_stop(direction: str, previous_sl: float, extreme: float, atr: float, multiple: float) -> float:
+    """Ratcheting trailing stop: it only ever moves in the profitable direction."""
+    if not math.isfinite(atr):
+        return previous_sl
+    if direction == "long":
+        return max(previous_sl, extreme - multiple * atr)
+    return min(previous_sl, extreme + multiple * atr)
+
+
+def _sizing_commission_rate(now: pd.Timestamp, cfg: TrendFollowingBreakoutConfig) -> float:
+    """Highest schedule rate that can apply, so the 1% cap cannot be exceeded by a rate step."""
+    engine = cfg.engine_config()
+    return max(
+        _commission_rate_for_timestamp(now, engine),
+        _commission_rate_for_timestamp(_FAR_FUTURE, engine),
+    )
+
+
+def size_position(
+    *,
+    equity: float,
+    entry: float,
+    stop: float,
+    commission_rate: float,
+    cfg: TrendFollowingBreakoutConfig,
+) -> dict[str, Any]:
+    """Volume so that stop loss + entry/stop commissions never exceed ``risk_fraction`` of equity.
+
+    Spread and slippage are already inside ``entry`` (ask / slipped bid), so the
+    distance to ``stop`` is the all-in price risk. No larger-risk fallback exists.
+    """
+    budget = float(equity) * cfg.risk_fraction
+    distance = abs(entry - stop)
+    per_lot = (
+        distance * cfg.contract_size
+        + _commission(entry * cfg.contract_size, commission_rate)
+        + _commission(stop * cfg.contract_size, commission_rate)
+    )
+    min_lot_risk = cfg.volume_min * per_lot
+    result = {
+        "risk_budget": budget,
+        "risk_per_lot": per_lot,
+        "min_lot_risk": min_lot_risk,
+        "volume": 0.0,
+        "risk_with_costs": 0.0,
+    }
+    if distance <= 0 or per_lot <= 0 or budget <= 0:
+        return result
+    lots = math.floor(budget / per_lot / cfg.volume_step + 1e-9) * cfg.volume_step
+    while lots >= cfg.volume_min - 1e-12 and lots * per_lot > budget + 1e-9:
+        lots -= cfg.volume_step
+    lots = round(lots, 8)
+    if lots >= cfg.volume_min - 1e-12:
+        result["volume"] = lots
+        result["risk_with_costs"] = lots * per_lot
+    return result
+
+
+# --------------------------------------------------------------- simulation
+
+@dataclass
+class _Pos:
+    signal_id: str
+    direction: str
+    entry_idx: int
+    entry_time: pd.Timestamp
+    entry_price: float
+    initial_sl: float
+    sl: float
+    extreme: float
+    lots: float
+    risk_budget: float
+    risk_with_costs: float
+    entry_spread_points: float
+    signal_atr: float
+    entry_commission: float
+    sl_updates: int = 0
+    suspended: bool = False
+    gross: float = 0.0
+    costs: float = 0.0
+
+    @property
+    def price_risk(self) -> float:
+        return abs(self.entry_price - self.initial_sl)
+
+
+def simulate_trend_following(
+    signals: pd.DataFrame,
+    *,
+    m1: pd.DataFrame,
+    h4_atr: pd.DataFrame,
+    d1_regimes: pd.DataFrame,
+    news_events: pd.DataFrame | None = None,
+    config: TrendFollowingBreakoutConfig | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Replay ``signals`` on M1 bars. Returns (equity, trades, decisions, result).
+
+    ``signals`` needs: signal_id, direction ('long'/'short'), signal_time (H4 close), atr.
+    ``h4_atr`` needs: close_time, atr.  ``d1_regimes`` needs: close_time, regime.
+    ``m1`` needs: timestamp, open, high, low, close, spread (points). Quotes are Bid;
+    Ask = Bid + spread. Longs fill at Ask+slippage and exit at Bid; shorts fill at
+    Bid-slippage and exit at Ask.
+    """
+    cfg = config or TrendFollowingBreakoutConfig()
+    engine_cfg = cfg.engine_config()
+    if m1 is None or m1.empty:
+        raise ValueError("m1 history is required")
+
+    bars = m1.copy()
+    bars["timestamp"] = pd.to_datetime(bars["timestamp"], utc=True)
+    bars = bars.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    n = len(bars)
+    ts_index = pd.DatetimeIndex(bars["timestamp"])
+    ts_ns = ts_index.as_unit("ns").asi8
+    o = bars["open"].to_numpy(float)
+    hi = bars["high"].to_numpy(float)
+    lo = bars["low"].to_numpy(float)
+    cl = bars["close"].to_numpy(float)
+    sp = bars["spread"].to_numpy(float) * cfg.point
+
+    local = ts_index.tz_convert(ZoneInfo(cfg.timezone))
+    minute = np.asarray(local.hour * 60 + local.minute)
+    weekday = np.asarray(local.weekday)
+    rollover = (minute >= cfg.rollover_start_minute_sk) | (minute < cfg.rollover_restore_minute_sk)
+    weekend_due = (weekday == 4) & (minute >= cfg.session_end_minute_sk)
+
+    h4 = h4_atr.dropna(subset=["atr"]).sort_values("close_time")
+    atr_idx = np.searchsorted(_ns(h4["close_time"]), ts_ns, side="right") - 1
+    atr_values = h4["atr"].to_numpy(float)
+    atr_arr = np.where(atr_idx >= 0, atr_values[np.maximum(atr_idx, 0)] if len(atr_values) else np.nan, np.nan)
+
+    d1 = d1_regimes.sort_values("close_time")
+    d1_ns = _ns(d1["close_time"])
+    d1_regime = d1["regime"].to_numpy()
+
+    news = prepare_news_events(news_events)
+    if not news.empty:
+        lock_rows = (
+            news["scheduled"].fillna(False).astype(bool)
+            & news["impact"].astype(str).str.lower().eq("high")
+            & news["currency"].astype(str).str.upper().eq("USD")
+        )
+        news = prepare_news_events(news[lock_rows])
+    cutoffs = high_impact_exit_cutoffs(news, pre_exit_minutes=cfg.news_exit_pre_minutes)
+    cutoff_ns = _ns([c for c, _ in cutoffs]) if cutoffs else np.array([], dtype=np.int64)
+    cutoff_ptr = int(np.searchsorted(cutoff_ns, ts_ns[0], side="left"))
+
+    sig = signals.copy() if signals is not None else pd.DataFrame()
+    decisions: list[dict[str, Any]] = []
+    entries_at: dict[int, list[dict[str, Any]]] = {}
+    if not sig.empty:
+        sig["signal_time"] = pd.to_datetime(sig["signal_time"], utc=True)
+        for row in sig.sort_values("signal_time").to_dict("records"):
+            idx = map_signal_to_m1(ts_index, row["signal_time"])
+            if idx is None:
+                decisions.append(_decision(row, "skipped", "no_m1_available_after_signal"))
+            else:
+                entries_at.setdefault(idx, []).append(row)
+
+    balance = float(cfg.initial_capital)
+    pos: _Pos | None = None
+    trades: list[dict[str, Any]] = []
+    restore_events: list[dict[str, Any]] = []
+    balance_arr = np.empty(n)
+    eq_adverse = np.empty(n)
+    eq_close = np.empty(n)
+    open_arr = np.zeros(n, dtype=np.int8)
+    regime_ptr = 0
+    latest_regime = "neutral"
+
+    def close_pos(i: int, price: float, reason: str) -> None:
+        nonlocal balance, pos
+        p = pos
+        assert p is not None
+        sign = 1.0 if p.direction == "long" else -1.0
+        gross = (price - p.entry_price) * sign * cfg.contract_size * p.lots
+        commission = _commission(
+            price * cfg.contract_size * p.lots, _commission_rate_for_timestamp(ts_index[i], engine_cfg)
+        )
+        balance += gross - commission
+        p.gross += gross
+        p.costs += commission
+        trades.append(_trade_row(p, cfg, ts_index[i], price, reason, "closed", i))
+        pos = None
+
+    def open_exit_price(p: _Pos, i: int) -> float:
+        return o[i] if p.direction == "long" else o[i] + sp[i]
+
+    def stop_hit(p: _Pos, i: int, entry_bar: bool) -> float | None:
+        if p.direction == "long":
+            hit = lo[i] <= p.sl and (not entry_bar or lo[i] < o[i] or p.entry_price <= p.sl)
+            return min(o[i], p.sl) if hit else None
+        ask_open, ask_high = o[i] + sp[i], hi[i] + sp[i]
+        hit = ask_high >= p.sl and (not entry_bar or ask_high > ask_open or p.entry_price >= p.sl)
+        return max(ask_open, p.sl) if hit else None
+
+    def ratchet(p: _Pos, i: int) -> None:
+        # Uses this bar's extreme, so the tighter stop first applies on bar i+1.
+        p.extreme = max(p.extreme, hi[i]) if p.direction == "long" else min(p.extreme, lo[i])
+        new_sl = trail_stop(p.direction, p.sl, p.extreme, atr_arr[i], cfg.trail_atr)
+        if new_sl != p.sl:
+            p.sl = new_sl
+            p.sl_updates += 1
+
+    for i in range(n):
+        now = ts_ns[i]
+        while regime_ptr < len(d1_ns) and d1_ns[regime_ptr] <= now:
+            latest_regime = str(d1_regime[regime_ptr])
+            regime_ptr += 1
+        news_cutoff_due = False
+        while cutoff_ptr < len(cutoff_ns) and cutoff_ns[cutoff_ptr] <= now:
+            news_cutoff_due = True
+            cutoff_ptr += 1
+
+        if pos is not None and pos.entry_idx < i:
+            # Rollover suspends the stop; on restore the LATEST trailing stop is re-armed.
+            if rollover[i]:
+                pos.suspended = True
+            elif pos.suspended:
+                pos.suspended = False
+                restore_events.append(
+                    {"time": ts_index[i], "signal_id": pos.signal_id, "restored_sl": pos.sl,
+                     "initial_sl": pos.initial_sl}
+                )
+            if weekend_due[i]:
+                close_pos(i, open_exit_price(pos, i), "weekend_force_close")
+            elif news_cutoff_due:
+                close_pos(i, open_exit_price(pos, i), "high_impact_news_force_close_scheduled")
+            elif cfg.exit_on_opposite_d1_regime and latest_regime == (
+                "bearish" if pos.direction == "long" else "bullish"
+            ):
+                close_pos(i, open_exit_price(pos, i), "opposite_d1_regime")
+            elif not rollover[i]:
+                fill = stop_hit(pos, i, entry_bar=False)
+                if fill is not None:
+                    close_pos(i, fill, "stop")
+            if pos is not None:
+                ratchet(pos, i)
+
+        for row in entries_at.get(i, []):
+            rec = _decision(row, "skipped", "", entry_idx=i, bar_time=ts_index[i])
+            reason = None
+            if pos is not None:
+                reason = "position_already_open"
+            elif rollover[i]:
+                reason = "rollover_lock"
+            else:
+                allowed, why = setup_reading_allowed(
+                    ts_index[i], news, pre_news_minutes=cfg.pre_news_minutes,
+                    post_news_minutes=cfg.post_news_minutes,
+                )
+                if not allowed:
+                    reason = "high_impact_news_window" if why == "high_impact_news_window" else why
+            atr = float(row["atr"])
+            if reason is None and not (math.isfinite(atr) and atr > 0):
+                reason = "invalid_atr"
+            if reason is None:
+                long = row["direction"] == "long"
+                entry = o[i] + sp[i] + cfg.entry_slippage_price if long else o[i] - cfg.entry_slippage_price
+                stop = entry - cfg.initial_stop_atr * atr if long else entry + cfg.initial_stop_atr * atr
+                rec.update(entry_price=entry, initial_sl=stop, equity_before=balance)
+                open_risk_fraction = 0.0  # a new entry is only evaluated while flat
+                if open_risk_fraction + cfg.risk_fraction > cfg.max_total_open_risk + 1e-12:
+                    reason = "max_total_open_risk"
+                else:
+                    sized = size_position(
+                        equity=balance, entry=entry, stop=stop,
+                        commission_rate=_sizing_commission_rate(ts_index[i], cfg), cfg=cfg,
+                    )
+                    rec.update(
+                        risk_budget=sized["risk_budget"], min_lot_risk=sized["min_lot_risk"],
+                        volume=sized["volume"], risk_with_costs=sized["risk_with_costs"],
+                    )
+                    if sized["volume"] <= 0:
+                        reason = "min_lot_exceeds_1pct_risk_budget"
+            if reason is not None:
+                rec["reason"] = reason
+                decisions.append(rec)
+                continue
+
+            lots = rec["volume"]
+            entry_commission = _commission(
+                rec["entry_price"] * cfg.contract_size * lots,
+                _commission_rate_for_timestamp(ts_index[i], engine_cfg),
+            )
+            balance -= entry_commission
+            pos = _Pos(
+                signal_id=str(row["signal_id"]), direction=str(row["direction"]), entry_idx=i,
+                entry_time=ts_index[i], entry_price=rec["entry_price"], initial_sl=rec["initial_sl"],
+                sl=rec["initial_sl"], extreme=hi[i] if row["direction"] == "long" else lo[i],
+                lots=lots, risk_budget=rec["risk_budget"], risk_with_costs=rec["risk_with_costs"],
+                entry_spread_points=sp[i] / cfg.point, signal_atr=atr,
+                entry_commission=entry_commission, costs=entry_commission,
+            )
+            rec.update(decision="opened", reason="")
+            decisions.append(rec)
+            fill = stop_hit(pos, i, entry_bar=True)
+            if fill is not None:
+                close_pos(i, fill, "stop")
+            else:
+                ratchet(pos, i)
+
+        balance_arr[i] = balance
+        if pos is None:
+            eq_adverse[i] = eq_close[i] = balance
+        else:
+            sign = 1.0 if pos.direction == "long" else -1.0
+            adverse = lo[i] if pos.direction == "long" else hi[i] + sp[i]
+            marked = cl[i] if pos.direction == "long" else cl[i] + sp[i]
+            scale = sign * cfg.contract_size * pos.lots
+            eq_adverse[i] = balance + (adverse - pos.entry_price) * scale
+            eq_close[i] = balance + (marked - pos.entry_price) * scale
+            open_arr[i] = 1
+
+    if pos is not None:
+        trades.append(_trade_row(pos, cfg, pd.NaT, None, "end_of_data", "open_at_end", n - 1))
+
+    equity = pd.DataFrame(
+        {
+            "timestamp": ts_index,
+            "balance": balance_arr,
+            "equity": eq_close,
+            "equity_adverse": eq_adverse,
+            "open_positions": open_arr,
+        }
+    )
+    trades_df = pd.DataFrame(trades)
+    decisions_df = pd.DataFrame(decisions)
+    if not decisions_df.empty:
+        decisions_df = decisions_df.sort_values("signal_time").reset_index(drop=True)
+    result = {
+        "variant": VARIANT_OPPOSITE_D1 if cfg.exit_on_opposite_d1_regime else VARIANT_TRAILING_ONLY,
+        "rollover_stop_restorations": restore_events,
+        "bars_simulated": n,
+    }
+    return equity, trades_df, decisions_df, result
+
+
+def _decision(row: dict[str, Any], decision: str, reason: str, *, entry_idx: int | None = None,
+              bar_time: pd.Timestamp | None = None) -> dict[str, Any]:
+    delay = (
+        (bar_time - pd.Timestamp(row["signal_time"])).total_seconds() / 60.0 if bar_time is not None else None
+    )
+    return {
+        "signal_id": row["signal_id"],
+        "direction": row["direction"],
+        "signal_time": pd.Timestamp(row["signal_time"]),
+        "entry_bar_time": bar_time,
+        "entry_delay_minutes": delay,
+        "decision": decision,
+        "reason": reason,
+        "atr": row.get("atr"),
+        "entry_price": None,
+        "initial_sl": None,
+        "equity_before": None,
+        "risk_budget": None,
+        "min_lot_risk": None,
+        "volume": None,
+        "risk_with_costs": None,
+    }
+
+
+def _trade_row(p: _Pos, cfg: TrendFollowingBreakoutConfig, exit_time: Any, exit_price: float | None,
+               reason: str, status: str, exit_idx: int) -> dict[str, Any]:
+    price_risk_amount = p.price_risk * cfg.contract_size * p.lots
+    pnl = p.gross - p.costs
+    closed = status == "closed"
+    return {
+        "signal_id": p.signal_id,
+        "direction": p.direction,
+        "status": status,
+        "entry_time": p.entry_time,
+        "exit_time": exit_time,
+        "entry_price": p.entry_price,
+        "exit_price": exit_price,
+        "volume_lots": p.lots,
+        "initial_sl": p.initial_sl,
+        "final_sl": p.sl,
+        "sl_updates": p.sl_updates,
+        "signal_atr": p.signal_atr,
+        "entry_spread_points": p.entry_spread_points,
+        "risk_budget": p.risk_budget,
+        "risk_with_costs": p.risk_with_costs,
+        "price_risk_amount": price_risk_amount,
+        "gross_pnl": p.gross if closed else None,
+        "costs": p.costs if closed else None,
+        "pnl": pnl if closed else None,
+        "r_multiple": pnl / price_risk_amount if closed and price_risk_amount > 0 else None,
+        "exit_reason": reason,
+    }
+
+
+# ------------------------------------------------------------------ metrics
+
+def compute_metrics(
+    *,
+    variant: str,
+    signals_count: int,
+    decisions: pd.DataFrame,
+    trades: pd.DataFrame,
+    equity: pd.DataFrame,
+    initial_capital: float,
+) -> dict[str, Any]:
+    closed = trades[trades["status"] == "closed"] if not trades.empty else trades
+    pnl = pd.to_numeric(closed["pnl"], errors="coerce").dropna() if len(closed) else pd.Series(dtype=float)
+    gross_profit = float(pnl[pnl > 0].sum())
+    gross_loss = float(-pnl[pnl < 0].sum())
+    r = pd.to_numeric(closed["r_multiple"], errors="coerce").dropna() if len(closed) else pd.Series(dtype=float)
+    skipped = (
+        decisions[decisions["decision"] == "skipped"] if not decisions.empty else decisions
+    )
+    skipped_by_reason = (
+        {str(k): int(v) for k, v in skipped["reason"].value_counts().items()} if len(skipped) else {}
+    )
+
+    def drawdown(col: str) -> dict[str, Any]:
+        eq = np.concatenate([[initial_capital], equity[col].to_numpy(float)])
+        times = [None, *equity["timestamp"].tolist()]
+        peak = np.maximum.accumulate(eq)
+        cash = eq - peak
+        pct = eq / peak - 1.0
+        i_cash, i_pct = int(np.argmin(cash)), int(np.argmin(pct))
+        return {
+            "max_drawdown_amount": float(cash[i_cash]),
+            "max_drawdown_amount_time": str(times[i_cash]) if i_cash else None,
+            "max_drawdown_pct": float(pct[i_pct]),
+            "max_drawdown_pct_time": str(times[i_pct]) if i_pct else None,
+        }
+
+    final_equity = float(equity["equity"].iloc[-1]) if len(equity) else float(initial_capital)
+    adverse = drawdown("equity_adverse")
+    marked = drawdown("equity")
+    return {
+        "variant": variant,
+        "plans_signals": int(signals_count),
+        "opened_trades": int(len(trades)),
+        "closed_trades": int(len(closed)),
+        "open_at_end": int((trades["status"] == "open_at_end").sum()) if len(trades) else 0,
+        "skipped_signals": int(len(skipped)),
+        "skipped_by_reason": skipped_by_reason,
+        "net_pnl_closed": float(pnl.sum()),
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "profit_factor": gross_profit / gross_loss if gross_loss > 0 else None,
+        "win_rate": float((pnl > 0).mean()) if len(pnl) else None,
+        "wins": int((pnl > 0).sum()),
+        "losses": int((pnl < 0).sum()),
+        "expectancy_r": float(r.mean()) if len(r) else None,
+        "total_costs": float(pd.to_numeric(closed["costs"], errors="coerce").sum()) if len(closed) else 0.0,
+        "exit_reasons": (
+            {str(k): int(v) for k, v in closed["exit_reason"].value_counts().items()} if len(closed) else {}
+        ),
+        "initial_equity": float(initial_capital),
+        "final_equity": final_equity,
+        "equity_change": final_equity - float(initial_capital),
+        "max_drawdown_amount": adverse["max_drawdown_amount"],
+        "max_drawdown_amount_time": adverse["max_drawdown_amount_time"],
+        "max_drawdown_pct": adverse["max_drawdown_pct"],
+        "max_drawdown_pct_time": adverse["max_drawdown_pct_time"],
+        "max_drawdown_pct_close_marked": marked["max_drawdown_pct"],
+        "drawdown_basis": "equity_adverse: intrabar adverse mark (long Low, short High+spread) vs running peak incl. initial capital",
+    }
+
+
+__all__ = [
+    "STRATEGY_NAME",
+    "TrendFollowingBreakoutConfig",
+    "VARIANT_OPPOSITE_D1",
+    "VARIANT_TRAILING_ONLY",
+    "bar_close_times",
+    "compute_metrics",
+    "d1_regime_table",
+    "generate_signals",
+    "h4_breakout_table",
+    "map_signal_to_m1",
+    "regime_at",
+    "seeded_ema",
+    "simulate_trend_following",
+    "size_position",
+    "trail_stop",
+    "wilder_atr",
+]

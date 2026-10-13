@@ -417,9 +417,17 @@ def attach_fundamental_context(
             fundamental_score = 50.0
             score_is_available = False
 
-        context_window = causal_news[
-            causal_news["published_at"] >= signal_time - pd.Timedelta(hours=lookback_hours)
-        ].sort_values("published_at", ascending=False) if not causal_news.empty else causal_news
+        context_frames: list[pd.DataFrame] = []
+        lookback_start = signal_time - pd.Timedelta(hours=lookback_hours)
+        if not causal_news.empty:
+            context_frames.append(causal_news[causal_news["published_at"] >= lookback_start].copy())
+        if not causal_daily.empty:
+            context_frames.append(causal_daily[causal_daily["published_at"] >= lookback_start].copy())
+        context_window = (
+            pd.concat(context_frames, ignore_index=True, sort=False).sort_values("published_at", ascending=False)
+            if context_frames and any(not frame.empty for frame in context_frames)
+            else pd.DataFrame()
+        )
         topic_set: set[str] = set()
         topic_values = context_window["topics"] if not context_window.empty and "topics" in context_window.columns else []
         for value in topic_values:

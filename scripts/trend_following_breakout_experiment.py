@@ -1,7 +1,8 @@
-"""Annual experiment for TrendFollowingBreakoutStrategy (two independent variants).
+"""Annual experiment for TrendFollowingBreakoutStrategy with soft fundamentals.
 
-Runs only the new strategy on its own M1 execution loop. It does not touch the
-PA/Trendline/DP annual replay, the Phase 7C collector or any existing results.
+Runs the baseline technical strategy on its own M1 execution loop. It does not
+run the optional opposite-D1 exit variant and does not touch the PA/Trendline/DP
+annual replay, the Phase 7C collector or any existing results.
 """
 from __future__ import annotations
 
@@ -26,7 +27,6 @@ sys.path.insert(0, str(ROOT / "src"))
 from trading_system.backtesting.portfolio import standard_account_spread_points  # noqa: E402
 from trading_system.strategy_v33.trend_following_breakout import (  # noqa: E402
     STRATEGY_NAME,
-    VARIANT_OPPOSITE_D1,
     VARIANT_TRAILING_ONLY,
     TrendFollowingBreakoutConfig,
     attach_fundamental_context,
@@ -38,7 +38,8 @@ from trading_system.strategy_v33.trend_following_breakout import (  # noqa: E402
     simulate_trend_following,
 )
 
-VARIANTS = (VARIANT_TRAILING_ONLY, VARIANT_OPPOSITE_D1)
+# Pure baseline run: D1 is the entry-regime filter; exits are initial SL + trailing SL only.
+VARIANTS = (VARIANT_TRAILING_ONLY,)
 PROTECTED = (
     "src/trading_system/backtesting/portfolio.py",
     "src/trading_system/strategy_v33/orchestrator.py",
@@ -107,7 +108,7 @@ def monthly_rows(variant: str, trades: pd.DataFrame, equity: pd.DataFrame, start
 
 README = """# TrendFollowingBreakoutStrategy — soft fundamentals / unrestricted annual experiment
 
-Period: {start} <= t < {end} (UTC), XAUUSD, initial balance $10,000. Two separate strategy variants run over the same data.
+Period: {start} <= t < {end} (UTC), XAUUSD, initial balance $10,000. Only the baseline trailing-stop strategy is run.
 The output is an exploratory historical simulation, not proof of future profitability.
 
 ## Technical strategy (signal generation is unchanged)
@@ -136,9 +137,8 @@ At each completed-H4 signal timestamp, the runner computes a causal snapshot fro
 
 None of those fundamental fields blocks, delays, creates or reverses a technical signal. The score/alignment is telemetry for post-run analysis; there is no fundamental hard filter or score threshold in the entry logic. Snapshots are timestamped at signal time to avoid lookahead. If no news has become available yet, the snapshot is marked unavailable, the score uses a neutral 50 baseline, and this does not veto a signal. An optional daily GDELT/geopolitical context parquet is loaded if found or supplied with `--daily-context`.
 
-## Variants
-- `trailing_stop_only`: initial stop and trailing stop are the exit logic.
-- `exit_on_opposite_d1_regime`: same logic, plus exit at the first M1 open after the completed D1 regime is strictly opposite to the open position. Neutral does not trigger this exit.
+## Exit logic
+Only the baseline `trailing_stop_only` variant is run: initial stop and trailing stop manage exits. The optional opposite-D1 exit variant is deliberately excluded from this experiment, so no extra regime-flip exit rule is layered onto the strategy.
 
 ## Execution / data cautions
 - M1 approximation rather than tick replay; bar timestamp is the open, and data is usable from the calculated close timestamp.

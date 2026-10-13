@@ -401,7 +401,21 @@ def attach_fundamental_context(
             lookback_hours=lookback_hours,
             daily_context=causal_daily,
         )
-        if snap.available:
+        context_frames: list[pd.DataFrame] = []
+        lookback_start = signal_time - pd.Timedelta(hours=lookback_hours)
+        if not causal_news.empty:
+            context_frames.append(causal_news[causal_news["published_at"] >= lookback_start].copy())
+        if not causal_daily.empty:
+            context_frames.append(causal_daily[causal_daily["published_at"] >= lookback_start].copy())
+        context_window = (
+            pd.concat(context_frames, ignore_index=True, sort=False).sort_values("published_at", ascending=False)
+            if context_frames and any(not frame.empty for frame in context_frames)
+            else pd.DataFrame()
+        )
+        # The existing snapshot flag means any past event was known. For this run,
+        # current fundamental evidence must also exist inside the lookback.
+        context_is_available = bool(snap.available and not context_window.empty)
+        if context_is_available:
             score_frame = pd.DataFrame([{
                 "timestamp": signal_time,
                 "direction_bias": direction_bias,
@@ -417,17 +431,6 @@ def attach_fundamental_context(
             fundamental_score = 50.0
             score_is_available = False
 
-        context_frames: list[pd.DataFrame] = []
-        lookback_start = signal_time - pd.Timedelta(hours=lookback_hours)
-        if not causal_news.empty:
-            context_frames.append(causal_news[causal_news["published_at"] >= lookback_start].copy())
-        if not causal_daily.empty:
-            context_frames.append(causal_daily[causal_daily["published_at"] >= lookback_start].copy())
-        context_window = (
-            pd.concat(context_frames, ignore_index=True, sort=False).sort_values("published_at", ascending=False)
-            if context_frames and any(not frame.empty for frame in context_frames)
-            else pd.DataFrame()
-        )
         topic_set: set[str] = set()
         topic_values = context_window["topics"] if not context_window.empty and "topics" in context_window.columns else []
         for value in topic_values:
@@ -467,13 +470,13 @@ def attach_fundamental_context(
 
         rows.append({
             "fundamental_timestamp": snap.timestamp,
-            "fundamental_available": bool(snap.available),
+            "fundamental_available": context_is_available,
             "fundamental_event_count_lookback": int(len(context_window)),
             "fundamental_topics": ";".join(sorted(topic_set)),
             "fundamental_recent_news": " || ".join(recent_news),
             "fundamental_score": fundamental_score,
             "fundamental_score_available": score_is_available,
-            "fundamental_alignment": directional_alignment(snap, direction),
+            "fundamental_alignment": directional_alignment(snap, direction) if context_is_available else "neutral",
             "fundamental_gold_bias": snap.gold_bias,
             "fundamental_usd_bias": snap.usd_bias,
             "fundamental_geopolitical_risk": snap.geopolitical_risk,

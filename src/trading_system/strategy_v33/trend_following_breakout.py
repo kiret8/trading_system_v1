@@ -43,10 +43,10 @@ _FAR_FUTURE = pd.Timestamp("2100-01-01T00:00:00Z")
 class TrendFollowingBreakoutConfig:
     initial_capital: float = 10_000.0
     risk_fraction: float = 0.01
-    # Aggregate planned risk of all open positions, measured conservatively at each new entry.
-    # A position keeps its original risk reservation even after the trailing SL tightens.
-    max_total_open_risk: float = 0.04
-    max_open_positions: int = 1
+    # Set to None to disable the corresponding portfolio-level limit.
+    max_total_open_risk: float | None = 0.04
+    max_open_positions: int | None = 1
+    entry_locks_enabled: bool = True
     point: float = 0.01
     contract_size: float = 100.0
     volume_step: float = 0.01
@@ -72,10 +72,10 @@ class TrendFollowingBreakoutConfig:
             raise ValueError("risk_fraction must be > 0 and <= 1%; no fallback risk is allowed")
         if self.initial_capital <= 0:
             raise ValueError("initial_capital must be positive")
-        if self.max_open_positions < 1:
-            raise ValueError("max_open_positions must be at least 1")
-        if self.max_total_open_risk < self.risk_fraction:
-            raise ValueError("max_total_open_risk must be >= risk_fraction")
+        if self.max_open_positions is not None and self.max_open_positions < 1:
+            raise ValueError("max_open_positions must be None or at least 1")
+        if self.max_total_open_risk is not None and self.max_total_open_risk < self.risk_fraction:
+            raise ValueError("max_total_open_risk must be None or >= risk_fraction")
         if self.entry_slippage_price < 0:
             raise ValueError("entry_slippage_price must be non-negative")
 
@@ -84,7 +84,8 @@ class TrendFollowingBreakoutConfig:
         return PortfolioBacktestConfig(
             initial_capital=self.initial_capital,
             risk_fraction=self.risk_fraction,
-            max_total_open_risk=self.max_total_open_risk,
+            # This engine config is used only for commission schedules in this strategy.
+            max_total_open_risk=(self.max_total_open_risk if self.max_total_open_risk is not None else 1.0),
             point=self.point,
             contract_size=self.contract_size,
             volume_step=self.volume_step,
@@ -456,15 +457,6 @@ def simulate_trend_following(
     def open_exit_price(p: _Pos, i: int) -> float:
         return o[i] if p.direction == "long" else o[i] + sp[i]
 
-    def equity_at_open(i: int) -> float:
-        # Use only the current M1 open for unrealised P/L; do not size from this bar's future close.
-        equity_value = balance
-        for p in positions:
-            mark = o[i] if p.direction == "long" else o[i] + sp[i]
-            sign = 1.0 if p.direction == "long" else -1.0
-            equity_value += (mark - p.entry_price) * sign * cfg.contract_size * p.lots
-        return equity_value
-
     def open_risk_amount() -> float:
         # Conservative reservation: count each trade's original stop risk even after trailing tightens.
         return float(sum(p.risk_with_costs for p in positions))
@@ -511,11 +503,11 @@ def simulate_trend_following(
         for row in entries_at.get(i, []):
             rec = _decision(row, "skipped", "", entry_idx=i, bar_time=ts_index[i])
             reason = None
-            if len(positions) >= cfg.max_open_positions:
+            if cfg.max_open_positions is not None and len(positions) >= cfg.max_open_positions:
                 reason = "position_already_open" if cfg.max_open_positions == 1 else "max_open_positions_reached"
-            elif rollover[i]:
+            elif cfg.entry_locks_enabled and rollover[i]:
                 reason = "rollover_lock"
-            else:
+            elif cfg.entry_locks_enabled:
                 allowed, why = setup_reading_allowed(
                     ts_index[i], news, pre_news_minutes=cfg.pre_news_minutes,
                     post_news_minutes=cfg.post_news_minutes,
@@ -531,14 +523,17 @@ def simulate_trend_following(
                 long = row["direction"] == "long"
                 entry = o[i] + sp[i] + cfg.entry_slippage_price if long else o[i] - cfg.entry_slippage_price
                 stop = entry - cfg.initial_stop_atr * atr if long else entry + cfg.initial_stop_atr * atr
-                equity_before = equity_at_open(i)
-                rec.update(entry_price=entry, initial_sl=stop, equity_before=equity_before)
+                # Position risk is 1% of the realized balance at the moment of entry,
+                # not a fixed lot and not floating-equity sizing.
+                balance_before_entry = float(balance)
+                rec.update(entry_price=entry, initial_sl=stop, equity_before=balance_before_entry,
+                           balance_before_entry=balance_before_entry)
 
-                if not math.isfinite(equity_before) or equity_before <= 0:
-                    reason = "non_positive_equity"
+                if not math.isfinite(balance_before_entry) or balance_before_entry <= 0:
+                    reason = "non_positive_balance"
                 else:
                     sized = size_position(
-                        equity=equity_before, entry=entry, stop=stop,
+                        equity=balance_before_entry, entry=entry, stop=stop,
                         commission_rate=_sizing_commission_rate(ts_index[i], cfg), cfg=cfg,
                     )
                     rec.update(
@@ -547,9 +542,9 @@ def simulate_trend_following(
                     )
                     if sized["volume"] <= 0:
                         reason = "min_lot_exceeds_1pct_risk_budget"
-                    else:
+                    elif cfg.max_total_open_risk is not None:
                         candidate_total_risk = open_risk_amount() + float(sized["risk_with_costs"])
-                        risk_cap_amount = equity_before * cfg.max_total_open_risk
+                        risk_cap_amount = balance_before_entry * cfg.max_total_open_risk
                         if candidate_total_risk > risk_cap_amount + 1e-9:
                             reason = "max_total_open_risk"
                             portfolio_risk_cap_rejections += 1
@@ -624,6 +619,10 @@ def simulate_trend_following(
         "rollover_stop_suspensions": 0,
         "news_force_closes": 0,
         "weekend_force_closes": 0,
+        "entry_locks_enabled": bool(cfg.entry_locks_enabled),
+        "max_open_positions_limit": cfg.max_open_positions,
+        "max_total_open_risk_limit": cfg.max_total_open_risk,
+        "risk_fraction_per_position": float(cfg.risk_fraction),
         "bars_simulated": n,
         "max_open_positions_observed": int(max_open_positions_observed),
         "max_open_risk_amount_observed": float(max_open_risk_amount_observed),

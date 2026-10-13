@@ -421,7 +421,8 @@ def attach_fundamental_context(
             causal_news["published_at"] >= signal_time - pd.Timedelta(hours=lookback_hours)
         ].sort_values("published_at", ascending=False) if not causal_news.empty else causal_news
         topic_set: set[str] = set()
-        for value in context_window["topics"] if not context_window.empty and "topics" in context_window.columns else []:
+        topic_values = context_window["topics"] if not context_window.empty and "topics" in context_window.columns else []
+        for value in topic_values:
             if isinstance(value, (list, tuple, set)):
                 topic_set.update(str(item).strip() for item in value if str(item).strip())
                 continue

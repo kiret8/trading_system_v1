@@ -289,14 +289,14 @@ def test_short_trailing_stop_fills_on_ask() -> None:
 
 # --------------------------------------------------------------- rollover
 
-def test_rollover_restores_latest_trailing_stop_not_original() -> None:
+def test_stop_remains_active_and_can_close_position_during_rollover() -> None:
     times = pd.to_datetime(
         [
             "2026-01-06T21:40Z",  # 22:40 Skopje: entry allowed
-            "2026-01-06T21:41Z",
-            "2026-01-06T21:45Z",  # 22:45 Skopje: rollover, stop suspended
+            "2026-01-06T21:41Z",  # trail tightens from 1990 to 2004
+            "2026-01-06T21:45Z",  # 22:45 Skopje: rollover begins, stop stays active
             "2026-01-06T22:00Z",
-            "2026-01-06T23:15Z",  # 00:15 Skopje: stop restored
+            "2026-01-06T23:15Z",  # 00:15 Skopje
         ]
     )
     m1 = _m1(
@@ -310,14 +310,14 @@ def test_rollover_restores_latest_trailing_stop_not_original() -> None:
         _signal(signal_time), m1, atr=((signal_time - pd.Timedelta(hours=1), 2.0),)
     )
 
-    restored = result["rollover_stop_restorations"]
-    assert len(restored) == 1
-    assert restored[0]["restored_sl"] == pytest.approx(2004.0)
-    assert restored[0]["initial_sl"] == pytest.approx(1990.0)
     row = trades.iloc[0]
-    assert row["exit_reason"] == "stop"  # would survive if the original 1990 stop were restored
-    assert pd.Timestamp(row["exit_time"]) == times[4]
-    assert row["exit_price"] == pytest.approx(2001.0)  # gap below the restored stop fills at the open
+    assert row["status"] == "closed"
+    assert row["exit_reason"] == "stop"
+    assert pd.Timestamp(row["exit_time"]) == times[2]
+    # The bar opens below the tightened 2004 stop, so the gap-aware fill is the open.
+    assert row["final_sl"] == pytest.approx(2004.0)
+    assert row["exit_price"] == pytest.approx(2000.0)
+    assert result["rollover_stop_suspensions"] == 0
 
 
 # ----------------------------------------------------------------- sizing
@@ -370,21 +370,29 @@ def test_second_signal_is_skipped_while_a_position_is_open() -> None:
     assert decisions.set_index("signal_id").loc["s2", "reason"] == "position_already_open"
 
 
-def test_high_impact_news_blocks_entry_and_forces_close_at_t_minus_3() -> None:
+def test_high_impact_news_blocks_new_entries_but_does_not_force_close_existing() -> None:
     event = T0 + pd.Timedelta(minutes=30)
     news = pd.DataFrame(
         [{"published_at": event, "event_at": event, "impact": "high", "currency": "USD",
           "scheduled": True, "importance_stars": 3}]
     )
-    m1 = _m1(_minutes(40), [2000.0] * 40)
-    _, trades, decisions, _ = _run(_signal(T0), m1, news=news)
-    assert trades.iloc[0]["exit_reason"] == "high_impact_news_force_close_scheduled"
-    assert pd.Timestamp(trades.iloc[0]["exit_time"]) == event - pd.Timedelta(minutes=3)
+    m1 = _m1(_minutes(60), [2000.0] * 60)
 
-    locked = _signal(event - pd.Timedelta(minutes=10))
-    _, trades, decisions, _ = _run(locked, _m1(_minutes(40), [2000.0] * 40), news=news)
-    assert trades.empty
-    assert decisions.iloc[0]["reason"] == "high_impact_news_window"
+    # An existing position remains open through the event because news is entry-lock-only.
+    _, trades, _, _ = _run(_signal(T0), m1, news=news)
+    assert len(trades) == 1
+    assert trades.iloc[0]["status"] == "open_at_end"
+    assert trades.iloc[0]["exit_reason"] == "end_of_data"
+
+    # New entries remain blocked in both the 15-minute pre-event and post-event windows.
+    for locked_time in (
+        event - pd.Timedelta(minutes=10),
+        event + pd.Timedelta(minutes=10),
+    ):
+        locked = _signal(locked_time)
+        _, locked_trades, decisions, _ = _run(locked, m1, news=news)
+        assert locked_trades.empty
+        assert decisions.iloc[0]["reason"] == "high_impact_news_window"
 
 
 def test_opposite_d1_regime_exit_variant_vs_trailing_only() -> None:

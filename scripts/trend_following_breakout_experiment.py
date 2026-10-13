@@ -307,7 +307,6 @@ def main() -> int:
         (out / "README.md").write_text(
             README.format(
                 start=start.isoformat(), end=end.isoformat(), slip=base_cfg.entry_slippage_price,
-                max_positions=base_cfg.max_open_positions,
             ),
             encoding="utf-8",
         )

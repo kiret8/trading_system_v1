@@ -14,6 +14,7 @@ Execution is an M1 approximation, not a tick-by-tick simulation.
 """
 from __future__ import annotations
 
+import ast
 import math
 from dataclasses import dataclass, replace
 from typing import Any
@@ -342,6 +343,9 @@ def size_position(
 FUNDAMENTAL_CONTEXT_COLUMNS = (
     "fundamental_timestamp",
     "fundamental_available",
+    "fundamental_event_count_lookback",
+    "fundamental_topics",
+    "fundamental_recent_news",
     "fundamental_score",
     "fundamental_score_available",
     "fundamental_alignment",
@@ -414,9 +418,51 @@ def attach_fundamental_context(
             fundamental_score = 50.0
             score_is_available = False
 
+        context_window = causal_news[
+            causal_news["published_at"] >= signal_time - pd.Timedelta(hours=lookback_hours)
+        ].sort_values("published_at", ascending=False) if not causal_news.empty else causal_news
+        topic_set: set[str] = set()
+        for value in context_window["topics"] if not context_window.empty and "topics" in context_window.columns else []:
+            if isinstance(value, (list, tuple, set)):
+                topic_set.update(str(item).strip() for item in value if str(item).strip())
+                continue
+            raw = str(value).strip()
+            parsed: Any = raw
+            if raw.startswith(("[", "(")):
+                try:
+                    parsed = ast.literal_eval(raw)
+                except (ValueError, SyntaxError):
+                    parsed = raw
+            if isinstance(parsed, (list, tuple, set)):
+                topic_set.update(str(item).strip() for item in parsed if str(item).strip())
+            elif raw:
+                topic_set.update(part.strip() for part in raw.split(";") if part.strip())
+        recent_news: list[str] = []
+        if not context_window.empty:
+            for event in context_window.head(5).itertuples(index=False):
+                published = getattr(event, "published_at", pd.NaT)
+                title = getattr(event, "title", "")
+                summary = getattr(event, "summary", "")
+                source = getattr(event, "source", "")
+                title_text = "" if pd.isna(title) else str(title).strip()
+                summary_text = "" if pd.isna(summary) else str(summary).strip()
+                source_text = "" if pd.isna(source) else str(source).strip()
+                if not title_text and not summary_text:
+                    continue
+                stamp = pd.Timestamp(published).isoformat() if pd.notna(published) else ""
+                detail = title_text
+                if summary_text and summary_text != title_text:
+                    detail = f"{detail} — {summary_text}" if detail else summary_text
+                if source_text:
+                    detail = f"[{source_text}] {detail}"
+                recent_news.append(f"{stamp}: {detail}" if stamp else detail)
+
         rows.append({
             "fundamental_timestamp": snap.timestamp,
             "fundamental_available": bool(snap.available),
+            "fundamental_event_count_lookback": int(len(context_window)),
+            "fundamental_topics": ";".join(sorted(topic_set)),
+            "fundamental_recent_news": " || ".join(recent_news),
             "fundamental_score": fundamental_score,
             "fundamental_score_available": score_is_available,
             "fundamental_alignment": directional_alignment(snap, direction),

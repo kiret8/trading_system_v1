@@ -455,6 +455,7 @@ class _Pos:
     entry_spread_points: float
     signal_atr: float
     entry_commission: float
+    fundamental_context: dict[str, Any]
     sl_updates: int = 0
     gross: float = 0.0
     costs: float = 0.0
@@ -665,7 +666,9 @@ def simulate_trend_following(
                 sl=rec["initial_sl"], extreme=hi[i] if row["direction"] == "long" else lo[i],
                 lots=lots, risk_budget=rec["risk_budget"], risk_with_costs=rec["risk_with_costs"],
                 entry_spread_points=sp[i] / cfg.point, signal_atr=atr,
-                entry_commission=entry_commission, costs=entry_commission,
+                entry_commission=entry_commission,
+                fundamental_context={key: row.get(key) for key in FUNDAMENTAL_CONTEXT_COLUMNS},
+                costs=entry_commission,
             )
             positions.append(pos)
             rec.update(decision="opened", reason="")
@@ -676,7 +679,7 @@ def simulate_trend_following(
             risk_now = open_risk_amount()
             max_open_risk_amount_observed = max(max_open_risk_amount_observed, risk_now)
             max_open_risk_fraction_at_entry_check = max(
-                max_open_risk_fraction_at_entry_check, risk_now / equity_before
+                max_open_risk_fraction_at_entry_check, risk_now / balance_before_entry
             )
 
             fill = stop_hit(pos, i, entry_bar=True)
@@ -739,6 +742,7 @@ def _decision(row: dict[str, Any], decision: str, reason: str, *, entry_idx: int
     return {
         "signal_id": row["signal_id"],
         "direction": row["direction"],
+        **{key: row.get(key) for key in FUNDAMENTAL_CONTEXT_COLUMNS},
         "signal_time": pd.Timestamp(row["signal_time"]),
         "entry_bar_time": bar_time,
         "entry_delay_minutes": delay,
@@ -782,6 +786,7 @@ def _trade_row(p: _Pos, cfg: TrendFollowingBreakoutConfig, exit_time: Any, exit_
         "pnl": pnl if closed else None,
         "r_multiple": pnl / price_risk_amount if closed and price_risk_amount > 0 else None,
         "exit_reason": reason,
+        **p.fundamental_context,
     }
 
 

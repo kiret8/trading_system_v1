@@ -179,8 +179,10 @@ def main() -> int:
         if fundamental_dir.is_dir():
             candidates = sorted({
                 *fundamental_dir.glob("*daily*context*.parquet"),
-                *fundamental_dir.glob("*gdelt*.parquet"),
-                *fundamental_dir.glob("*geopolitic*.parquet"),
+                *fundamental_dir.glob("*gdelt*daily*.parquet"),
+                *fundamental_dir.glob("*daily*gdelt*.parquet"),
+                *fundamental_dir.glob("*geopolitic*daily*.parquet"),
+                *fundamental_dir.glob("*daily*geopolitic*.parquet"),
             })
             candidates = [p for p in candidates if p.name != Path(INPUTS["news"]).name]
             if candidates:

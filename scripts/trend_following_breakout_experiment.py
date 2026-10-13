@@ -29,6 +29,7 @@ from trading_system.strategy_v33.trend_following_breakout import (  # noqa: E402
     VARIANT_OPPOSITE_D1,
     VARIANT_TRAILING_ONLY,
     TrendFollowingBreakoutConfig,
+    attach_fundamental_context,
     compute_metrics,
     d1_regime_table,
     generate_signals,
@@ -104,62 +105,46 @@ def monthly_rows(variant: str, trades: pd.DataFrame, equity: pd.DataFrame, start
     return rows
 
 
-README = """# TrendFollowingBreakoutStrategy - annual experiment
+README = """# TrendFollowingBreakoutStrategy — soft fundamentals / unrestricted annual experiment
 
-Period: {start} <= t < {end} (UTC), XAUUSD, initial capital $10,000. Two independent runs over identical data:
-`trailing_stop_only` and `exit_on_opposite_d1_regime`. Results are never mixed; see `variant_comparison.csv`.
-This run is a single-instrument, single-path historical simulation: not validation, not proof of edge.
+Period: {start} <= t < {end} (UTC), XAUUSD, initial balance $10,000. Two separate strategy variants run over the same data.
+The output is an exploratory historical simulation, not proof of future profitability.
 
-## Rules implemented
-- D1 regime: last COMPLETED D1 close above/below EMA200 (SMA-seeded) and EMA200 above/below its value 20 D1 bars earlier.
-  Otherwise neutral = no entry.
-- H4 signal: completed H4 close above the highest high / below the lowest low of the PREVIOUS 20 completed H4 bars
-  (the signal bar is excluded). Long only in bullish, short only in bearish regime.
-- ATR(20) on H4, Wilder smoothing, seeded with the mean of the first 20 true ranges.
-- Entry: first M1 bar opening at/after the H4 close. Long fills at Ask (= Bid + spread) + slippage; short at Bid - slippage.
-- Initial SL = 2 x signal-bar ATR(20) from the real execution entry. No fixed TP.
-- Trailing: long `max(prev_SL, highest_high_since_entry - 3 x latest_completed_H4_ATR)`, short mirrored. It only
-  ratchets; it never widens the initial risk. A stop tightened by an M1 bar is active from the NEXT M1 bar.
-  Highs/lows are Bid-series M1 values (including the entry bar).
-- Rollover (Europe/Skopje 22:45-00:15): the SL and trailing stop remain continuously active. Rollover only blocks new entries.
-- Same-candle double touch: STOP FIRST. Gap through the stop fills at the M1 open.
-- Risk per position: at most 1% of current equity, including stop-distance risk and estimated entry/stop commissions;
-  spread/slippage is reflected in the execution entry. Commission sizing uses the higher schedule rate. If the minimum
-  lot exceeds the 1% budget the signal is skipped. There is NO 1.5%/2% fallback.
-- Portfolio exposure: up to {max_positions} simultaneous positions, with a 4% aggregate open-risk cap. At each entry,
-  the sum of reserved initial risks (including estimated commissions, even after a trailing stop tightens) plus the
-  candidate risk must not exceed 4% of current marked equity. If the cap would be exceeded, the entry is skipped.
-  Existing positions are not forcibly closed if equity later declines; the cap blocks further entries until capacity
-  is available. No margin model is included.
-- Entry locks (existing rules): daily rollover, outside the Skopje session/weekend, scheduled USD high-impact news
-  T-15..T+15. A signal whose entry M1 falls inside a lock is skipped (not deferred), including H4 closes at the
-  daily boundary. Existing positions are NOT force-closed for news or weekends; the normal SL/trailing SL remains
-  active and can close a position at the first available M1 bar (including a gap after the weekend). In the
-  trailing_stop_only variant, positions may stay open across Friday/weekend and news; in the
-  exit_on_opposite_d1_regime variant, the opposing completed D1-regime rule remains an ordinary strategy exit.
-  Commission schedule (5e-6 before 2025-09-29, 7e-6 after, on notional, at entry and exit) is kept.
-- Spread: `standard_account_spread_points` (12/13/14 points); the source parquet is not modified.
-- Entry slippage: ${slip} adverse price units, entry only (as in the existing engine configuration used by recent experiments).
+## Technical strategy (signal generation is unchanged)
+- Use the last completed D1 bar: close above/below EMA200, with EMA200 rising/falling versus 20 D1 bars earlier. Otherwise neutral = no technical signal.
+- Use a completed H4 breakout beyond the previous 20 completed H4 bars (signal bar excluded), aligned with the D1 regime.
+- ATR(20) is Wilder-smoothed on H4. Initial SL is 2 x signal ATR from the actual simulated entry; there is no fixed TP.
+- A trailing stop at 3 x the latest completed H4 ATR ratchets only in the profitable direction. A stop tightened by an M1 bar becomes active from the next M1 bar.
+- Entry is the first available M1 open at/after the H4 signal close. Spread and {slip} adverse price-unit entry slippage are simulated.
+- Stop gaps fill at the M1 open; the simulation cannot reconstruct the intraminute path of prices.
 
-## Variant 2 (`exit_on_opposite_d1_regime`)
-Besides the trailing stop, the position is closed at the first M1 open at/after the close of a D1 bar whose regime is
-strictly opposite (long vs bearish, short vs bullish). A neutral regime does NOT close the position.
-That first M1 may fall inside the rollover window; it is still used as the first available open.
+## Risk / portfolio rules for this experiment
+- Planned risk per position is 1% of the realized account balance immediately before entry, not floating equity and not a fixed lot.
+- Volume is calculated from entry-to-initial-stop distance, contract size and estimated entry/stop commissions. Commission sizing uses the higher scheduled rate.
+- If the minimum volume step would risk more than 1% of that balance, the signal is skipped. There is no larger-risk fallback.
+- No maximum open-position count, no aggregate portfolio-risk cap, and no margin cap/model.
+- No session, weekend, rollover or scheduled-news entry locks. There are no forced exits for news/weekends and no rollover stop suspension. The ordinary stop/trailing-stop stays active.
+- Gaps, spread, commissions and slippage can make actual losses exceed planned risk; 1% is a sizing budget, not a guaranteed maximum loss.
 
-## Timestamp convention
-D1/H4/M1 `timestamp` is the bar OPEN time (verified against M1 aggregation). A bar is usable from
-`close_time = min(open + period, next_open)`. The existing replay stamps plans with the M5 bar open time
-and the bar close price; this strategy deliberately does not copy that.
+## Fundamentals: soft context, never an entry gate
+At each completed-H4 signal timestamp, the runner computes a causal snapshot from only news/context published and available by that time, using the existing `snapshot_at` and macro-state pipeline. It logs:
+- a 0–100 fundamental family score and whether it was actually available;
+- gold/USD directional bias and supportive / conflicting / neutral alignment against the technical direction;
+- geopolitical risk, inflation pressure, monetary-policy bias, energy pressure, macro confidence/conflict, gold score and high-impact-event count;
+- whether the existing scheduled-news window evaluator would have been active, for descriptive analysis only.
 
-## Limitations
-- M1 approximation, not tick-by-tick; the intrabar order of high/low is unknown (STOP FIRST is conservative).
-- Gaps and slippage (including gaps after a weekend) can make realised loss exceed the 1% planned risk. SL remains active through rollover. No forced news/weekend exits are simulated; an M1 simulation cannot model broker-side latency or exact intraminute price paths.
-- Equity drawdown uses an intrabar adverse mark (long Low, short High + spread) against the running peak including the
-  initial capital; `max_drawdown_pct` is the true minimum of equity/peak - 1, `final_equity` is close-marked.
-- `equity_curve.csv` keeps only rows where balance/equity/open-position state changed.
-- R multiples use net P/L over the initial price risk (|entry - initial SL| x lots x contract size).
-- Positions still open at the end of the period are reported as `open_at_end` and excluded from closed-trade stats.
-- No lot maximum or margin model; EMA200/ATR warm up on history before the period start.
+None of those fundamental fields blocks, delays, creates or reverses a technical signal. The score/alignment is telemetry for post-run analysis; there is no fundamental hard filter or score threshold in the entry logic. Snapshots are timestamped at signal time to avoid lookahead. If no news has become available yet, the snapshot is marked unavailable, the score uses a neutral 50 baseline, and this does not veto a signal. An optional daily GDELT/geopolitical context parquet is loaded if found or supplied with `--daily-context`.
+
+## Variants
+- `trailing_stop_only`: initial stop and trailing stop are the exit logic.
+- `exit_on_opposite_d1_regime`: same logic, plus exit at the first M1 open after the completed D1 regime is strictly opposite to the open position. Neutral does not trigger this exit.
+
+## Execution / data cautions
+- M1 approximation rather than tick replay; bar timestamp is the open, and data is usable from the calculated close timestamp.
+- The spread series is deterministically generated as 12/13/14 points; source parquet is not modified.
+- D1/H4 history before the test start warms up the indicators.
+- Positions open at the end are marked `open_at_end` and excluded from closed-trade metrics.
+- No intrabar ordering, latency, liquidity, margin-call, financing or broker execution model is present. Inspect drawdown and gaps as carefully as P/L.
 """
 
 
@@ -167,11 +152,13 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default=str(ROOT / "data"),
                     help="Directory holding processed/... inputs (the worktree itself has no data folder).")
-    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_no_forced_exits_4pos_4pct_risk_20250910_20260910"))
-    ap.add_argument("--max-open-positions", type=int, default=4,
-                    help="Maximum simultaneous positions (default: 4).")
-    ap.add_argument("--max-total-open-risk", type=float, default=0.04,
-                    help="Maximum reserved open risk as a fraction of current equity (default: 0.04).")
+    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_soft_fundamentals_unrestricted_1pct_balance_20250910_20260910"))
+    ap.add_argument("--daily-context", default=None,
+                    help="Optional causal daily geopolitical/GDELT context parquet. Auto-discovered under data/processed/fundamental if omitted.")
+    ap.add_argument("--fundamental-lookback-hours", type=int, default=72,
+                    help="Causal news context lookback for each signal (default: 72 hours).")
+    ap.add_argument("--risk-fraction", type=float, default=0.01,
+                    help="Planned risk fraction of realized balance at entry (default: 0.01).")
     ap.add_argument("--start", default="2025-09-10T00:00:00Z")
     ap.add_argument("--end", default="2026-09-10T00:00:00Z")
     args = ap.parse_args()
@@ -181,8 +168,25 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     data_root = Path(args.data_root).resolve()
     paths = {k: data_root / Path(v).relative_to("data") for k, v in INPUTS.items()}
+    daily_context_path: Path | None = None
+    if args.daily_context:
+        daily_context_path = Path(args.daily_context).resolve()
+        if not daily_context_path.is_file():
+            raise FileNotFoundError(f"daily_context: {daily_context_path}")
+    else:
+        fundamental_dir = data_root / "processed" / "fundamental"
+        if fundamental_dir.is_dir():
+            candidates = sorted({
+                *fundamental_dir.glob("*daily*context*.parquet"),
+                *fundamental_dir.glob("*gdelt*.parquet"),
+                *fundamental_dir.glob("*geopolitic*.parquet"),
+            })
+            candidates = [p for p in candidates if p.name != Path(INPUTS["news"]).name]
+            if candidates:
+                daily_context_path = candidates[0]
     manifest: dict[str, Any] = {
         "strategy": STRATEGY_NAME,
+        "experiment_design": "soft_fundamentals_unrestricted_entries_balance_based_1pct_risk",
         "status": "failed",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "period": {"start": start.isoformat(), "end_exclusive": end.isoformat()},
@@ -198,11 +202,16 @@ def main() -> int:
             if not p.is_file():
                 raise FileNotFoundError(f"{name}: {p}")
         manifest["inputs"] = {k: {"path": str(p), "sha256": sha256_file(p)} for k, p in paths.items()}
+        if daily_context_path is not None:
+            manifest["inputs"]["daily_context"] = {
+                "path": str(daily_context_path), "sha256": sha256_file(daily_context_path)
+            }
 
         d1 = pd.read_parquet(paths["d1"])
         h4 = pd.read_parquet(paths["h4"])
         m1 = pd.read_parquet(paths["m1"])
         news = pd.read_parquet(paths["news"])
+        daily_context = pd.read_parquet(daily_context_path) if daily_context_path is not None else None
         for frame in (d1, h4, m1):
             frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
         d1, h4 = d1[d1["timestamp"] < end], h4[h4["timestamp"] < end]
@@ -210,21 +219,40 @@ def main() -> int:
         if m1.empty:
             raise ValueError("no M1 data in period")
         m1["spread"] = standard_account_spread_points(m1["timestamp"])  # source parquet is untouched
-        manifest["row_counts"] = {"d1": len(d1), "h4": len(h4), "m1_in_period": len(m1), "news": len(news)}
+        manifest["row_counts"] = {
+            "d1": len(d1), "h4": len(h4), "m1_in_period": len(m1), "news": len(news),
+            "daily_context": len(daily_context) if daily_context is not None else 0,
+        }
 
         base_cfg = TrendFollowingBreakoutConfig(
-            max_open_positions=args.max_open_positions,
-            max_total_open_risk=args.max_total_open_risk,
+            risk_fraction=args.risk_fraction,
+            max_open_positions=None,
+            max_total_open_risk=None,
+            entry_locks_enabled=False,
         )
         d1_table = d1_regime_table(d1, base_cfg)
         h4_table = h4_breakout_table(h4, base_cfg)
         signals, signal_stats = generate_signals(d1_table, h4_table, start=start, end=end)
+        signals = attach_fundamental_context(
+            signals, news, daily_context=daily_context,
+            lookback_hours=args.fundamental_lookback_hours,
+        )
         signals["entry_m1_time"] = [
             (m1["timestamp"].iloc[i] if (i := map_signal_to_m1(m1["timestamp"], t)) is not None else pd.NaT)
             for t in signals["signal_time"]
         ]
         signals.to_csv(out / "signals.csv", index=False)
         manifest["signal_stats"] = signal_stats
+        manifest["fundamental_signal_summary"] = {
+            "signals": int(len(signals)),
+            "available": int(signals["fundamental_available"].fillna(False).astype(bool).sum()) if len(signals) else 0,
+            "unavailable": int((~signals["fundamental_available"].fillna(False).astype(bool)).sum()) if len(signals) else 0,
+            "alignment_counts": signals["fundamental_alignment"].value_counts(dropna=False).to_dict() if len(signals) else {},
+            "gold_bias_counts": signals["fundamental_gold_bias"].value_counts(dropna=False).to_dict() if len(signals) else {},
+            "mean_score_when_available": float(signals.loc[signals["fundamental_score_available"].fillna(False).astype(bool), "fundamental_score"].mean()) if len(signals) and signals["fundamental_score_available"].fillna(False).astype(bool).any() else None,
+            "lookback_hours": int(args.fundamental_lookback_hours),
+            "daily_context_loaded": daily_context_path is not None,
+        }
         manifest["regime_counts_d1_bars_in_period"] = (
             d1_table[d1_table["timestamp"] >= start]["regime"].value_counts().to_dict()
         )
@@ -249,6 +277,11 @@ def main() -> int:
                 result["max_open_risk_fraction_at_entry_check"]
             )
             metrics["portfolio_risk_cap_rejections"] = int(result["portfolio_risk_cap_rejections"])
+            metrics["entry_locks_enabled"] = bool(result["entry_locks_enabled"])
+            metrics["max_open_positions_limit"] = result["max_open_positions_limit"]
+            metrics["max_total_open_risk_limit"] = result["max_total_open_risk_limit"]
+            metrics["risk_fraction_per_position"] = float(result["risk_fraction_per_position"])
+            metrics["fundamental_signal_summary"] = manifest["fundamental_signal_summary"]
             d = out / name
             d.mkdir(exist_ok=True)
             trades.to_csv(d / "trade_log.csv", index=False)
@@ -278,9 +311,10 @@ def main() -> int:
 
         manifest["configuration"] = asdict(base_cfg)
         manifest["requested_portfolio_limits"] = {
-            "max_open_positions": base_cfg.max_open_positions,
-            "max_total_open_risk": base_cfg.max_total_open_risk,
-            "risk_fraction_per_position": base_cfg.risk_fraction,
+            "max_open_positions": None,
+            "max_total_open_risk": None,
+            "entry_locks_enabled": False,
+            "risk_fraction_of_realized_balance_per_position": base_cfg.risk_fraction,
         }
         manifest["protected_files"] = {
             p: {"sha256": sha256_file(ROOT / p), "modified_vs_HEAD": bool(git("diff", "HEAD", "--", p))}

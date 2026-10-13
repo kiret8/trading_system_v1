@@ -131,6 +131,7 @@ At each completed-H4 signal timestamp, the runner computes a causal snapshot fro
 - a 0–100 fundamental family score and whether it was actually available;
 - gold/USD directional bias and supportive / conflicting / neutral alignment against the technical direction;
 - geopolitical risk, inflation pressure, monetary-policy bias, energy pressure, macro confidence/conflict, gold score and high-impact-event count;
+- the topics seen in the causal lookback and up to five recent available news headlines/summaries;
 - whether the existing scheduled-news window evaluator would have been active, for descriptive analysis only.
 
 None of those fundamental fields blocks, delays, creates or reverses a technical signal. The score/alignment is telemetry for post-run analysis; there is no fundamental hard filter or score threshold in the entry logic. Snapshots are timestamped at signal time to avoid lookahead. If no news has become available yet, the snapshot is marked unavailable, the score uses a neutral 50 baseline, and this does not veto a signal. An optional daily GDELT/geopolitical context parquet is loaded if found or supplied with `--daily-context`.

@@ -133,9 +133,11 @@ This run is a single-instrument, single-path historical simulation: not validati
   is available. No margin model is included.
 - Entry locks (existing rules): daily rollover, outside the Skopje session/weekend, scheduled USD high-impact news
   T-15..T+15. A signal whose entry M1 falls inside a lock is skipped (not deferred), including H4 closes at the
-  daily boundary. Existing positions are NOT force-closed for news and remain subject to their normal SL/trailing SL.
-  Friday 22:45 Skopje weekend force close and commission schedule (5e-6 before 2025-09-29, 7e-6 after, on notional,
-  at entry and exit) are kept.
+  daily boundary. Existing positions are NOT force-closed for news or weekends; the normal SL/trailing SL remains
+  active and can close a position at the first available M1 bar (including a gap after the weekend). In the
+  trailing_stop_only variant, positions may stay open across Friday/weekend and news; in the
+  exit_on_opposite_d1_regime variant, the opposing completed D1-regime rule remains an ordinary strategy exit.
+  Commission schedule (5e-6 before 2025-09-29, 7e-6 after, on notional, at entry and exit) is kept.
 - Spread: `standard_account_spread_points` (12/13/14 points); the source parquet is not modified.
 - Entry slippage: ${slip} adverse price units, entry only (as in the existing engine configuration used by recent experiments).
 
@@ -151,7 +153,7 @@ and the bar close price; this strategy deliberately does not copy that.
 
 ## Limitations
 - M1 approximation, not tick-by-tick; the intrabar order of high/low is unknown (STOP FIRST is conservative).
-- Gaps and slippage can make realised loss exceed the 1% planned risk. The SL remains active through rollover, but an M1 simulation cannot model broker-side latency or exact intraminute price paths.
+- Gaps and slippage (including gaps after a weekend) can make realised loss exceed the 1% planned risk. SL remains active through rollover. No forced news/weekend exits are simulated; an M1 simulation cannot model broker-side latency or exact intraminute price paths.
 - Equity drawdown uses an intrabar adverse mark (long Low, short High + spread) against the running peak including the
   initial capital; `max_drawdown_pct` is the true minimum of equity/peak - 1, `final_equity` is close-marked.
 - `equity_curve.csv` keeps only rows where balance/equity/open-position state changed.
@@ -165,7 +167,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default=str(ROOT / "data"),
                     help="Directory holding processed/... inputs (the worktree itself has no data folder).")
-    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_multi_position_4pct_risk_20250910_20260910"))
+    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_no_forced_exits_4pos_4pct_risk_20250910_20260910"))
     ap.add_argument("--max-open-positions", type=int, default=4,
                     help="Maximum simultaneous positions (default: 4).")
     ap.add_argument("--max-total-open-risk", type=float, default=0.04,
@@ -239,6 +241,8 @@ def main() -> int:
                 equity=equity, initial_capital=cfg.initial_capital,
             )
             metrics["rollover_stop_suspensions"] = int(result["rollover_stop_suspensions"])
+            metrics["news_force_closes"] = int(result["news_force_closes"])
+            metrics["weekend_force_closes"] = int(result["weekend_force_closes"])
             metrics["max_open_positions_observed"] = int(result["max_open_positions_observed"])
             metrics["max_open_risk_amount_observed"] = float(result["max_open_risk_amount_observed"])
             metrics["max_open_risk_fraction_at_entry_check"] = float(

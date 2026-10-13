@@ -6,6 +6,7 @@ from trading_system.strategy_v33.trend_following_breakout import (
     VARIANT_OPPOSITE_D1,
     VARIANT_TRAILING_ONLY,
     TrendFollowingBreakoutConfig,
+    attach_fundamental_context,
     bar_close_times,
     compute_metrics,
     d1_regime_table,
@@ -492,6 +493,127 @@ def test_opposite_d1_regime_exit_variant_vs_trailing_only() -> None:
     assert row["exit_reason"] == "opposite_d1_regime"
     assert pd.Timestamp(row["exit_time"]) == times[4]
     assert row["exit_price"] == pytest.approx(2000.0)
+
+
+
+def test_fundamental_snapshot_score_and_alignment_are_logged_without_filtering_signal() -> None:
+    signals = _signal(T0, direction="long")
+    news = pd.DataFrame([{
+        "published_at": T0 - pd.Timedelta(minutes=2),
+        "event_at": pd.NaT,
+        "impact": "high",
+        "currency": "USD",
+        "scheduled": False,
+        "gold_bias": "bullish",
+        "usd_bias": "bearish",
+        "gold_relevance": 1.0,
+        "usd_relevance": 0.8,
+        "confidence": 1.0,
+        "topics": ["geopolitics", "inflation", "monetary_policy"],
+    }])
+
+    enriched = attach_fundamental_context(signals, news)
+
+    assert len(enriched) == len(signals) == 1
+    row = enriched.iloc[0]
+    assert bool(row["fundamental_available"])
+    assert bool(row["fundamental_score_available"])
+    assert row["fundamental_alignment"] == "supportive"
+    assert row["fundamental_gold_bias"] == "bullish"
+    assert row["fundamental_usd_bias"] == "bearish"
+    assert row["fundamental_geopolitical_risk"] == "high"
+    assert row["fundamental_inflation_pressure"] == "high"
+    assert row["fundamental_monetary_policy_bias"] == "dovish"
+    assert row["fundamental_score"] > 50.0
+
+
+def test_future_news_is_not_used_in_fundamental_snapshot() -> None:
+    future_news = pd.DataFrame([{
+        "published_at": T0 + pd.Timedelta(minutes=1),
+        "event_at": pd.NaT,
+        "impact": "high",
+        "currency": "USD",
+        "scheduled": False,
+        "gold_bias": "bullish",
+        "usd_bias": "bearish",
+        "gold_relevance": 1.0,
+        "usd_relevance": 0.8,
+        "confidence": 1.0,
+        "topics": ["geopolitics"],
+    }])
+
+    enriched = attach_fundamental_context(_signal(T0, direction="long"), future_news)
+
+    assert not bool(enriched.iloc[0]["fundamental_available"])
+    assert not bool(enriched.iloc[0]["fundamental_score_available"])
+    assert enriched.iloc[0]["fundamental_alignment"] == "neutral"
+    assert enriched.iloc[0]["fundamental_score"] == pytest.approx(50.0)
+
+
+def test_unrestricted_mode_ignores_news_weekend_and_rollover_entry_locks() -> None:
+    saturday = pd.Timestamp("2026-01-10T12:00:00Z")
+    times = [saturday, saturday + pd.Timedelta(minutes=1), saturday + pd.Timedelta(minutes=2)]
+    signals = pd.concat([
+        _signal(times[0]).assign(signal_id="s1"),
+        _signal(times[1]).assign(signal_id="s2"),
+    ], ignore_index=True)
+    event_time = times[1]
+    news = pd.DataFrame([{
+        "published_at": saturday - pd.Timedelta(minutes=2),
+        "event_at": event_time,
+        "impact": "high",
+        "currency": "USD",
+        "scheduled": True,
+        "importance_stars": 3,
+    }])
+    cfg = TrendFollowingBreakoutConfig(
+        max_open_positions=None,
+        max_total_open_risk=None,
+        entry_locks_enabled=False,
+        commission_rate_override=0.0,
+        entry_slippage_price=0.0,
+    )
+
+    _, trades, decisions, result = _run(
+        signals, _m1(times, [2000.0, 2000.0, 2000.0]), news=news, cfg=cfg
+    )
+
+    assert len(trades) == 2
+    assert (decisions["decision"] == "opened").all()
+    assert result["max_open_positions_observed"] == 2
+    assert result["entry_locks_enabled"] is False
+    assert result["max_open_positions_limit"] is None
+    assert result["max_total_open_risk_limit"] is None
+
+
+def test_position_risk_uses_current_balance_not_floating_equity() -> None:
+    times = _minutes(3)
+    signals = pd.concat([
+        _signal(times[0]).assign(signal_id="s1"),
+        _signal(times[1]).assign(signal_id="s2"),
+    ], ignore_index=True)
+    m1 = _m1(
+        times,
+        [2000.0, 2010.0, 2010.0],
+        highs=[2000.0, 2010.0, 2010.0],
+        lows=[2000.0, 2009.0, 2009.0],
+    )
+    cfg = TrendFollowingBreakoutConfig(
+        max_open_positions=None,
+        max_total_open_risk=None,
+        entry_locks_enabled=False,
+        commission_rate_override=0.0,
+        entry_slippage_price=0.0,
+    )
+
+    _, _, decisions, _ = _run(signals, m1, cfg=cfg)
+
+    second = decisions.set_index("signal_id").loc["s2"]
+    # The first long is already marked roughly $100 in profit at the second entry,
+    # but its unrealized profit must not inflate the second trade's risk budget.
+    assert second["balance_before_entry"] == pytest.approx(10_000.0)
+    assert second["risk_budget"] == pytest.approx(100.0)
+    assert second["volume"] == pytest.approx(0.10)
 
 
 # ---------------------------------------------------------------- metrics

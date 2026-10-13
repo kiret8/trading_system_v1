@@ -420,55 +420,6 @@ def test_portfolio_risk_cap_rejects_new_entry_before_it_exceeds_cap() -> None:
     assert result["portfolio_risk_cap_rejections"] == 2
 
 
-def test_multiple_positions_can_open_without_exceeding_four_percent_reserved_risk() -> None:
-    times = _minutes(6)
-    signals = pd.concat(
-        [_signal(times[i]).assign(signal_id=f"s{i + 1}") for i in range(5)],
-        ignore_index=True,
-    )
-    cfg = TrendFollowingBreakoutConfig(
-        max_open_positions=4,
-        max_total_open_risk=0.04,
-        commission_rate_override=0.0,
-        entry_slippage_price=0.0,
-    )
-    _, trades, decisions, result = _run(signals, _m1(times, [2000.0] * len(times)), cfg=cfg)
-
-    assert len(trades) == 4
-    assert (trades["status"] == "open_at_end").sum() == 4
-    assert result["max_open_positions_observed"] == 4
-    assert result["max_open_risk_amount_observed"] <= 400.0 + 1e-9
-    assert result["max_open_risk_fraction_at_entry_check"] <= 0.04 + 1e-9
-    assert decisions.set_index("signal_id").loc["s5", "reason"] == "max_open_positions_reached"
-    assert (pd.to_numeric(trades["risk_with_costs"]) <= 100.0 + 1e-9).all()
-
-
-def test_portfolio_risk_cap_rejects_new_entry_before_it_exceeds_cap() -> None:
-    times = _minutes(4)
-    signals = pd.concat(
-        [_signal(times[i]).assign(signal_id=f"s{i + 1}") for i in range(4)],
-        ignore_index=True,
-    )
-    cfg = TrendFollowingBreakoutConfig(
-        max_open_positions=5,
-        max_total_open_risk=0.025,
-        commission_rate_override=0.0,
-        entry_slippage_price=0.0,
-    )
-    _, trades, decisions, result = _run(signals, _m1(times, [2000.0] * len(times)), cfg=cfg)
-
-    decision_by_id = decisions.set_index("signal_id")
-    assert decision_by_id.loc["s1", "decision"] == "opened"
-    assert decision_by_id.loc["s2", "decision"] == "opened"
-    assert decision_by_id.loc["s3", "reason"] == "max_total_open_risk"
-    assert decision_by_id.loc["s4", "reason"] == "max_total_open_risk"
-    assert len(trades) == 2
-    assert result["max_open_positions_observed"] == 2
-    assert result["max_open_risk_amount_observed"] <= 200.0 + 1e-9
-    assert result["max_open_risk_fraction_at_entry_check"] <= 0.025 + 1e-9
-    assert result["portfolio_risk_cap_rejections"] == 2
-
-
 def test_high_impact_news_blocks_new_entries_but_does_not_force_close_existing() -> None:
     event = T0 + pd.Timedelta(minutes=30)
     news = pd.DataFrame(

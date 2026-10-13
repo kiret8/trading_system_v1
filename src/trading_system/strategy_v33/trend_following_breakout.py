@@ -395,9 +395,7 @@ def simulate_trend_following(
 
     local = ts_index.tz_convert(ZoneInfo(cfg.timezone))
     minute = np.asarray(local.hour * 60 + local.minute)
-    weekday = np.asarray(local.weekday)
     rollover = (minute >= cfg.rollover_start_minute_sk) | (minute < cfg.rollover_restore_minute_sk)
-    weekend_due = (weekday == 4) & (minute >= cfg.session_end_minute_sk)
 
     h4 = h4_atr.dropna(subset=["atr"]).sort_values("close_time")
     atr_idx = np.searchsorted(_ns(h4["close_time"]), ts_ns, side="right") - 1
@@ -497,9 +495,9 @@ def simulate_trend_following(
         for p in list(positions):
             if p.entry_idx >= i:
                 continue
-            if weekend_due[i]:
-                close_pos(p, i, open_exit_price(p, i), "weekend_force_close")
-            elif cfg.exit_on_opposite_d1_regime and latest_regime == (
+            # No forced exits for news or weekends. Positions remain managed by
+            # the active stop/trailing stop, and by the optional opposing-D1 rule.
+            if cfg.exit_on_opposite_d1_regime and latest_regime == (
                 "bearish" if p.direction == "long" else "bullish"
             ):
                 close_pos(p, i, open_exit_price(p, i), "opposite_d1_regime")
@@ -624,6 +622,8 @@ def simulate_trend_following(
     result = {
         "variant": VARIANT_OPPOSITE_D1 if cfg.exit_on_opposite_d1_regime else VARIANT_TRAILING_ONLY,
         "rollover_stop_suspensions": 0,
+        "news_force_closes": 0,
+        "weekend_force_closes": 0,
         "bars_simulated": n,
         "max_open_positions_observed": int(max_open_positions_observed),
         "max_open_risk_amount_observed": float(max_open_risk_amount_observed),

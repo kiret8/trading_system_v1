@@ -22,14 +22,18 @@ import numpy as np
 import pandas as pd
 from zoneinfo import ZoneInfo
 
+from trading_system.analysis.confluence_score import _family_fundamental
 from trading_system.backtesting.portfolio import (
     PortfolioBacktestConfig,
     _commission,
     _commission_rate_for_timestamp,
 )
 from trading_system.fundamental.replay import (
+    directional_alignment,
+    prepare_daily_context,
     prepare_news_events,
     setup_reading_allowed,
+    snapshot_at,
 )
 
 STRATEGY_NAME = "TrendFollowingBreakoutStrategy"
@@ -333,6 +337,106 @@ def size_position(
     return result
 
 
+
+# Fundamental context is descriptive only; it never removes or changes a technical signal.
+FUNDAMENTAL_CONTEXT_COLUMNS = (
+    "fundamental_timestamp",
+    "fundamental_available",
+    "fundamental_score",
+    "fundamental_score_available",
+    "fundamental_alignment",
+    "fundamental_gold_bias",
+    "fundamental_usd_bias",
+    "fundamental_geopolitical_risk",
+    "fundamental_inflation_pressure",
+    "fundamental_monetary_policy_bias",
+    "fundamental_energy_pressure",
+    "fundamental_macro_confidence",
+    "fundamental_macro_conflict",
+    "fundamental_gold_score",
+    "fundamental_active_high_impact_events",
+    "fundamental_news_window_active",
+    "fundamental_news_window_reason",
+    "fundamental_lookback_hours",
+)
+
+
+def attach_fundamental_context(
+    signals: pd.DataFrame,
+    news_events: pd.DataFrame | None,
+    *,
+    daily_context: pd.DataFrame | None = None,
+    lookback_hours: int = 72,
+) -> pd.DataFrame:
+    """Add causal fundamental snapshot, directional score and alignment to each signal.
+
+    Snapshots are evaluated as of the completed H4 signal timestamp. Fundamental
+    data is a soft confluence/context field only: this function never filters,
+    delays or changes the technical signal.
+    """
+    out = signals.copy()
+    if out.empty:
+        for col in FUNDAMENTAL_CONTEXT_COLUMNS:
+            if col not in out.columns:
+                out[col] = pd.Series(index=out.index, dtype="object")
+        return out
+
+    news = prepare_news_events(news_events)
+    daily = prepare_daily_context(daily_context)
+    rows: list[dict[str, Any]] = []
+    for row in out.to_dict("records"):
+        signal_time = _utc(row["signal_time"])
+        direction = str(row["direction"]).strip().lower()
+        direction_bias = "bullish" if direction in {"long", "bullish"} else "bearish"
+        snap = snapshot_at(
+            news,
+            signal_time,
+            lookback_hours=lookback_hours,
+            daily_context=daily,
+        )
+        if snap.available:
+            score_frame = pd.DataFrame([{
+                "timestamp": signal_time,
+                "direction_bias": direction_bias,
+                "macro_confidence": snap.macro_confidence,
+                "gold_bias": snap.gold_bias,
+                "macro_conflict": snap.macro_conflict,
+            }])
+            score, score_available = _family_fundamental(score_frame)
+            fundamental_score = float(score.iloc[0])
+            score_is_available = bool(score_available.iloc[0])
+        else:
+            # Neutral prior, explicitly marked unavailable rather than treated as evidence.
+            fundamental_score = 50.0
+            score_is_available = False
+
+        rows.append({
+            "fundamental_timestamp": snap.timestamp,
+            "fundamental_available": bool(snap.available),
+            "fundamental_score": fundamental_score,
+            "fundamental_score_available": score_is_available,
+            "fundamental_alignment": directional_alignment(snap, direction),
+            "fundamental_gold_bias": snap.gold_bias,
+            "fundamental_usd_bias": snap.usd_bias,
+            "fundamental_geopolitical_risk": snap.geopolitical_risk,
+            "fundamental_inflation_pressure": snap.inflation_pressure,
+            "fundamental_monetary_policy_bias": snap.monetary_policy_bias,
+            "fundamental_energy_pressure": snap.energy_pressure,
+            "fundamental_macro_confidence": float(snap.macro_confidence),
+            "fundamental_macro_conflict": bool(snap.macro_conflict),
+            "fundamental_gold_score": float(snap.gold_score),
+            "fundamental_active_high_impact_events": int(snap.active_high_impact_events),
+            # This is descriptive telemetry only; it does not block a signal.
+            "fundamental_news_window_active": bool(snap.news_lock_active),
+            "fundamental_news_window_reason": snap.news_lock_reason,
+            "fundamental_lookback_hours": int(snap.lookback_hours),
+        })
+    context = pd.DataFrame(rows, index=out.index)
+    for col in FUNDAMENTAL_CONTEXT_COLUMNS:
+        out[col] = context[col]
+    return out
+
+
 # --------------------------------------------------------------- simulation
 
 @dataclass
@@ -407,14 +511,9 @@ def simulate_trend_following(
     d1_ns = _ns(d1["close_time"])
     d1_regime = d1["regime"].to_numpy()
 
+    # Keep the full event set available; setup_reading_allowed applies its own
+    # narrow USD/high-impact test only when entry_locks_enabled is True.
     news = prepare_news_events(news_events)
-    if not news.empty:
-        lock_rows = (
-            news["scheduled"].fillna(False).astype(bool)
-            & news["impact"].astype(str).str.lower().eq("high")
-            & news["currency"].astype(str).str.upper().eq("USD")
-        )
-        news = prepare_news_events(news[lock_rows])
     sig = signals.copy() if signals is not None else pd.DataFrame()
     decisions: list[dict[str, Any]] = []
     entries_at: dict[int, list[dict[str, Any]]] = {}
@@ -763,6 +862,8 @@ __all__ = [
     "TrendFollowingBreakoutConfig",
     "VARIANT_OPPOSITE_D1",
     "VARIANT_TRAILING_ONLY",
+    "FUNDAMENTAL_CONTEXT_COLUMNS",
+    "attach_fundamental_context",
     "bar_close_times",
     "compute_metrics",
     "d1_regime_table",

@@ -123,10 +123,14 @@ This run is a single-instrument, single-path historical simulation: not validati
   Highs/lows are Bid-series M1 values (including the entry bar).
 - Rollover (Europe/Skopje 22:45-00:15): the SL and trailing stop remain continuously active. Rollover only blocks new entries.
 - Same-candle double touch: STOP FIRST. Gap through the stop fills at the M1 open.
-- Risk: at most 1% of current equity per trade, stop distance + estimated entry/stop commissions + spread/slippage
-  (embedded in the entry price). Commission rate for sizing is the higher of the schedule rates. If the minimum lot
-  exceeds the 1% budget the signal is skipped and the reason stored. There is NO 1.5%/2% fallback.
-- One open position maximum. The 4% total-open-risk cap is configured but cannot bind with one position at <= 1%.
+- Risk per position: at most 1% of current equity, including stop-distance risk and estimated entry/stop commissions;
+  spread/slippage is reflected in the execution entry. Commission sizing uses the higher schedule rate. If the minimum
+  lot exceeds the 1% budget the signal is skipped. There is NO 1.5%/2% fallback.
+- Portfolio exposure: up to {max_positions} simultaneous positions, with a 4% aggregate open-risk cap. At each entry,
+  the sum of reserved initial risks (including estimated commissions, even after a trailing stop tightens) plus the
+  candidate risk must not exceed 4% of current marked equity. If the cap would be exceeded, the entry is skipped.
+  Existing positions are not forcibly closed if equity later declines; the cap blocks further entries until capacity
+  is available. No margin model is included.
 - Entry locks (existing rules): daily rollover, outside the Skopje session/weekend, scheduled USD high-impact news
   T-15..T+15. A signal whose entry M1 falls inside a lock is skipped (not deferred), including H4 closes at the
   daily boundary. Existing positions are NOT force-closed for news and remain subject to their normal SL/trailing SL.
@@ -161,7 +165,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default=str(ROOT / "data"),
                     help="Directory holding processed/... inputs (the worktree itself has no data folder).")
-    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_no_news_forceclose_no_rollover_sl_20250910_20260910"))
+    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_multi_position_4pct_risk_20250910_20260910"))
+    ap.add_argument("--max-open-positions", type=int, default=4,
+                    help="Maximum simultaneous positions (default: 4).")
+    ap.add_argument("--max-total-open-risk", type=float, default=0.04,
+                    help="Maximum reserved open risk as a fraction of current equity (default: 0.04).")
     ap.add_argument("--start", default="2025-09-10T00:00:00Z")
     ap.add_argument("--end", default="2026-09-10T00:00:00Z")
     args = ap.parse_args()
@@ -202,7 +210,10 @@ def main() -> int:
         m1["spread"] = standard_account_spread_points(m1["timestamp"])  # source parquet is untouched
         manifest["row_counts"] = {"d1": len(d1), "h4": len(h4), "m1_in_period": len(m1), "news": len(news)}
 
-        base_cfg = TrendFollowingBreakoutConfig()
+        base_cfg = TrendFollowingBreakoutConfig(
+            max_open_positions=args.max_open_positions,
+            max_total_open_risk=args.max_total_open_risk,
+        )
         d1_table = d1_regime_table(d1, base_cfg)
         h4_table = h4_breakout_table(h4, base_cfg)
         signals, signal_stats = generate_signals(d1_table, h4_table, start=start, end=end)
@@ -228,6 +239,12 @@ def main() -> int:
                 equity=equity, initial_capital=cfg.initial_capital,
             )
             metrics["rollover_stop_suspensions"] = int(result["rollover_stop_suspensions"])
+            metrics["max_open_positions_observed"] = int(result["max_open_positions_observed"])
+            metrics["max_open_risk_amount_observed"] = float(result["max_open_risk_amount_observed"])
+            metrics["max_open_risk_fraction_at_entry_check"] = float(
+                result["max_open_risk_fraction_at_entry_check"]
+            )
+            metrics["portfolio_risk_cap_rejections"] = int(result["portfolio_risk_cap_rejections"])
             d = out / name
             d.mkdir(exist_ok=True)
             trades.to_csv(d / "trade_log.csv", index=False)
@@ -238,18 +255,29 @@ def main() -> int:
             monthly += monthly_rows(name, trades, equity, start, end)
             print(f"{name}: signals={metrics['plans_signals']} opened={metrics['opened_trades']} "
                   f"closed={metrics['closed_trades']} net={metrics['net_pnl_closed']:.2f} "
-                  f"final_equity={metrics['final_equity']:.2f} dd%={metrics['max_drawdown_pct']:.4f}")
+                  f"final_equity={metrics['final_equity']:.2f} dd%={metrics['max_drawdown_pct']:.4f} "
+                  f"max_positions={metrics['max_open_positions_observed']} "
+                  f"max_reserved_risk={metrics['max_open_risk_fraction_at_entry_check']:.2%} "
+                  f"risk_cap_skips={metrics['portfolio_risk_cap_rejections']}")
 
         flat = [{**m, "skipped_by_reason": json.dumps(m["skipped_by_reason"], sort_keys=True),
                  "exit_reasons": json.dumps(m["exit_reasons"], sort_keys=True)} for m in all_metrics]
         pd.DataFrame(flat).to_csv(out / "variant_comparison.csv", index=False)
         pd.DataFrame(monthly).to_csv(out / "monthly_performance.csv", index=False)
         (out / "README.md").write_text(
-            README.format(start=start.isoformat(), end=end.isoformat(), slip=base_cfg.entry_slippage_price),
+            README.format(
+                start=start.isoformat(), end=end.isoformat(), slip=base_cfg.entry_slippage_price,
+                max_positions=base_cfg.max_open_positions,
+            ),
             encoding="utf-8",
         )
 
         manifest["configuration"] = asdict(base_cfg)
+        manifest["requested_portfolio_limits"] = {
+            "max_open_positions": base_cfg.max_open_positions,
+            "max_total_open_risk": base_cfg.max_total_open_risk,
+            "risk_fraction_per_position": base_cfg.risk_fraction,
+        }
         manifest["protected_files"] = {
             p: {"sha256": sha256_file(ROOT / p), "modified_vs_HEAD": bool(git("diff", "HEAD", "--", p))}
             for p in PROTECTED

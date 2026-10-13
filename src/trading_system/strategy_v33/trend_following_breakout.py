@@ -435,7 +435,10 @@ def attach_fundamental_context(
         topic_values = context_window["topics"] if not context_window.empty and "topics" in context_window.columns else []
         for value in topic_values:
             if isinstance(value, (list, tuple, set)):
-                topic_set.update(str(item).strip() for item in value if str(item).strip())
+                topic_set.update(
+                    str(item).strip() for item in value
+                    if str(item).strip() and str(item).strip().lower() not in {"none", "nan", "<na>"}
+                )
                 continue
             raw = str(value).strip()
             parsed: Any = raw
@@ -445,8 +448,11 @@ def attach_fundamental_context(
                 except (ValueError, SyntaxError):
                     parsed = raw
             if isinstance(parsed, (list, tuple, set)):
-                topic_set.update(str(item).strip() for item in parsed if str(item).strip())
-            elif raw:
+                topic_set.update(
+                    str(item).strip() for item in parsed
+                    if str(item).strip() and str(item).strip().lower() not in {"none", "nan", "<na>"}
+                )
+            elif raw and raw.lower() not in {"none", "nan", "<na>"}:
                 topic_set.update(part.strip() for part in raw.split(";") if part.strip())
         recent_news: list[str] = []
         if not context_window.empty:

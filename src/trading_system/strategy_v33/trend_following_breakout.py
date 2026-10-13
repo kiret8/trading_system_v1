@@ -28,7 +28,6 @@ from trading_system.backtesting.portfolio import (
     _commission_rate_for_timestamp,
 )
 from trading_system.fundamental.replay import (
-    high_impact_exit_cutoffs,
     prepare_news_events,
     setup_reading_allowed,
 )
@@ -61,7 +60,6 @@ class TrendFollowingBreakoutConfig:
     commission_rate_override: float | None = None
     pre_news_minutes: int = 15
     post_news_minutes: int = 15
-    news_exit_pre_minutes: int = 3
     rollover_start_minute_sk: int = 22 * 60 + 45
     rollover_restore_minute_sk: int = 15
     session_end_minute_sk: int = 22 * 60 + 45
@@ -352,7 +350,6 @@ class _Pos:
     signal_atr: float
     entry_commission: float
     sl_updates: int = 0
-    suspended: bool = False
     gross: float = 0.0
     costs: float = 0.0
 
@@ -418,10 +415,6 @@ def simulate_trend_following(
             & news["currency"].astype(str).str.upper().eq("USD")
         )
         news = prepare_news_events(news[lock_rows])
-    cutoffs = high_impact_exit_cutoffs(news, pre_exit_minutes=cfg.news_exit_pre_minutes)
-    cutoff_ns = _ns([c for c, _ in cutoffs]) if cutoffs else np.array([], dtype=np.int64)
-    cutoff_ptr = int(np.searchsorted(cutoff_ns, ts_ns[0], side="left"))
-
     sig = signals.copy() if signals is not None else pd.DataFrame()
     decisions: list[dict[str, Any]] = []
     entries_at: dict[int, list[dict[str, Any]]] = {}
@@ -437,7 +430,6 @@ def simulate_trend_following(
     balance = float(cfg.initial_capital)
     pos: _Pos | None = None
     trades: list[dict[str, Any]] = []
-    restore_events: list[dict[str, Any]] = []
     balance_arr = np.empty(n)
     eq_adverse = np.empty(n)
     eq_close = np.empty(n)
@@ -484,30 +476,16 @@ def simulate_trend_following(
         while regime_ptr < len(d1_ns) and d1_ns[regime_ptr] <= now:
             latest_regime = str(d1_regime[regime_ptr])
             regime_ptr += 1
-        news_cutoff_due = False
-        while cutoff_ptr < len(cutoff_ns) and cutoff_ns[cutoff_ptr] <= now:
-            news_cutoff_due = True
-            cutoff_ptr += 1
-
         if pos is not None and pos.entry_idx < i:
-            # Rollover suspends the stop; on restore the LATEST trailing stop is re-armed.
-            if rollover[i]:
-                pos.suspended = True
-            elif pos.suspended:
-                pos.suspended = False
-                restore_events.append(
-                    {"time": ts_index[i], "signal_id": pos.signal_id, "restored_sl": pos.sl,
-                     "initial_sl": pos.initial_sl}
-                )
+            # Existing positions are never force-closed for news and their SL
+            # remains active during rollover. Rollover only blocks new entries.
             if weekend_due[i]:
                 close_pos(i, open_exit_price(pos, i), "weekend_force_close")
-            elif news_cutoff_due:
-                close_pos(i, open_exit_price(pos, i), "high_impact_news_force_close_scheduled")
             elif cfg.exit_on_opposite_d1_regime and latest_regime == (
                 "bearish" if pos.direction == "long" else "bullish"
             ):
                 close_pos(i, open_exit_price(pos, i), "opposite_d1_regime")
-            elif not rollover[i]:
+            else:
                 fill = stop_hit(pos, i, entry_bar=False)
                 if fill is not None:
                     close_pos(i, fill, "stop")
@@ -607,7 +585,7 @@ def simulate_trend_following(
         decisions_df = decisions_df.sort_values("signal_time").reset_index(drop=True)
     result = {
         "variant": VARIANT_OPPOSITE_D1 if cfg.exit_on_opposite_d1_regime else VARIANT_TRAILING_ONLY,
-        "rollover_stop_restorations": restore_events,
+        "rollover_stop_suspensions": 0,
         "bars_simulated": n,
     }
     return equity, trades_df, decisions_df, result

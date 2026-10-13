@@ -586,13 +586,21 @@ def test_stale_news_outside_lookback_is_neutral_and_unavailable() -> None:
     assert row["fundamental_event_count_lookback"] == 0
 
 def test_unrestricted_mode_ignores_news_weekend_and_rollover_entry_locks() -> None:
+    rollover = pd.Timestamp("2026-01-06T21:45:00Z")  # 22:45 Skopje: rollover boundary
     saturday = pd.Timestamp("2026-01-10T12:00:00Z")
-    times = [saturday, saturday + pd.Timedelta(minutes=1), saturday + pd.Timedelta(minutes=2)]
+    times = [
+        rollover,
+        rollover + pd.Timedelta(minutes=1),
+        saturday,
+        saturday + pd.Timedelta(minutes=1),
+        saturday + pd.Timedelta(minutes=2),
+    ]
     signals = pd.concat([
-        _signal(times[0]).assign(signal_id="s1"),
-        _signal(times[1]).assign(signal_id="s2"),
+        _signal(times[0]).assign(signal_id="rollover_entry"),
+        _signal(times[2]).assign(signal_id="weekend_entry"),
+        _signal(times[3]).assign(signal_id="news_window_entry"),
     ], ignore_index=True)
-    event_time = times[1]
+    event_time = times[3]
     news = pd.DataFrame([{
         "published_at": saturday - pd.Timedelta(minutes=2),
         "event_at": event_time,
@@ -610,12 +618,12 @@ def test_unrestricted_mode_ignores_news_weekend_and_rollover_entry_locks() -> No
     )
 
     _, trades, decisions, result = _run(
-        signals, _m1(times, [2000.0, 2000.0, 2000.0]), news=news, cfg=cfg
+        signals, _m1(times, [2000.0] * len(times)), news=news, cfg=cfg
     )
 
-    assert len(trades) == 2
+    assert len(trades) == 3
     assert (decisions["decision"] == "opened").all()
-    assert result["max_open_positions_observed"] == 2
+    assert result["max_open_positions_observed"] == 3
     assert result["entry_locks_enabled"] is False
     assert result["max_open_positions_limit"] is None
     assert result["max_total_open_risk_limit"] is None

@@ -289,6 +289,34 @@ def test_short_trailing_stop_fills_on_ask() -> None:
 
 # --------------------------------------------------------------- rollover
 
+def test_position_is_not_force_closed_at_friday_weekend_cutoff() -> None:
+    # 21:30 UTC = 22:30 Skopje on Friday in January; entry is before rollover.
+    times = pd.to_datetime(
+        [
+            "2026-01-09T20:30Z",  # Friday 21:30 Skopje: entry allowed
+            "2026-01-09T21:45Z",  # Friday 22:45 Skopje: previous forced-close cutoff
+            "2026-01-09T23:15Z",  # Saturday 00:15 Skopje: rollover ends
+            "2026-01-10T12:00Z",  # Saturday
+            "2026-01-11T12:00Z",  # Sunday
+            "2026-01-12T10:00Z",  # Monday
+        ]
+    )
+    m1 = _m1(
+        times,
+        [2000.0] * len(times),
+        highs=[2000.5] * len(times),
+        lows=[1999.5] * len(times),
+    )
+
+    _, trades, _, result = _run(_signal(times[0]), m1)
+    row = trades.iloc[0]
+
+    assert row["status"] == "open_at_end"
+    assert row["exit_reason"] == "end_of_data"
+    assert pd.isna(row["exit_time"])
+    assert "weekend_force_closes" not in result or result["weekend_force_closes"] == 0
+
+
 def test_stop_remains_active_and_can_close_position_during_rollover() -> None:
     times = pd.to_datetime(
         [

@@ -395,6 +395,13 @@ def attach_fundamental_context(
         # scheduled-news-window field: a future calendar row cannot leak backwards.
         causal_news = news[news["published_at"] <= signal_time].copy() if not news.empty else news
         causal_daily = daily[daily["published_at"] <= signal_time].copy() if not daily.empty else daily
+        # Failed/missing GDELT daily fetches may be retained as diagnostics by the
+        # provider; they are not evidence and must not make this snapshot appear
+        # available or leak their topics/headlines into the context window.
+        if not causal_daily.empty and "availability_status" in causal_daily.columns:
+            causal_daily = causal_daily[
+                causal_daily["availability_status"].astype(str).str.strip().str.lower().eq("available")
+            ].copy()
         snap = snapshot_at(
             causal_news,
             signal_time,

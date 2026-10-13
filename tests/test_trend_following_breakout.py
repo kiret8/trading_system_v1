@@ -585,6 +585,34 @@ def test_stale_news_outside_lookback_is_neutral_and_unavailable() -> None:
     assert row["fundamental_alignment"] == "neutral"
     assert row["fundamental_event_count_lookback"] == 0
 
+def test_unavailable_daily_context_does_not_count_as_fundamental_evidence() -> None:
+    unavailable_daily = pd.DataFrame([{
+        "day": "2026-01-05",
+        "availability_status": "unavailable",
+        "availability_error": "upstream timeout",
+        "gold_bias": "bullish",
+        "usd_bias": "bearish",
+        "gold_relevance": 1.0,
+        "usd_relevance": 1.0,
+        "confidence": 1.0,
+        "topics": ["geopolitics"],
+        "title": "Unavailable daily geopolitical context",
+    }])
+
+    row = attach_fundamental_context(
+        _signal(T0, direction="long"),
+        news_events=None,
+        daily_context=unavailable_daily,
+    ).iloc[0]
+
+    assert not bool(row["fundamental_available"])
+    assert not bool(row["fundamental_score_available"])
+    assert row["fundamental_score"] == pytest.approx(50.0)
+    assert row["fundamental_alignment"] == "neutral"
+    assert row["fundamental_event_count_lookback"] == 0
+    assert "geopolitics" not in row["fundamental_topics"]
+
+
 def test_unrestricted_mode_ignores_news_weekend_and_rollover_entry_locks() -> None:
     rollover = pd.Timestamp("2026-01-06T21:45:00Z")  # 22:45 Skopje: rollover boundary
     saturday = pd.Timestamp("2026-01-10T12:00:00Z")

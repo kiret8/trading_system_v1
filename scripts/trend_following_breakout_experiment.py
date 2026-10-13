@@ -121,7 +121,7 @@ This run is a single-instrument, single-path historical simulation: not validati
 - Trailing: long `max(prev_SL, highest_high_since_entry - 3 x latest_completed_H4_ATR)`, short mirrored. It only
   ratchets; it never widens the initial risk. A stop tightened by an M1 bar is active from the NEXT M1 bar.
   Highs/lows are Bid-series M1 values (including the entry bar).
-- Rollover (Europe/Skopje 22:45-00:15): stop suspended; on restore the LATEST trailing SL is re-armed.
+- Rollover (Europe/Skopje 22:45-00:15): the SL and trailing stop remain continuously active. Rollover only blocks new entries.
 - Same-candle double touch: STOP FIRST. Gap through the stop fills at the M1 open.
 - Risk: at most 1% of current equity per trade, stop distance + estimated entry/stop commissions + spread/slippage
   (embedded in the entry price). Commission rate for sizing is the higher of the schedule rates. If the minimum lot
@@ -129,8 +129,9 @@ This run is a single-instrument, single-path historical simulation: not validati
 - One open position maximum. The 4% total-open-risk cap is configured but cannot bind with one position at <= 1%.
 - Entry locks (existing rules): daily rollover, outside the Skopje session/weekend, scheduled USD high-impact news
   T-15..T+15. A signal whose entry M1 falls inside a lock is skipped (not deferred), including H4 closes at the
-  daily boundary. T-3 news force close, Friday 22:45 Skopje weekend force close, commission schedule
-  (5e-6 before 2025-09-29, 7e-6 after, on notional, at entry and exit) are kept.
+  daily boundary. Existing positions are NOT force-closed for news and remain subject to their normal SL/trailing SL.
+  Friday 22:45 Skopje weekend force close and commission schedule (5e-6 before 2025-09-29, 7e-6 after, on notional,
+  at entry and exit) are kept.
 - Spread: `standard_account_spread_points` (12/13/14 points); the source parquet is not modified.
 - Entry slippage: ${slip} adverse price units, entry only (as in the existing engine configuration used by recent experiments).
 
@@ -146,7 +147,7 @@ and the bar close price; this strategy deliberately does not copy that.
 
 ## Limitations
 - M1 approximation, not tick-by-tick; the intrabar order of high/low is unknown (STOP FIRST is conservative).
-- Gaps, rollover (stop suspended) and news can make realised loss exceed the 1% planned risk.
+- Gaps and slippage can make realised loss exceed the 1% planned risk. The SL remains active through rollover, but an M1 simulation cannot model broker-side latency or exact intraminute price paths.
 - Equity drawdown uses an intrabar adverse mark (long Low, short High + spread) against the running peak including the
   initial capital; `max_drawdown_pct` is the true minimum of equity/peak - 1, `final_equity` is close-marked.
 - `equity_curve.csv` keeps only rows where balance/equity/open-position state changed.
@@ -160,7 +161,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default=str(ROOT / "data"),
                     help="Directory holding processed/... inputs (the worktree itself has no data folder).")
-    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_20250910_20260910"))
+    ap.add_argument("--out", default=str(ROOT / "outputs" / "trend_following_breakout_no_news_forceclose_no_rollover_sl_20250910_20260910"))
     ap.add_argument("--start", default="2025-09-10T00:00:00Z")
     ap.add_argument("--end", default="2026-09-10T00:00:00Z")
     args = ap.parse_args()
@@ -226,7 +227,7 @@ def main() -> int:
                 variant=name, signals_count=len(signals), decisions=decisions, trades=trades,
                 equity=equity, initial_capital=cfg.initial_capital,
             )
-            metrics["rollover_stop_restorations"] = len(result["rollover_stop_restorations"])
+            metrics["rollover_stop_suspensions"] = int(result["rollover_stop_suspensions"])
             d = out / name
             d.mkdir(exist_ok=True)
             trades.to_csv(d / "trade_log.csv", index=False)

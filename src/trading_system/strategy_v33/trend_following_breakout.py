@@ -43,7 +43,8 @@ _FAR_FUTURE = pd.Timestamp("2100-01-01T00:00:00Z")
 class TrendFollowingBreakoutConfig:
     initial_capital: float = 10_000.0
     risk_fraction: float = 0.01
-    # Kept for parity with the portfolio engine; never binding with one position at <=1% risk.
+    # Aggregate planned risk of all open positions, measured conservatively at each new entry.
+    # A position keeps its original risk reservation even after the trailing SL tightens.
     max_total_open_risk: float = 0.04
     max_open_positions: int = 1
     point: float = 0.01
@@ -71,8 +72,8 @@ class TrendFollowingBreakoutConfig:
             raise ValueError("risk_fraction must be > 0 and <= 1%; no fallback risk is allowed")
         if self.initial_capital <= 0:
             raise ValueError("initial_capital must be positive")
-        if self.max_open_positions != 1:
-            raise ValueError("exactly one open position is supported")
+        if self.max_open_positions < 1:
+            raise ValueError("max_open_positions must be at least 1")
         if self.max_total_open_risk < self.risk_fraction:
             raise ValueError("max_total_open_risk must be >= risk_fraction")
         if self.entry_slippage_price < 0:
@@ -428,7 +429,7 @@ def simulate_trend_following(
                 entries_at.setdefault(idx, []).append(row)
 
     balance = float(cfg.initial_capital)
-    pos: _Pos | None = None
+    positions: list[_Pos] = []
     trades: list[dict[str, Any]] = []
     balance_arr = np.empty(n)
     eq_adverse = np.empty(n)
@@ -436,11 +437,13 @@ def simulate_trend_following(
     open_arr = np.zeros(n, dtype=np.int8)
     regime_ptr = 0
     latest_regime = "neutral"
+    max_open_positions_observed = 0
+    max_open_risk_amount_observed = 0.0
+    max_open_risk_fraction_at_entry_check = 0.0
+    portfolio_risk_cap_rejections = 0
 
-    def close_pos(i: int, price: float, reason: str) -> None:
-        nonlocal balance, pos
-        p = pos
-        assert p is not None
+    def close_pos(p: _Pos, i: int, price: float, reason: str) -> None:
+        nonlocal balance
         sign = 1.0 if p.direction == "long" else -1.0
         gross = (price - p.entry_price) * sign * cfg.contract_size * p.lots
         commission = _commission(
@@ -450,10 +453,23 @@ def simulate_trend_following(
         p.gross += gross
         p.costs += commission
         trades.append(_trade_row(p, cfg, ts_index[i], price, reason, "closed", i))
-        pos = None
+        positions[:] = [active for active in positions if active is not p]
 
     def open_exit_price(p: _Pos, i: int) -> float:
         return o[i] if p.direction == "long" else o[i] + sp[i]
+
+    def equity_at_open(i: int) -> float:
+        # Use only the current M1 open for unrealised P/L; do not size from this bar's future close.
+        equity_value = balance
+        for p in positions:
+            mark = o[i] if p.direction == "long" else o[i] + sp[i]
+            sign = 1.0 if p.direction == "long" else -1.0
+            equity_value += (mark - p.entry_price) * sign * cfg.contract_size * p.lots
+        return equity_value
+
+    def open_risk_amount() -> float:
+        # Conservative reservation: count each trade's original stop risk even after trailing tightens.
+        return float(sum(p.risk_with_costs for p in positions))
 
     def stop_hit(p: _Pos, i: int, entry_bar: bool) -> float | None:
         if p.direction == "long":
@@ -476,27 +492,29 @@ def simulate_trend_following(
         while regime_ptr < len(d1_ns) and d1_ns[regime_ptr] <= now:
             latest_regime = str(d1_regime[regime_ptr])
             regime_ptr += 1
-        if pos is not None and pos.entry_idx < i:
-            # Existing positions are never force-closed for news and their SL
-            # remains active during rollover. Rollover only blocks new entries.
+
+        # Manage each position independently. Stop and weekend behavior apply to all open positions.
+        for p in list(positions):
+            if p.entry_idx >= i:
+                continue
             if weekend_due[i]:
-                close_pos(i, open_exit_price(pos, i), "weekend_force_close")
+                close_pos(p, i, open_exit_price(p, i), "weekend_force_close")
             elif cfg.exit_on_opposite_d1_regime and latest_regime == (
-                "bearish" if pos.direction == "long" else "bullish"
+                "bearish" if p.direction == "long" else "bullish"
             ):
-                close_pos(i, open_exit_price(pos, i), "opposite_d1_regime")
+                close_pos(p, i, open_exit_price(p, i), "opposite_d1_regime")
             else:
-                fill = stop_hit(pos, i, entry_bar=False)
+                fill = stop_hit(p, i, entry_bar=False)
                 if fill is not None:
-                    close_pos(i, fill, "stop")
-            if pos is not None:
-                ratchet(pos, i)
+                    close_pos(p, i, fill, "stop")
+            if any(active is p for active in positions):
+                ratchet(p, i)
 
         for row in entries_at.get(i, []):
             rec = _decision(row, "skipped", "", entry_idx=i, bar_time=ts_index[i])
             reason = None
-            if pos is not None:
-                reason = "position_already_open"
+            if len(positions) >= cfg.max_open_positions:
+                reason = "position_already_open" if cfg.max_open_positions == 1 else "max_open_positions_reached"
             elif rollover[i]:
                 reason = "rollover_lock"
             else:
@@ -506,20 +524,23 @@ def simulate_trend_following(
                 )
                 if not allowed:
                     reason = "high_impact_news_window" if why == "high_impact_news_window" else why
+
             atr = float(row["atr"])
             if reason is None and not (math.isfinite(atr) and atr > 0):
                 reason = "invalid_atr"
+
             if reason is None:
                 long = row["direction"] == "long"
                 entry = o[i] + sp[i] + cfg.entry_slippage_price if long else o[i] - cfg.entry_slippage_price
                 stop = entry - cfg.initial_stop_atr * atr if long else entry + cfg.initial_stop_atr * atr
-                rec.update(entry_price=entry, initial_sl=stop, equity_before=balance)
-                open_risk_fraction = 0.0  # a new entry is only evaluated while flat
-                if open_risk_fraction + cfg.risk_fraction > cfg.max_total_open_risk + 1e-12:
-                    reason = "max_total_open_risk"
+                equity_before = equity_at_open(i)
+                rec.update(entry_price=entry, initial_sl=stop, equity_before=equity_before)
+
+                if not math.isfinite(equity_before) or equity_before <= 0:
+                    reason = "non_positive_equity"
                 else:
                     sized = size_position(
-                        equity=balance, entry=entry, stop=stop,
+                        equity=equity_before, entry=entry, stop=stop,
                         commission_rate=_sizing_commission_rate(ts_index[i], cfg), cfg=cfg,
                     )
                     rec.update(
@@ -528,6 +549,13 @@ def simulate_trend_following(
                     )
                     if sized["volume"] <= 0:
                         reason = "min_lot_exceeds_1pct_risk_budget"
+                    else:
+                        candidate_total_risk = open_risk_amount() + float(sized["risk_with_costs"])
+                        risk_cap_amount = equity_before * cfg.max_total_open_risk
+                        if candidate_total_risk > risk_cap_amount + 1e-9:
+                            reason = "max_total_open_risk"
+                            portfolio_risk_cap_rejections += 1
+
             if reason is not None:
                 rec["reason"] = reason
                 decisions.append(rec)
@@ -547,28 +575,38 @@ def simulate_trend_following(
                 entry_spread_points=sp[i] / cfg.point, signal_atr=atr,
                 entry_commission=entry_commission, costs=entry_commission,
             )
+            positions.append(pos)
             rec.update(decision="opened", reason="")
             decisions.append(rec)
+
+            # Track portfolio exposure when a new position is admitted.
+            max_open_positions_observed = max(max_open_positions_observed, len(positions))
+            risk_now = open_risk_amount()
+            max_open_risk_amount_observed = max(max_open_risk_amount_observed, risk_now)
+            max_open_risk_fraction_at_entry_check = max(
+                max_open_risk_fraction_at_entry_check, risk_now / equity_before
+            )
+
             fill = stop_hit(pos, i, entry_bar=True)
             if fill is not None:
-                close_pos(i, fill, "stop")
+                close_pos(pos, i, fill, "stop")
             else:
                 ratchet(pos, i)
 
         balance_arr[i] = balance
-        if pos is None:
-            eq_adverse[i] = eq_close[i] = balance
-        else:
-            sign = 1.0 if pos.direction == "long" else -1.0
-            adverse = lo[i] if pos.direction == "long" else hi[i] + sp[i]
-            marked = cl[i] if pos.direction == "long" else cl[i] + sp[i]
-            scale = sign * cfg.contract_size * pos.lots
-            eq_adverse[i] = balance + (adverse - pos.entry_price) * scale
-            eq_close[i] = balance + (marked - pos.entry_price) * scale
-            open_arr[i] = 1
+        eq_adverse[i] = balance
+        eq_close[i] = balance
+        for p in positions:
+            sign = 1.0 if p.direction == "long" else -1.0
+            adverse = lo[i] if p.direction == "long" else hi[i] + sp[i]
+            marked = cl[i] if p.direction == "long" else cl[i] + sp[i]
+            scale = sign * cfg.contract_size * p.lots
+            eq_adverse[i] += (adverse - p.entry_price) * scale
+            eq_close[i] += (marked - p.entry_price) * scale
+        open_arr[i] = len(positions)
 
-    if pos is not None:
-        trades.append(_trade_row(pos, cfg, pd.NaT, None, "end_of_data", "open_at_end", n - 1))
+    for p in positions:
+        trades.append(_trade_row(p, cfg, pd.NaT, None, "end_of_data", "open_at_end", n - 1))
 
     equity = pd.DataFrame(
         {
@@ -587,6 +625,10 @@ def simulate_trend_following(
         "variant": VARIANT_OPPOSITE_D1 if cfg.exit_on_opposite_d1_regime else VARIANT_TRAILING_ONLY,
         "rollover_stop_suspensions": 0,
         "bars_simulated": n,
+        "max_open_positions_observed": int(max_open_positions_observed),
+        "max_open_risk_amount_observed": float(max_open_risk_amount_observed),
+        "max_open_risk_fraction_at_entry_check": float(max_open_risk_fraction_at_entry_check),
+        "portfolio_risk_cap_rejections": int(portfolio_risk_cap_rejections),
     }
     return equity, trades_df, decisions_df, result
 

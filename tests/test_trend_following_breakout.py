@@ -500,6 +500,9 @@ def test_fundamental_snapshot_score_and_alignment_are_logged_without_filtering_s
     signals = _signal(T0, direction="long")
     news = pd.DataFrame([{
         "published_at": T0 - pd.Timedelta(minutes=2),
+        "source": "historical_macro_feed",
+        "title": "Central bank signals a dovish policy stance",
+        "summary": "Rate expectations ease while geopolitical risk stays elevated.",
         "event_at": pd.NaT,
         "impact": "high",
         "currency": "USD",
@@ -525,6 +528,14 @@ def test_fundamental_snapshot_score_and_alignment_are_logged_without_filtering_s
     assert row["fundamental_inflation_pressure"] == "high"
     assert row["fundamental_monetary_policy_bias"] == "dovish"
     assert row["fundamental_score"] > 50.0
+    assert "monetary_policy" in row["fundamental_topics"]
+    assert "Central bank signals a dovish policy stance" in row["fundamental_recent_news"]
+    assert row["fundamental_event_count_lookback"] == 1
+
+    _, trades, decisions, _ = _run(enriched, _m1(_minutes(3), [2000.0] * 3), news=news)
+    assert decisions.iloc[0]["fundamental_alignment"] == "supportive"
+    assert trades.iloc[0]["fundamental_alignment"] == "supportive"
+    assert "Rate expectations ease" in trades.iloc[0]["fundamental_recent_news"]
 
 
 def test_future_news_is_not_used_in_fundamental_snapshot() -> None:

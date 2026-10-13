@@ -561,6 +561,30 @@ def test_future_news_is_not_used_in_fundamental_snapshot() -> None:
     assert enriched.iloc[0]["fundamental_score"] == pytest.approx(50.0)
 
 
+
+def test_stale_news_outside_lookback_is_neutral_and_unavailable() -> None:
+    old_news = pd.DataFrame([{
+        "published_at": T0 - pd.Timedelta(days=5),
+        "event_at": pd.NaT,
+        "impact": "high",
+        "currency": "USD",
+        "scheduled": False,
+        "gold_bias": "bearish",
+        "usd_bias": "bullish",
+        "gold_relevance": 1.0,
+        "usd_relevance": 1.0,
+        "confidence": 1.0,
+        "topics": ["monetary_policy", "yields"],
+    }])
+
+    row = attach_fundamental_context(_signal(T0, direction="long"), old_news).iloc[0]
+
+    assert not bool(row["fundamental_available"])
+    assert not bool(row["fundamental_score_available"])
+    assert row["fundamental_score"] == pytest.approx(50.0)
+    assert row["fundamental_alignment"] == "neutral"
+    assert row["fundamental_event_count_lookback"] == 0
+
 def test_unrestricted_mode_ignores_news_weekend_and_rollover_entry_locks() -> None:
     saturday = pd.Timestamp("2026-01-10T12:00:00Z")
     times = [saturday, saturday + pd.Timedelta(minutes=1), saturday + pd.Timedelta(minutes=2)]

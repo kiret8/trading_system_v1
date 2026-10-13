@@ -1,10 +1,9 @@
-"""Self-contained D1-filtered H4 breakout trend-following strategy (XAUUSD).
+"""D1-filtered H4 breakout trend-following strategy with causal macro context (XAUUSD).
 
-Isolated from ``backtesting.portfolio`` on purpose: that engine has fixed
-targets, a break-even stop model, restores the *original* stop after rollover
-and falls back to 1.5%/2% risk. This module owns its own M1 execution loop and
-only reuses the existing session/news helpers, the commission schedule and the
-standard spread model.
+This module owns its M1 execution loop, balance-based risk sizing and trailing-stop
+management. It uses the existing commission/spread model and the existing fundamental
+snapshot/score pipeline. Fundamentals are logged as soft context, never used to veto
+a technical signal. Entry locks and portfolio limits can be disabled for experiments.
 
 Timestamp convention (verified against the M1 aggregation of the project data):
 every D1/H4/M1 ``timestamp`` is the bar OPEN time. A bar is complete and
@@ -633,7 +632,8 @@ def simulate_trend_following(
             latest_regime = str(d1_regime[regime_ptr])
             regime_ptr += 1
 
-        # Manage each position independently. Stop and weekend behavior apply to all open positions.
+        # Manage positions independently: the active stop remains live through news,
+        # rollover and weekends; this strategy has no forced calendar-based exit.
         for p in list(positions):
             if p.entry_idx >= i:
                 continue

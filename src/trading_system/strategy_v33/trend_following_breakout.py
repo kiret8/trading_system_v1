@@ -388,11 +388,15 @@ def attach_fundamental_context(
         signal_time = _utc(row["signal_time"])
         direction = str(row["direction"]).strip().lower()
         direction_bias = "bullish" if direction in {"long", "bullish"} else "bearish"
+        # Enforce causal availability before snapshot_at, including its descriptive
+        # scheduled-news-window field: a future calendar row cannot leak backwards.
+        causal_news = news[news["published_at"] <= signal_time].copy() if not news.empty else news
+        causal_daily = daily[daily["published_at"] <= signal_time].copy() if not daily.empty else daily
         snap = snapshot_at(
-            news,
+            causal_news,
             signal_time,
             lookback_hours=lookback_hours,
-            daily_context=daily,
+            daily_context=causal_daily,
         )
         if snap.available:
             score_frame = pd.DataFrame([{
@@ -404,7 +408,7 @@ def attach_fundamental_context(
             }])
             score, score_available = _family_fundamental(score_frame)
             fundamental_score = float(score.iloc[0])
-            score_is_available = bool(score_available.iloc[0])
+            score_is_available = bool(score_available.iloc[0]) if hasattr(score_available, "iloc") else bool(score_available)
         else:
             # Neutral prior, explicitly marked unavailable rather than treated as evidence.
             fundamental_score = 50.0

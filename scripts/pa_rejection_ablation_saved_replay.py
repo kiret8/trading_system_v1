@@ -23,6 +23,19 @@ EXPECTED_COMBINED = {
 }
 
 
+def prepare_output_dir(out_dir: Path, *, overwrite: bool = False) -> None:
+    """Create an output directory, refusing accidental reuse of prior run artifacts."""
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise NotADirectoryError(f"Output path exists but is not a directory: {out_dir}")
+        if not overwrite:
+            raise FileExistsError(
+                f"Refusing to reuse existing output directory: {out_dir}. "
+                "Choose a new --out path, or pass --overwrite to intentionally reuse it."
+            )
+    out_dir.mkdir(parents=True, exist_ok=overwrite)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -254,6 +267,11 @@ def main() -> int:
     parser.add_argument("--h1", default="data/processed/live_mt5_reference_period/XAUUSD_H1.parquet")
     parser.add_argument("--news", default="data/processed/fundamental/news_events_true_replay.parquet")
     parser.add_argument("--out", default="outputs/pa_rejection_ablation_saved_replay_20250910_20260910")
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow writing into an existing output directory; matching output files may be replaced.",
+    )
     parser.add_argument("--initial-capital", type=float, default=10000.0)
     parser.add_argument("--risk-fraction", type=float, default=0.01)
     parser.add_argument("--max-total-open-risk", type=float, default=0.04)
@@ -297,7 +315,10 @@ def main() -> int:
         if not required_path.is_file():
             raise FileNotFoundError(f"Required input missing: {required_path}")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        prepare_output_dir(out_dir, overwrite=args.overwrite)
+    except (FileExistsError, NotADirectoryError) as exc:
+        parser.error(str(exc))
     plan_df = read_frame(plans_path)
     required_cols = {"setup_id", "strategy", "direction", "entry_time", "entry_price", "stop_price", "target_price"}
     missing_cols = required_cols - set(plan_df.columns)

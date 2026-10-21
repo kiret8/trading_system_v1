@@ -11,6 +11,8 @@ from typing import Any
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -326,6 +328,7 @@ def main() -> int:
         str(daily_context_path),
         "--output-dir",
         str(plan_generation_dir),
+        "--plans-only",
     ]
     print("PHASE 1/2: Generate causal production plans for the complete two-year window.", flush=True)
     print("The generator creates a plan artifact; its PA/trendline trade results are not part of this test.", flush=True)
@@ -527,6 +530,7 @@ def main() -> int:
             if path.is_file()
         },
         "plan_generation_command": generator_command,
+        "plan_generation_mode": "plans-only; no portfolio simulation of generated PA/trendline plans",
         "plan_generation_trade_results_used_for_test": False,
         "portfolio_metrics": portfolio_metrics,
         "strategy_metrics": strategy_metrics,
@@ -592,7 +596,7 @@ def main() -> int:
             "",
             "## Notes",
             "",
-            "- The causal plan-generation phase also emits PA/trendline plans as a prerequisite artifact; its backtest results are not used in this experiment.",
+            "- Causal plan generation can emit other production strategy plans as intermediate artifacts, but the measured portfolio replay receives only David Paul plans and TFB signals; the generator is in plans-only mode and does not simulate a PA/trendline portfolio.",
             "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, minimum lot constraints, and the existing M1 execution engine are retained.",
             "- The aggregate open-risk cap is separate from the 1% per-trade sizing rule and is fixed at 4% for this run.",
             "- This is a backtest, not evidence of live-trading profitability or margin safety; broker margin/stop-out is not modeled by the reused research engine.",

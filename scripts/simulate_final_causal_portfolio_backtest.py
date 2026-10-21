@@ -545,6 +545,11 @@ def main() -> None:
     )
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--progress-every", type=int, default=500)
+    parser.add_argument(
+        "--plans-only",
+        action="store_true",
+        help="Stop after writing causal plan and fundamental audit artifacts; do not run portfolio simulation.",
+    )
     args = parser.parse_args()
 
     start = pd.Timestamp(args.start)
@@ -703,6 +708,13 @@ def main() -> None:
         fundamentals_path,
         index=False,
     )
+
+    if args.plans_only:
+        print(f"PLANS_ONLY=True")
+        print(f"PRODUCTION_PLANS={len(plans):,}")
+        print(f"PLANS_FILE={plans_path.resolve()}")
+        print(f"FUNDAMENTAL_AUDIT={fundamentals_path.resolve()}")
+        return
 
     config = PortfolioBacktestConfig(
         initial_capital=float(args.initial_capital),

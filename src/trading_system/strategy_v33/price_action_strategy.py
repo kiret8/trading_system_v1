@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import pandas as pd
 import numpy as np
-from .utils import as_bool
+from .utils import as_bool, make_setup_id
 
 PATTERN_TOKENS = ("ENGULF", "REJECTION", "PINBAR", "OUTSIDE", "INSIDE_BREAK", "BREAK_RETEST")
 
@@ -381,7 +381,7 @@ def _cooldown_dedup(rows: list[dict], bars: int = 6) -> list[dict]:
     return kept
 
 
-def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None):
+def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, trend_h1=None, zones_h1=None, diagnostics=None):
     """Build strict H1 price-action setup origins.
 
     Rules encoded:
@@ -414,18 +414,78 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
             if not pats:
                 continue
             row = row_map.loc[ts] if row_map is not None and ts in row_map.index else None
+            for pat, direction in pats:
+                reference = f"H1:{ts.isoformat()}:{pat}"
+                if diagnostics is not None:
+                    diagnostics.append({
+                        "setup_id": make_setup_id("price_action", direction, ts, reference),
+                        "strategy": "price_action",
+                        "direction": direction,
+                        "source_timeframe": "H1",
+                        "origin_time": ts,
+                        "stage": "candidate",
+                        "status": "candidate",
+                        "reason": "named_price_action_pattern",
+                        "pattern": pat,
+                        "origin_reference": reference,
+                    })
             if row is None:
+                if diagnostics is not None:
+                    for pat, direction in pats:
+                        reference = f"H1:{ts.isoformat()}:{pat}"
+                        diagnostics.append({
+                            "setup_id": make_setup_id("price_action", direction, ts, reference),
+                            "strategy": "price_action",
+                            "direction": direction,
+                            "source_timeframe": "H1",
+                            "origin_time": ts,
+                            "stage": "valid_origin",
+                            "status": "rejected",
+                            "reason": "origin_candle_unavailable",
+                            "pattern": pat,
+                            "origin_reference": reference,
+                        })
                 continue
             levels = _levels_at(ts, d1=d1, h4=h4, h1=h1, trend_h1=trend_h1, zones_h1=zones_h1, prepared=level_context)
             seen = set()
             for pat, direction in pats:
                 near, level = _near_key_level(row, levels=levels, atr_value=atr_map.get(ts), direction=direction)
+                reference = f"H1:{ts.isoformat()}:{pat}"
+                setup_id = make_setup_id("price_action", direction, ts, reference)
                 # During the warm-up section, insufficient history is treated as unavailable;
                 # a mature H1/D1/H4 dataset must always have an actual key-level test.
                 if not near:
+                    if diagnostics is not None:
+                        diagnostics.append({
+                            "setup_id": setup_id,
+                            "strategy": "price_action",
+                            "direction": direction,
+                            "source_timeframe": "H1",
+                            "origin_time": ts,
+                            "stage": "valid_origin",
+                            "status": "rejected",
+                            "reason": "not_near_key_level",
+                            "pattern": pat,
+                            "key_level": level,
+                            "origin_reference": reference,
+                        })
                     continue
                 key = (pat, direction)
                 if key in seen:
+                    if diagnostics is not None:
+                        diagnostics.append({
+                            "setup_id": setup_id,
+                            "strategy": "price_action",
+                            "direction": direction,
+                            "source_timeframe": "H1",
+                            "origin_time": ts,
+                            "stage": "valid_origin",
+                            "status": "rejected",
+                            "reason": "duplicate_pattern_direction",
+                            "pattern": pat,
+                            "key_level": level,
+                            "origin_reference": reference,
+                        })
                     continue
                 seen.add(key)
                 rows.append({
@@ -434,7 +494,7 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
                     "direction": direction,
                     "event": f"price_action_{pat.lower()}",
                     "pattern": pat,
-                    "reference": f"H1:{ts.isoformat()}:{pat}",
+                    "reference": reference,
                     "level_type": level,
                 })
     # Backward-compatible helper behavior: direct M15 feature calls can still produce candidates
@@ -463,7 +523,34 @@ def build_pa_origins(pa_h1=None, pa_m15=None, *, d1=None, h4=None, h1=None, tren
                         "event": f"price_action_{pat.lower()}", "pattern": pat,
                         "reference": f"M15:{r.timestamp.isoformat()}:{pat}:{i}", "level_type": "legacy_feature"
                     })
+    pre_cooldown = rows
     rows = _cooldown_dedup(rows, bars=6)
+    if diagnostics is not None:
+        kept = {
+            (str(row["timestamp"]), str(row["direction"]), str(row.get("pattern", "")))
+            for row in rows
+        }
+        for row in pre_cooldown:
+            is_kept = (
+                str(row["timestamp"]),
+                str(row["direction"]),
+                str(row.get("pattern", "")),
+            ) in kept
+            diagnostics.append({
+                "setup_id": make_setup_id(
+                    "price_action", row["direction"], row["timestamp"], row["reference"]
+                ),
+                "strategy": "price_action",
+                "direction": row["direction"],
+                "source_timeframe": row["timeframe"],
+                "origin_time": row["timestamp"],
+                "stage": "valid_origin",
+                "status": "accepted" if is_kept else "rejected",
+                "reason": "near_key_level" if is_kept else "six_hour_pattern_cooldown",
+                "pattern": row.get("pattern"),
+                "key_level": row.get("level_type"),
+                "origin_reference": row["reference"],
+            })
     if not rows:
         return pd.DataFrame(columns=["timestamp", "timeframe", "direction", "event", "pattern", "reference", "level_type"])
     out = pd.DataFrame(rows).sort_values(["timestamp", "pattern", "direction"])

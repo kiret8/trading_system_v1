@@ -1,7 +1,9 @@
 from __future__ import annotations
+
 import pandas as pd
 import numpy as np
 from .utils import prep
+from .utils import make_setup_id
 
 
 def stochastic_1433(df):
@@ -53,7 +55,7 @@ def _trend_ok(row):
         return False
 
 
-def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int = 24):
+def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int = 24, diagnostics=None):
     """David Paul-style reverse divergence origins on H1/H4.
 
     Bullish: higher price low + lower oscillator low inside rising 89 EMA trend.
@@ -77,12 +79,31 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
         if p2 > p1 and k2 < k1:
             r = x.iloc[b].copy()
             r["direction"] = "bullish"
+            reference = _pivot_pair_reference(timeframe, x, a, b, "HL")
+            candidate = {
+                "setup_id": make_setup_id("david_paul_reverse_divergence", "bullish", r.timestamp, reference),
+                "strategy": "david_paul_reverse_divergence",
+                "direction": "bullish",
+                "source_timeframe": timeframe,
+                "origin_time": r.timestamp,
+                "stage": "candidate",
+                "status": "candidate",
+                "reason": "higher_price_low_lower_stochastic_low",
+                "origin_reference": reference,
+                "price_extreme": p2,
+                "previous_extreme": p1,
+                "oscillator_previous": float(k1),
+                "oscillator_current": float(k2),
+                "ma_value": float(r.ema89),
+            }
+            if diagnostics is not None:
+                diagnostics.append(candidate)
             if _trend_ok(r):
                 rows.append({
                     "timestamp": r.timestamp,
                     "direction": "bullish",
                     "event": "david_paul_reverse_bullish",
-                    "reference": _pivot_pair_reference(timeframe, x, a, b, "HL"),
+                    "reference": reference,
                     "setup_tf": timeframe,
                     "price_extreme": p2,
                     "previous_extreme": p1,
@@ -90,6 +111,10 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
                     "oscillator_current": float(k2),
                     "ma_value": float(r.ema89),
                 })
+                if diagnostics is not None:
+                    diagnostics.append({**candidate, "stage": "valid_origin", "status": "accepted", "reason": "ema89_trend_filter_passed"})
+            elif diagnostics is not None:
+                diagnostics.append({**candidate, "stage": "valid_origin", "status": "rejected", "reason": "ema89_trend_filter_failed"})
     for a, b in _pairing(highs, max_gap=max_gap):
         p1, p2 = float(x.high.iat[a]), float(x.high.iat[b])
         k1, k2 = x.stoch_k.iat[a], x.stoch_k.iat[b]
@@ -98,12 +123,31 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
         if p2 < p1 and k2 > k1:
             r = x.iloc[b].copy()
             r["direction"] = "bearish"
+            reference = _pivot_pair_reference(timeframe, x, a, b, "LH")
+            candidate = {
+                "setup_id": make_setup_id("david_paul_reverse_divergence", "bearish", r.timestamp, reference),
+                "strategy": "david_paul_reverse_divergence",
+                "direction": "bearish",
+                "source_timeframe": timeframe,
+                "origin_time": r.timestamp,
+                "stage": "candidate",
+                "status": "candidate",
+                "reason": "lower_price_high_higher_stochastic_high",
+                "origin_reference": reference,
+                "price_extreme": p2,
+                "previous_extreme": p1,
+                "oscillator_previous": float(k1),
+                "oscillator_current": float(k2),
+                "ma_value": float(r.ema89),
+            }
+            if diagnostics is not None:
+                diagnostics.append(candidate)
             if _trend_ok(r):
                 rows.append({
                     "timestamp": r.timestamp,
                     "direction": "bearish",
                     "event": "david_paul_reverse_bearish",
-                    "reference": _pivot_pair_reference(timeframe, x, a, b, "LH"),
+                    "reference": reference,
                     "setup_tf": timeframe,
                     "price_extreme": p2,
                     "previous_extreme": p1,
@@ -111,6 +155,10 @@ def build_reverse_divergence_setups(base, *, timeframe: str = "H1", max_gap: int
                     "oscillator_current": float(k2),
                     "ma_value": float(r.ema89),
                 })
+                if diagnostics is not None:
+                    diagnostics.append({**candidate, "stage": "valid_origin", "status": "accepted", "reason": "ema89_trend_filter_passed"})
+            elif diagnostics is not None:
+                diagnostics.append({**candidate, "stage": "valid_origin", "status": "rejected", "reason": "ema89_trend_filter_failed"})
     if not rows:
         return pd.DataFrame(columns=[
             "timestamp", "direction", "event", "reference", "setup_tf",

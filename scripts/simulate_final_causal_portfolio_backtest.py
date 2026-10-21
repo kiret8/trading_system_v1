@@ -184,6 +184,7 @@ class CausalCycleCache:
         from trading_system.strategy_v33.price_action_strategy import build_pa_origins
         from trading_system.strategy_v33.trendline_strategy import build_trendline_origins
         from trading_system.strategy_v33.david_paul_reverse import build_reverse_divergence_setups
+        phase7_diagnostics = getattr(self, "phase7_diagnostics", None)
 
         pa_key = ("pa_origins",) + tuple(
             self._signature(windows[tf]) for tf in ("D1", "H4", "H1")
@@ -199,6 +200,7 @@ class CausalCycleCache:
                 h1=windows["H1"],
                 trend_h1=features.get("trendlines_H1"),
                 zones_h1=features.get("supply_demand_H1"),
+                diagnostics=phase7_diagnostics,
             )
             self._origin_cache["pa_origins"] = (pa_key, pa)
 
@@ -216,6 +218,7 @@ class CausalCycleCache:
                 base_h1=windows["H1"],
                 base_m15=windows["M15"],
                 min_timestamp=tl_cutoff,
+                diagnostics=phase7_diagnostics,
             )
             self._origin_cache["tl_origins"] = (tl_key, tl)
 
@@ -231,6 +234,7 @@ class CausalCycleCache:
                     windows[tf],
                     timeframe=tf,
                     max_gap=24,
+                    diagnostics=phase7_diagnostics,
                 )
                 if not s.empty:
                     origins.append(s)

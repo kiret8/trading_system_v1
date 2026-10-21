@@ -215,8 +215,6 @@ def build_trendline_origins(trend_h1=None, trend_m15=None, *, base_h1=None, base
                 if diagnostics is not None:
                     diagnostics.append({**candidate, "stage": "valid_origin", "status": "rejected", "reason": "missing_break_direction"})
                 continue
-            if diagnostics is not None:
-                diagnostics.append({**candidate, "stage": "valid_origin", "status": "accepted", "reason": "valid_explicit_break"})
             rows.append({
                 "timestamp": r.timestamp,
                 "timeframe": tf,

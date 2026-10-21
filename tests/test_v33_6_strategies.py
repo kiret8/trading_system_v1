@@ -53,3 +53,46 @@ def test_stochastic_1433_is_available_after_warmup():
     df=bars()
     out=stochastic_1433(df)
     assert out.stoch_k.notna().sum()>0 and out.stoch_d.notna().sum()>0
+
+def test_explicit_trendline_diagnostics_emit_one_keyed_acceptance():
+    ts = pd.Timestamp("2024-01-01", tz="UTC")
+    df = pd.DataFrame(
+        [{"timestamp": ts, "event": "trendline_break", "direction": "bullish", "touch_count": 3}]
+    )
+    diagnostics = []
+
+    out = build_trendline_origins(trend_m15=df, diagnostics=diagnostics)
+
+    accepted = [
+        row for row in diagnostics
+        if row.get("stage") == "valid_origin" and row.get("status") == "accepted"
+    ]
+    candidates = [row for row in diagnostics if row.get("stage") == "candidate"]
+
+    assert len(out) == 1
+    assert len(accepted) == 1
+    assert len(candidates) == 1
+    assert accepted[0]["setup_id"] == candidates[0]["setup_id"]
+    assert accepted[0]["setup_id"]
+    assert accepted[0]["reason"] == "valid_trendline_break"
+
+
+def test_rejected_explicit_trendline_diagnostic_retains_setup_id():
+    ts = pd.Timestamp("2024-01-01", tz="UTC")
+    df = pd.DataFrame(
+        [{"timestamp": ts, "event": "trendline_break", "direction": "bullish", "touch_count": 2}]
+    )
+    diagnostics = []
+
+    out = build_trendline_origins(trend_m15=df, diagnostics=diagnostics)
+
+    rejected = [
+        row for row in diagnostics
+        if row.get("stage") == "valid_origin" and row.get("status") == "rejected"
+    ]
+    assert out.empty
+    assert len(rejected) == 1
+    assert rejected[0]["setup_id"]
+    assert rejected[0]["strategy"] == "trendline_break"
+    assert rejected[0]["reason"] == "fewer_than_three_touches"
+

@@ -1306,6 +1306,31 @@ def main() -> int:
             f"STOP_CROSSES_WHILE_REMOVED={rollover_audit_summary['saved_stop_cross_event_count_in_audit_window']}; "
             f"STOP_CROSSES_BETWEEN_PEAK_TROUGH={rollover_audit_summary['saved_stop_cross_count_between_peak_and_trough']}"
         )
+        print(
+            f"PEAK_POSITION_FLOATING_PNL={rollover_audit_summary['peak_open_positions_floating_pnl_total']:.2f}; "
+            f"TROUGH_POSITION_FLOATING_PNL={rollover_audit_summary['trough_open_positions_floating_pnl_total']:.2f}"
+        )
+        for event in rollover_audit_summary["saved_stop_cross_events_between_peak_and_trough"][:10]:
+            print(
+                f"STOP_TOUCH_DURING_ROLLOVER: {event['timestamp_sk']} "
+                f"{event['strategy']} {event['direction']} setup={event['setup_id']} "
+                f"saved_SL={event['stop_before_rollover']:.2f} "
+                f"M1_OHLC={event['m1_open']:.2f}/{event['m1_high']:.2f}/"
+                f"{event['m1_low']:.2f}/{event['m1_close']:.2f}"
+            )
+        for move in rollover_audit_summary["positions_with_largest_peak_to_trough_floating_pnl_drops"][:10]:
+            print(
+                f"POSITION_PNL_MOVE: {move['strategy']} {move['direction']} "
+                f"setup={move['setup_id']} delta={move['floating_pnl_delta']:.2f} "
+                f"peak={move['floating_pnl_at_peak']} trough={move['floating_pnl_at_trough']} "
+                f"SL_removed_at_trough={move['stop_removed_at_trough']}"
+            )
+        for closed_trade in rollover_audit_summary["closed_trades_between_peak_and_trough"][:10]:
+            print(
+                f"TRADE_EXIT_BETWEEN_PEAK_TROUGH: {closed_trade['strategy']} "
+                f"setup={closed_trade['setup_id']} exit={closed_trade['exit_time_utc']} "
+                f"reason={closed_trade['exit_reason']} pnl={closed_trade['pnl']}"
+            )
         print(f"ROLLOVER_AUDIT_SUMMARY={out_root / 'rollover_audit_summary.json'}")
         print(f"ROLLOVER_AUDIT_EVENTS={out_root / 'rollover_audit_events.csv'}")
         print(f"ROLLOVER_AUDIT_POSITIONS={out_root / 'rollover_audit_peak_trough_positions.csv'}")

@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import sys
-import numpy as np
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -101,214 +100,6 @@ def select_david_paul_plans(
             "Check that the plan generator and historical data cover both years."
         )
     return selected.sort_values(["entry_time", "setup_id"]).reset_index(drop=True)
-
-
-def partition_david_paul_plans_by_stop_validity(
-    plans: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Separate executable DP plans from invalid pivot-stop plans without modifying prices.
-
-    A bullish/long setup needs stop < entry. A bearish/short setup needs stop > entry.
-    Invalid historical plans are returned for an explicit audit file, not silently discarded.
-    """
-    required = {"direction", "entry_price", "stop_price"}
-    missing = required - set(plans.columns)
-    if missing:
-        raise ValueError(f"DP plan frame missing stop-validation columns: {sorted(missing)}")
-
-    selected = plans.copy()
-    directions = selected["direction"].astype(str).str.strip().str.lower()
-    entries = pd.to_numeric(selected["entry_price"], errors="coerce")
-    stops = pd.to_numeric(selected["stop_price"], errors="coerce")
-    finite_prices = pd.Series(
-        np.isfinite(entries.to_numpy(dtype=float, na_value=np.nan))
-        & np.isfinite(stops.to_numpy(dtype=float, na_value=np.nan)),
-        index=selected.index,
-    )
-    valid_long = directions.isin(["bullish", "long"]) & stops.lt(entries)
-    valid_short = directions.isin(["bearish", "short"]) & stops.gt(entries)
-    valid = finite_prices & (valid_long | valid_short)
-
-    reasons = pd.Series("divergence_pivot_stop_on_wrong_side_of_entry", index=selected.index, dtype=object)
-    reasons.loc[~finite_prices] = "missing_or_non_finite_entry_or_stop"
-    reasons.loc[~directions.isin(["bullish", "bearish", "long", "short"])] = "unsupported_direction"
-
-    invalid = selected.loc[~valid].copy()
-    invalid["stop_validation_reason"] = reasons.loc[~valid]
-    invalid["stop_validation_direction"] = directions.loc[~valid]
-    invalid["stop_validation_entry_price"] = entries.loc[~valid]
-    invalid["stop_validation_stop_price"] = stops.loc[~valid]
-
-    executable = selected.loc[valid].copy().reset_index(drop=True)
-    invalid = invalid.reset_index(drop=True)
-    return executable, invalid
-
-
-def reanchor_invalid_dp_stops_to_m5_structure(
-    invalid_plans: pd.DataFrame,
-    m5_bars: pd.DataFrame,
-    *,
-    lookback_bars: int = 12,
-    stop_buffer_price: float = 0.02,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Create an explicitly alternative DP stop variant using recent M5 structure.
-
-    Only plans already diagnosed with a wrong-side pivot stop are candidates.
-    For bullish plans, place the stop below the minimum low of the last completed
-    M5 bars with timestamps strictly before the plan timestamp; this avoids using
-    the entry bar's high/low if timestamps label bar opens. For bearish plans, place
-    above the maximum high. Recalculate TP at the plan's original R multiple. Never move
-    a stop silently: the returned audit contains original and proposed levels.
-    """
-    if lookback_bars < 1:
-        raise ValueError("lookback_bars must be >= 1")
-    if not np.isfinite(stop_buffer_price) or stop_buffer_price < 0:
-        raise ValueError("stop_buffer_price must be a finite non-negative price")
-
-    plan_required = {
-        "setup_id", "direction", "entry_time", "entry_price",
-        "stop_price", "target_price",
-    }
-    plan_missing = plan_required - set(invalid_plans.columns)
-    if plan_missing:
-        raise ValueError(f"Invalid DP plans missing columns: {sorted(plan_missing)}")
-    bar_required = {"timestamp", "high", "low"}
-    bar_missing = bar_required - set(m5_bars.columns)
-    if bar_missing:
-        raise ValueError(f"M5 frame missing structural columns: {sorted(bar_missing)}")
-
-    bars = m5_bars.copy()
-    bars["timestamp"] = pd.to_datetime(bars["timestamp"], utc=True, errors="raise")
-    bars["high"] = pd.to_numeric(bars["high"], errors="coerce")
-    bars["low"] = pd.to_numeric(bars["low"], errors="coerce")
-    if "is_complete" in bars.columns:
-        bars = bars.loc[bars["is_complete"].fillna(False)].copy()
-    bars = (
-        bars.loc[
-            bars["high"].map(np.isfinite)
-            & bars["low"].map(np.isfinite)
-            & bars["high"].ge(bars["low"])
-        ]
-        .sort_values("timestamp")
-        .drop_duplicates("timestamp", keep="last")
-        .reset_index(drop=True)
-    )
-
-    repaired_rows: list[dict[str, Any]] = []
-    audit_rows: list[dict[str, Any]] = []
-    for _, source in invalid_plans.iterrows():
-        row = source.to_dict()
-        direction_raw = str(source.get("direction", "")).strip().lower()
-        direction = {
-            "bullish": "long", "long": "long",
-            "bearish": "short", "short": "short",
-        }.get(direction_raw)
-        entry = pd.to_numeric(pd.Series([source.get("entry_price")]), errors="coerce").iloc[0]
-        old_stop = pd.to_numeric(pd.Series([source.get("stop_price")]), errors="coerce").iloc[0]
-        old_target = pd.to_numeric(pd.Series([source.get("target_price")]), errors="coerce").iloc[0]
-        try:
-            entry_time = pd.to_datetime(source["entry_time"], utc=True, errors="raise")
-        except (ValueError, TypeError, KeyError):
-            entry_time = pd.NaT
-
-        audit = {
-            "setup_id": source.get("setup_id"),
-            "direction": direction_raw,
-            "entry_time": entry_time,
-            "original_entry_price": entry,
-            "original_stop_price": old_stop,
-            "original_target_price": old_target,
-            "new_stop_price": None,
-            "new_target_price": None,
-            "original_reward_r": None,
-            "bars_available": 0,
-            "lookback_bars_requested": lookback_bars,
-            "stop_buffer_price": stop_buffer_price,
-            "repair_status": "unresolved",
-            "repair_reason": "",
-        }
-
-        if direction is None or not all(np.isfinite(float(v)) for v in (entry, old_stop, old_target)):
-            audit["repair_reason"] = "unsupported_direction_or_non_finite_plan_prices"
-            audit_rows.append(audit)
-            continue
-
-        original_stop_wrong_side = (
-            old_stop >= entry if direction == "long" else old_stop <= entry
-        )
-        if not original_stop_wrong_side:
-            audit["repair_reason"] = "not_a_wrong_side_stop"
-            audit_rows.append(audit)
-            continue
-
-        # Use only bars timestamped before entry_time; do not use the entry/trigger bar.
-        history = bars.loc[bars["timestamp"].lt(entry_time)].tail(lookback_bars)
-        audit["bars_available"] = int(len(history))
-        if len(history) < lookback_bars:
-            audit["repair_reason"] = "insufficient_completed_m5_history"
-            audit_rows.append(audit)
-            continue
-
-        if direction == "long":
-            new_stop = float(history["low"].min()) - stop_buffer_price
-        else:
-            new_stop = float(history["high"].max()) + stop_buffer_price
-
-        if (direction == "long" and new_stop >= entry) or (
-            direction == "short" and new_stop <= entry
-        ):
-            audit["repair_reason"] = "recent_m5_structure_did_not_yield_valid_stop"
-            audit_rows.append(audit)
-            continue
-
-        old_risk_distance = abs(float(entry) - float(old_stop))
-        old_reward_distance = abs(float(old_target) - float(entry))
-        reward_r = (
-            old_reward_distance / old_risk_distance
-            if old_risk_distance > 0 and old_reward_distance > 0
-            else None
-        )
-        if reward_r is None or not np.isfinite(reward_r) or reward_r <= 0:
-            audit["repair_reason"] = "could_not_infer_original_reward_multiple"
-            audit_rows.append(audit)
-            continue
-
-        new_risk_distance = abs(float(entry) - new_stop)
-        if direction == "long":
-            new_target = float(entry) + reward_r * new_risk_distance
-        else:
-            new_target = float(entry) - reward_r * new_risk_distance
-
-        row["stop_price"] = new_stop
-        row["target_price"] = new_target
-        if "stop_basis" in row:
-            row["stop_basis"] = "m5_recent_12_bar_extreme_reanchored"
-        row["stop_repair_applied"] = True
-        row["original_stop_price"] = float(old_stop)
-        row["original_target_price"] = float(old_target)
-        row["original_reward_r"] = float(reward_r)
-        row["repair_stop_basis"] = "m5_recent_12_bar_extreme_reanchored"
-        repaired_rows.append(row)
-
-        audit.update(
-            {
-                "new_stop_price": new_stop,
-                "new_target_price": new_target,
-                "original_reward_r": float(reward_r),
-                "repair_status": "reanchored",
-                "repair_reason": "m5_recent_structure_with_buffer",
-            }
-        )
-        audit_rows.append(audit)
-
-    repaired = pd.DataFrame(repaired_rows, columns=list(invalid_plans.columns) + [
-        column for column in (
-            "stop_repair_applied", "original_stop_price", "original_target_price",
-            "original_reward_r", "repair_stop_basis",
-        ) if column not in invalid_plans.columns
-    ])
-    audit_frame = pd.DataFrame(audit_rows)
-    return repaired.reset_index(drop=True), audit_frame.reset_index(drop=True)
 
 
 def select_breakout_signals(
@@ -515,22 +306,6 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--data-root", type=Path, default=data_root)
     parser.add_argument(
-        "--invalid-dp-stop-policy",
-        choices=("exclude", "m5_12bar_structure"),
-        default="exclude",
-        help=(
-            "How to handle DP plans whose divergence-pivot stop is on the wrong side. "
-            "'exclude' preserves the baseline; 'm5_12bar_structure' tests an alternative "
-            "stop based on the last 12 M5 bars, with original R multiple preserved."
-        ),
-    )
-    parser.add_argument(
-        "--m5-path",
-        type=Path,
-        default=None,
-        help="Optional path to XAUUSD M5 parquet; defaults to <input-dir>/XAUUSD_M5.parquet.",
-    )
-    parser.add_argument(
         "--input-dir",
         type=Path,
         default=data_root / "processed" / "live_mt5_reference_period",
@@ -614,97 +389,13 @@ def main() -> int:
 
     print("Loading saved annual DP plans; retaining only DP rows.", flush=True)
     saved_plans = pd.read_parquet(saved_plans_path)
-    dp_plans_selected = select_david_paul_plans(saved_plans, start=START, end=END)
-    dp_plans_valid, invalid_dp_plans = partition_david_paul_plans_by_stop_validity(
-        dp_plans_selected
-    )
-    stop_repair_audit = invalid_dp_plans.copy()
-    repaired_dp_plans = pd.DataFrame(columns=dp_plans_valid.columns)
-    m5_path = (
-        args.m5_path.expanduser().resolve()
-        if args.m5_path is not None
-        else input_dir / "XAUUSD_M5.parquet"
-    )
-    if args.invalid_dp_stop_policy == "m5_12bar_structure":
-        if not m5_path.is_file():
-            raise FileNotFoundError(
-                "The M5 re-anchored stop experiment requires M5 historical candles. "
-                f"Expected {m5_path}; pass --m5-path if the file is elsewhere. "
-                "The baseline exclude policy does not require M5 data."
-            )
-        print(f"Loading M5 bars for alternative DP structural stops: {m5_path}", flush=True)
-        m5_bars = pd.read_parquet(m5_path)
-        repaired_dp_plans, stop_repair_audit = reanchor_invalid_dp_stops_to_m5_structure(
-            invalid_dp_plans,
-            m5_bars,
-            lookback_bars=12,
-            stop_buffer_price=0.02,
-        )
-        repaired_ids = set(repaired_dp_plans["setup_id"].astype(str))
-        unresolved_ids = set(invalid_dp_plans["setup_id"].astype(str)) - repaired_ids
-        invalid_dp_plans_remaining = invalid_dp_plans.loc[
-            invalid_dp_plans["setup_id"].astype(str).isin(unresolved_ids)
-        ].copy()
-        dp_plans = pd.concat([dp_plans_valid, repaired_dp_plans], ignore_index=True, sort=False)
-        dp_plans = dp_plans.sort_values(["entry_time", "setup_id"]).reset_index(drop=True)
-        print(
-            f"DP plans re-anchored to M5 structure={len(repaired_dp_plans):,}; "
-            f"still excluded after audit={len(invalid_dp_plans_remaining):,}.",
-            flush=True,
-        )
-    else:
-        invalid_dp_plans_remaining = invalid_dp_plans.copy()
-        dp_plans = dp_plans_valid.copy()
-        stop_repair_audit = stop_repair_audit.copy()
-        stop_repair_audit["repair_status"] = "excluded_baseline"
-        stop_repair_audit["repair_reason"] = stop_repair_audit.get(
-            "stop_validation_reason", pd.Series("wrong_side_stop", index=stop_repair_audit.index)
-        )
-    dp_selected_counts = {
-        label: int(
-            (
-                dp_plans_selected["entry_time"].ge(start)
-                & dp_plans_selected["entry_time"].lt(end)
-            ).sum()
-        )
-        for label, start, end in yearly_windows()
-    }
+    dp_plans = select_david_paul_plans(saved_plans, start=START, end=END)
     dp_counts = {
         label: int(
             (dp_plans["entry_time"].ge(start) & dp_plans["entry_time"].lt(end)).sum()
         )
         for label, start, end in yearly_windows()
     }
-    invalid_dp_counts = {
-        label: int(
-            (
-                pd.to_datetime(invalid_dp_plans["entry_time"], utc=True).ge(start)
-                & pd.to_datetime(invalid_dp_plans["entry_time"], utc=True).lt(end)
-            ).sum()
-        )
-        for label, start, end in yearly_windows()
-    }
-    invalid_dp_remaining_counts = {
-        label: int(
-            (
-                pd.to_datetime(invalid_dp_plans_remaining["entry_time"], utc=True).ge(start)
-                & pd.to_datetime(invalid_dp_plans_remaining["entry_time"], utc=True).lt(end)
-            ).sum()
-        )
-        for label, start, end in yearly_windows()
-    }
-    audit_path = out_root / "dp_invalid_stop_plans_audit.csv"
-    engine._atomic_csv(audit_path, stop_repair_audit)
-    engine._atomic_csv(
-        out_root / "dp_invalid_stop_plans_excluded.csv",
-        invalid_dp_plans_remaining,
-    )
-    print(
-        f"DP source plans={len(dp_plans_selected):,}; executable DP plans={len(dp_plans):,}; "
-        f"wrong-side source stops={len(invalid_dp_plans):,}; "
-        f"re-anchored={len(repaired_dp_plans):,}; still excluded={len(invalid_dp_plans_remaining):,}.",
-        flush=True,
-    )
 
     print("Loading saved two-year TFB signals; no signal generation will be rerun.", flush=True)
     saved_tfb_signals = pd.read_parquet(tfb_signals_path)
@@ -813,11 +504,8 @@ def main() -> int:
         "news_2024_2025": early_news_path,
         "news_2025_2026": current_news_path,
     }
-    if args.invalid_dp_stop_policy == "m5_12bar_structure":
-        input_paths["m5_stop_bars"] = m5_path
     code_paths = (
         Path(__file__),
-        ROOT / "src" / "trading_system" / "strategy_v33" / "orchestrator.py",
         ROOT / "scripts" / "combined_pa_no_h1_rejection_dp_tfb_experiment.py",
         ROOT / "src" / "trading_system" / "backtesting" / "portfolio.py",
         ROOT / "src" / "trading_system" / "strategy_v33" / "trend_following_breakout.py",
@@ -833,16 +521,6 @@ def main() -> int:
                 "start_inclusive": start.isoformat(),
                 "end_exclusive": end.isoformat(),
                 "dp_plan_count": dp_counts[label],
-                "dp_source_plan_count": dp_selected_counts[label],
-                "dp_invalid_stop_plans_found": invalid_dp_counts[label],
-                "dp_invalid_stop_plans_reanchored": int(
-                    (
-                        stop_repair_audit.get("repair_status", pd.Series(dtype=str)).eq("reanchored")
-                        & pd.to_datetime(stop_repair_audit.get("entry_time", pd.Series(dtype="datetime64[ns, UTC]")), utc=True, errors="coerce").ge(start)
-                        & pd.to_datetime(stop_repair_audit.get("entry_time", pd.Series(dtype="datetime64[ns, UTC]")), utc=True, errors="coerce").lt(end)
-                    ).sum()
-                ),
-                "dp_invalid_stop_plans_excluded": invalid_dp_remaining_counts[label],
                 "tfb_signal_count": tfb_counts[label],
                 "account_resets": False,
             }
@@ -865,26 +543,13 @@ def main() -> int:
             "commission_schedule": "existing historical portfolio schedule",
             "sizing_basis": "marked equity immediately before each entry; exactly one risk tier at 1%",
             "annual_metrics_basis": "closed trades grouped by exit_time; one continuous account across the boundary",
-            "invalid_dp_stop_policy": args.invalid_dp_stop_policy,
-            "m5_stop_lookback_bars": 12 if args.invalid_dp_stop_policy == "m5_12bar_structure" else None,
-            "m5_stop_buffer_price": 0.02 if args.invalid_dp_stop_policy == "m5_12bar_structure" else None,
         },
         "data_coverage": data_coverage,
         "input_counts": {
             "saved_plan_source_rows": int(len(saved_plans)),
-            "david_paul_plans_selected_before_stop_validation": int(len(dp_plans_selected)),
             "david_paul_plans_used": int(len(dp_plans)),
-            "david_paul_invalid_stop_plans_found": int(len(invalid_dp_plans)),
-            "david_paul_invalid_stop_plans_reanchored": int(
-                stop_repair_audit.get("repair_status", pd.Series(dtype=str)).eq("reanchored").sum()
-            ),
-            "david_paul_invalid_stop_plans_excluded": int(len(invalid_dp_plans_remaining)),
-            "invalid_dp_stop_policy": args.invalid_dp_stop_policy,
-            "m5_stop_source_path": str(m5_path) if args.invalid_dp_stop_policy == "m5_12bar_structure" else None,
-            "non_dp_plan_rows_excluded": int(len(saved_plans) - len(dp_plans_selected)),
-            "david_paul_selected_plan_counts_by_year": dp_selected_counts,
+            "non_dp_plan_rows_excluded": int(len(saved_plans) - len(dp_plans)),
             "david_paul_plan_counts_by_year": dp_counts,
-            "david_paul_invalid_stop_counts_by_year": invalid_dp_counts,
             "saved_tfb_source_rows": int(len(saved_tfb_signals)),
             "tfb_signals_used": int(len(tfb_signals)),
             "tfb_signal_counts_by_year": tfb_counts,
@@ -917,8 +582,6 @@ def main() -> int:
             "strategy_metrics.csv",
             "monthly_performance.csv",
             "yearly_performance.csv",
-            "dp_invalid_stop_plans_audit.csv",
-            "dp_invalid_stop_plans_excluded.csv",
             "report.md",
             "run_manifest.json",
         ],
@@ -975,8 +638,6 @@ def main() -> int:
             "## Notes",
             "",
             "- The saved plan source contains PA and DP plans; this run filters and passes DP plans only.",
-        f"- DP plans selected from source: {len(dp_plans_selected):,}; excluded before replay because the divergence-pivot stop was on the wrong side or prices were invalid: {len(invalid_dp_plans):,}.",
-        "- Every excluded DP plan is recorded in dp_invalid_stop_plans_excluded.csv; no stop is moved or widened to force a trade.",
             "- TFB signals are loaded from the exact saved signal file listed in the manifest. Only H4 ATR values needed for trailing-stop management are recalculated from H4 bars.",
             "- Both news datasets from the previous continuous replay are merged and overlapping events are deduplicated before normalization.",
             "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
@@ -993,13 +654,7 @@ def main() -> int:
     print(f"PERIOD={START.isoformat()} -> {END.isoformat()} (end-exclusive)")
     print(f"INITIAL_CAPITAL=USD {INITIAL_CAPITAL:,.2f}")
     print("RISK_PER_TRADE=1.00%; AGGREGATE_OPEN_RISK_CAP=None; TFB_CONCURRENT_POSITION_CAP=None")
-    print(f"INVALID_DP_STOP_POLICY={args.invalid_dp_stop_policy}")
-    print(
-        f"DP_PLANS_SELECTED={len(dp_plans_selected):,}; DP_PLANS_EXECUTABLE={len(dp_plans):,}; "
-        f"DP_INVALID_STOP_FOUND={len(invalid_dp_plans):,}; DP_STOP_REANCHORED={len(repaired_dp_plans):,}; "
-        f"DP_INVALID_STOP_STILL_EXCLUDED={len(invalid_dp_plans_remaining):,}; "
-        f"SAVED_TFB_SIGNALS={len(tfb_signals):,}; NEWS_ROWS={len(news):,}"
-    )
+    print(f"DP_PLANS={len(dp_plans):,}; SAVED_TFB_SIGNALS={len(tfb_signals):,}; NEWS_ROWS={len(news):,}")
     print(
         f"CLOSED_TRADES={portfolio_metrics.get('closed_trades', 0):,}; "
         f"NET_PNL=USD {portfolio_metrics.get('net_pnl', 0.0):,.2f}; "

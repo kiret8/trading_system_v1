@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,12 +17,9 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from scripts import combined_pa_no_h1_rejection_dp_tfb_experiment as engine
-from trading_system.fundamental.replay import prepare_daily_context, prepare_news_events
+from trading_system.fundamental.replay import prepare_news_events
 from trading_system.strategy_v33.trend_following_breakout import (
     TrendFollowingBreakoutConfig,
-    attach_fundamental_context,
-    d1_regime_table,
-    generate_signals,
     h4_breakout_table,
 )
 
@@ -32,17 +28,27 @@ MID = pd.Timestamp("2025-09-10T00:00:00Z")
 END = pd.Timestamp("2026-09-10T00:00:00Z")
 INITIAL_CAPITAL = 25_000.0
 RISK_FRACTION = 0.01
-AGGREGATE_OPEN_RISK_CAP = 0.04
+AGGREGATE_OPEN_RISK_CAP: float | None = None
+BREAKOUT_MAX_POSITIONS: int | None = None
 ENTRY_SLIPPAGE_PRICE = 0.02
 DP_STRATEGY = "david_paul_reverse_divergence"
 TFB_STRATEGY = engine.BREAKOUT_NAME
 STRATEGIES = (DP_STRATEGY, TFB_STRATEGY)
+SAVED_ARTIFACT_DIRNAME = "continuous_saved_pa_dp_tfb_20240910_20260910_1pct_uncapped"
 EXPERIMENT_ID = "dp_tfb_two_year_25k_1pct_risk_cap4_20240910_20260910"
 
 
+def main_repo_root() -> Path:
+    return ROOT.parents[1] / "trading_system_v1"
+
+
 def default_data_root() -> Path:
-    shared_repo_data = ROOT.parents[1] / "trading_system_v1" / "data"
+    shared_repo_data = main_repo_root() / "data"
     return shared_repo_data if shared_repo_data.is_dir() else ROOT / "data"
+
+
+def default_saved_artifact_dir() -> Path:
+    return main_repo_root() / "outputs" / SAVED_ARTIFACT_DIRNAME
 
 
 def sha256_file(path: Path) -> str:
@@ -96,14 +102,69 @@ def select_david_paul_plans(
     return selected.sort_values(["entry_time", "setup_id"]).reset_index(drop=True)
 
 
+def select_breakout_signals(
+    signals: pd.DataFrame,
+    *,
+    start: pd.Timestamp = START,
+    end: pd.Timestamp = END,
+) -> pd.DataFrame:
+    """Validate and select the already-saved TFB signals for the two-year window."""
+    required = {"signal_id", "direction", "signal_time", "signal_close", "atr"}
+    missing = required - set(signals.columns)
+    if missing:
+        raise ValueError(f"Saved TFB signals are missing required columns: {sorted(missing)}")
+
+    selected = signals.copy()
+    selected["signal_id"] = selected["signal_id"].astype(str)
+    selected["direction"] = selected["direction"].astype(str).str.strip().str.lower()
+    selected["signal_time"] = pd.to_datetime(selected["signal_time"], utc=True, errors="raise")
+    selected["signal_close"] = pd.to_numeric(selected["signal_close"], errors="raise")
+    selected["atr"] = pd.to_numeric(selected["atr"], errors="raise")
+    selected = selected.loc[
+        selected["signal_time"].ge(pd.Timestamp(start))
+        & selected["signal_time"].lt(pd.Timestamp(end))
+    ].copy()
+
+    if selected["signal_id"].duplicated().any():
+        duplicate_ids = selected.loc[
+            selected["signal_id"].duplicated(keep=False), "signal_id"
+        ].tolist()
+        raise ValueError(f"Duplicate saved TFB signal_id values: {duplicate_ids[:10]}")
+    if not selected["direction"].isin(["long", "short"]).all():
+        raise ValueError("Saved TFB signals contain unsupported directions; expected long/short.")
+    if not pd.to_numeric(selected["atr"], errors="coerce").gt(0).all():
+        raise ValueError("Saved TFB signals contain a missing or non-positive ATR.")
+    if selected.empty:
+        raise ValueError(
+            f"No saved TFB signals found in [{pd.Timestamp(start)}, {pd.Timestamp(end)})."
+        )
+    return selected.sort_values(["signal_time", "signal_id"]).reset_index(drop=True)
+
+
+def combine_news_frames(early: pd.DataFrame, recent: pd.DataFrame) -> pd.DataFrame:
+    """Join the two source datasets used by the prior continuous replay, removing overlap."""
+    combined = pd.concat([early, recent], ignore_index=True, sort=False)
+    identity_columns = [
+        column
+        for column in ("published_at", "event_at", "currency", "impact", "title")
+        if column in combined.columns
+    ]
+    if len(identity_columns) >= 3:
+        combined = combined.drop_duplicates(subset=identity_columns, keep="last")
+    else:
+        combined = combined.drop_duplicates()
+    return combined.reset_index(drop=True)
+
+
 def build_execution_config() -> engine.SharedExecutionConfig:
-    """Fixed 1% per-entry risk with the existing 4% aggregate open-risk cap."""
+    """Fixed 1% risk per entry, with no aggregate cap or TFB concurrency cap."""
     return engine.SharedExecutionConfig(
         initial_capital=INITIAL_CAPITAL,
         risk_fraction=RISK_FRACTION,
         risk_tiers=(RISK_FRACTION,),
         max_total_open_risk=AGGREGATE_OPEN_RISK_CAP,
         entry_slippage_price=ENTRY_SLIPPAGE_PRICE,
+        breakout_max_positions=BREAKOUT_MAX_POSITIONS,
     )
 
 
@@ -235,16 +296,43 @@ def _yearly_rows(trades: pd.DataFrame) -> list[dict[str, Any]]:
 
 
 def _parse_args() -> argparse.Namespace:
+    saved_dir = default_saved_artifact_dir()
+    data_root = default_data_root()
     parser = argparse.ArgumentParser(
         description=(
-            "Two-year continuous portfolio replay using only David Paul and Trend Following "
-            "Breakout, with $25,000 starting equity and fixed 1% risk per entry."
+            "Two-year continuous replay using only saved David Paul plans and saved TFB signals, "
+            "with USD 25,000 starting equity and fixed 1% risk per entry."
         )
     )
-    parser.add_argument("--data-root", type=Path, default=default_data_root())
-    parser.add_argument("--input-dir", type=Path, default=None)
-    parser.add_argument("--news-path", type=Path, default=None)
-    parser.add_argument("--daily-context-path", type=Path, default=None)
+    parser.add_argument("--data-root", type=Path, default=data_root)
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=data_root / "processed" / "live_mt5_reference_period",
+    )
+    parser.add_argument(
+        "--saved-plans",
+        type=Path,
+        default=saved_dir / "pa_dp_saved_plans_used.parquet",
+    )
+    parser.add_argument(
+        "--tfb-signals",
+        type=Path,
+        default=saved_dir / "tfb_signals_from_saved_bars.parquet",
+    )
+    parser.add_argument(
+        "--news-2024-2025-path",
+        type=Path,
+        default=data_root
+        / "processed"
+        / "fundamental_20240910_20250910"
+        / "news_events_true_replay_20240910_20250910.parquet",
+    )
+    parser.add_argument(
+        "--news-path",
+        type=Path,
+        default=data_root / "processed" / "fundamental" / "news_events_true_replay.parquet",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -257,36 +345,33 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:
     args = _parse_args()
     data_root = args.data_root.expanduser().resolve()
-    input_dir = (
-        args.input_dir.expanduser().resolve()
-        if args.input_dir
-        else data_root / "processed" / "live_mt5_reference_period"
-    )
-    news_path = (
-        args.news_path.expanduser().resolve()
-        if args.news_path
-        else data_root / "processed" / "fundamental" / "news_events_true_replay.parquet"
-    )
-    daily_context_path = (
-        args.daily_context_path.expanduser().resolve()
-        if args.daily_context_path
-        else data_root / "processed" / "fundamental" / "gdelt_daily_context.parquet"
-    )
+    input_dir = args.input_dir.expanduser().resolve()
+    saved_plans_path = args.saved_plans.expanduser().resolve()
+    tfb_signals_path = args.tfb_signals.expanduser().resolve()
+    early_news_path = args.news_2024_2025_path.expanduser().resolve()
+    current_news_path = args.news_path.expanduser().resolve()
 
-    generator_path = ROOT / "scripts" / "simulate_final_causal_portfolio_backtest.py"
-    if not generator_path.is_file():
-        raise FileNotFoundError(f"Cannot find the causal plan generator: {generator_path}")
-    for path in (news_path, daily_context_path):
-        if not path.is_file():
-            raise FileNotFoundError(f"Required causal context input is missing: {path}")
-
-    data_coverage: dict[str, Any] = {}
-    for timeframe in ("M1", "M5", "M15", "H1", "H4", "D1"):
-        data_coverage[timeframe] = _coverage(
-            input_dir / f"XAUUSD_{timeframe}.parquet",
-            start=START,
-            end=END,
+    m1_path = input_dir / "XAUUSD_M1.parquet"
+    h4_path = input_dir / "XAUUSD_H4.parquet"
+    required_paths = (
+        saved_plans_path,
+        tfb_signals_path,
+        m1_path,
+        h4_path,
+        early_news_path,
+        current_news_path,
+    )
+    missing = [str(path) for path in required_paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing required saved replay inputs. This runner will not regenerate them:\n"
+            + "\n".join(missing)
         )
+
+    data_coverage = {
+        "M1": _coverage(m1_path, start=START, end=END),
+        "H4": _coverage(h4_path, start=START, end=END),
+    }
 
     out_root = (
         args.output_dir.expanduser().resolve()
@@ -301,119 +386,66 @@ def main() -> int:
             "this runner never overwrites a previous experiment."
         )
     out_root.mkdir(parents=True, exist_ok=False)
-    plan_generation_dir = out_root / "plan_generation"
 
-    generator_command = [
-        sys.executable,
-        str(generator_path),
-        "--input-dir",
-        str(input_dir),
-        "--start",
-        START.isoformat(),
-        "--end",
-        END.isoformat(),
-        "--initial-capital",
-        f"{INITIAL_CAPITAL:g}",
-        "--risk-fraction",
-        f"{RISK_FRACTION:g}",
-        "--max-total-open-risk",
-        f"{AGGREGATE_OPEN_RISK_CAP:g}",
-        "--entry-slippage",
-        f"{ENTRY_SLIPPAGE_PRICE:g}",
-        "--spread-model",
-        "standard-12-14",
-        "--news-path",
-        str(news_path),
-        "--daily-context-path",
-        str(daily_context_path),
-        "--output-dir",
-        str(plan_generation_dir),
-        "--plans-only",
-    ]
-    print("PHASE 1/2: Generate causal production plans for the complete two-year window.", flush=True)
-    print("The generator creates a plan artifact; its PA/trendline trade results are not part of this test.", flush=True)
-    print("COMMAND=" + subprocess.list2cmdline(generator_command), flush=True)
-    completed = subprocess.run(generator_command, cwd=ROOT, check=False)
-    if completed.returncode != 0:
-        raise SystemExit(
-            f"Causal plan generation failed with exit code {completed.returncode}. "
-            f"Partial files, if any, were preserved in {out_root}."
-        )
-
-    plans_path = plan_generation_dir / "generated_production_trade_plans.parquet"
-    if not plans_path.is_file():
-        raise FileNotFoundError(f"Plan generator did not create the expected artifact: {plans_path}")
-    all_plans = pd.read_parquet(plans_path)
-    dp_plans = select_david_paul_plans(all_plans, start=START, end=END)
+    print("Loading saved annual DP plans; retaining only DP rows.", flush=True)
+    saved_plans = pd.read_parquet(saved_plans_path)
+    dp_plans = select_david_paul_plans(saved_plans, start=START, end=END)
     dp_counts = {
         label: int(
-            (
-                dp_plans["entry_time"].ge(start)
-                & dp_plans["entry_time"].lt(end)
-            ).sum()
+            (dp_plans["entry_time"].ge(start) & dp_plans["entry_time"].lt(end)).sum()
         )
         for label, start, end in yearly_windows()
     }
-    if any(count == 0 for count in dp_counts.values()):
+
+    print("Loading saved two-year TFB signals; no signal generation will be rerun.", flush=True)
+    saved_tfb_signals = pd.read_parquet(tfb_signals_path)
+    tfb_signals = select_breakout_signals(saved_tfb_signals, start=START, end=END)
+    tfb_counts = {
+        label: int(
+            (tfb_signals["signal_time"].ge(start) & tfb_signals["signal_time"].lt(end)).sum()
+        )
+        for label, start, end in yearly_windows()
+    }
+    if any(dp_counts[label] == 0 or tfb_counts[label] == 0 for label, _, _ in yearly_windows()):
         raise RuntimeError(
-            "At least one annual slice has zero David Paul plans. "
-            f"Counts by period: {dp_counts}. Inspect the generated plans and data coverage before trusting results."
+            "At least one strategy has zero saved inputs in one annual slice. "
+            f"DP plans by year: {dp_counts}; TFB signals by year: {tfb_counts}."
         )
 
-    m1_path = input_dir / "XAUUSD_M1.parquet"
-    h4_path = input_dir / "XAUUSD_H4.parquet"
-    d1_path = input_dir / "XAUUSD_D1.parquet"
+    print("Loading M1, H4 ATR, and the two news datasets used by the previous replay.", flush=True)
     m1 = pd.read_parquet(m1_path)
     m1["timestamp"] = pd.to_datetime(m1["timestamp"], utc=True, errors="raise")
     m1["spread"] = engine.standard_account_spread_points(m1["timestamp"])
 
     h4 = pd.read_parquet(h4_path)
-    d1 = pd.read_parquet(d1_path)
-    for frame in (h4, d1):
-        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="raise")
+    h4["timestamp"] = pd.to_datetime(h4["timestamp"], utc=True, errors="raise")
     h4 = h4.loc[h4["timestamp"].lt(END)].copy()
-    d1 = d1.loc[d1["timestamp"].lt(END)].copy()
-
-    news = prepare_news_events(pd.read_parquet(news_path))
-    daily_context = prepare_daily_context(pd.read_parquet(daily_context_path))
-    if news.empty:
-        raise RuntimeError(f"Prepared causal news table is empty: {news_path}")
-    if daily_context.empty:
-        raise RuntimeError(f"Prepared daily context table is empty: {daily_context_path}")
-
-    breakout_config = TrendFollowingBreakoutConfig(
-        initial_capital=INITIAL_CAPITAL,
-        risk_fraction=RISK_FRACTION,
-        max_total_open_risk=AGGREGATE_OPEN_RISK_CAP,
-        max_open_positions=1,
-        entry_locks_enabled=True,
-        entry_slippage_price=ENTRY_SLIPPAGE_PRICE,
-        commission_rate_override=None,
-    )
-    d1_table = d1_regime_table(d1, breakout_config)
+    # The saved TFB signals are reused. Only the completed-H4 ATR series needed for
+    # trailing-stop management is recalculated from the small H4 bar frame.
+    breakout_config = TrendFollowingBreakoutConfig()
     h4_table = h4_breakout_table(h4, breakout_config)
-    breakout_signals, breakout_signal_stats = generate_signals(
-        d1_table, h4_table, start=START, end=END
-    )
-    breakout_signals = attach_fundamental_context(
-        breakout_signals,
-        news,
-        daily_context=daily_context,
-        lookback_hours=72,
-    )
+    h4_atr = h4_table[["close_time", "atr"]].copy()
 
-    # The reused research event loop reads these globals for temporal filtering/monthly rows.
+    early_news_raw = pd.read_parquet(early_news_path)
+    current_news_raw = pd.read_parquet(current_news_path)
+    combined_news_raw = combine_news_frames(early_news_raw, current_news_raw)
+    news = prepare_news_events(combined_news_raw)
+    if news.empty:
+        raise RuntimeError(
+            "Combined two-period news dataset is empty after prepare_news_events."
+        )
+
     engine.START = START
     engine.END = END
     engine.STRATEGY_ORDER = STRATEGIES
     execution_config = build_execution_config()
 
-    print("PHASE 2/2: Replay only David Paul + Trend Following Breakout.", flush=True)
+    print("Running M1 portfolio replay using the saved DP plans and saved TFB signals.", flush=True)
     equity, trades, replay_result = engine.run_shared_replay(
         dp_plans,
-        breakout_signals,
+        tfb_signals,
         m1=m1,
-        h4_atr=h4_table[["close_time", "atr"]],
+        h4_atr=h4_atr,
         news_events=news,
         config=execution_config,
         strategies=set(STRATEGIES),
@@ -427,9 +459,11 @@ def main() -> int:
             "risk_tiers": [RISK_FRACTION],
             "risk_policy": "strict_fixed_risk_no_escalation",
             "aggregate_open_risk_cap_fraction": AGGREGATE_OPEN_RISK_CAP,
+            "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
             "strategies_in_test": list(STRATEGIES),
         }
     )
+
     strategy_metrics = _strategy_rows(trades)
     monthly_rows = engine._monthly_rows(
         trades,
@@ -463,19 +497,17 @@ def main() -> int:
     engine._atomic_csv(out_root / "yearly_performance.csv", pd.DataFrame(yearly_metrics))
 
     input_paths = {
-        "generated_production_plans": plans_path,
+        "saved_pa_dp_plan_source": saved_plans_path,
+        "saved_tfb_signal_source": tfb_signals_path,
         "m1": m1_path,
-        "d1": d1_path,
         "h4": h4_path,
-        "news": news_path,
-        "daily_context": daily_context_path,
+        "news_2024_2025": early_news_path,
+        "news_2025_2026": current_news_path,
     }
     code_paths = (
         Path(__file__),
-        generator_path,
         ROOT / "scripts" / "combined_pa_no_h1_rejection_dp_tfb_experiment.py",
         ROOT / "src" / "trading_system" / "backtesting" / "portfolio.py",
-        ROOT / "src" / "trading_system" / "strategy_v33" / "orchestrator.py",
         ROOT / "src" / "trading_system" / "strategy_v33" / "trend_following_breakout.py",
         ROOT / "src" / "trading_system" / "fundamental" / "replay.py",
     )
@@ -489,6 +521,7 @@ def main() -> int:
                 "start_inclusive": start.isoformat(),
                 "end_exclusive": end.isoformat(),
                 "dp_plan_count": dp_counts[label],
+                "tfb_signal_count": tfb_counts[label],
                 "account_resets": False,
             }
             for label, start, end in yearly_windows()
@@ -500,6 +533,7 @@ def main() -> int:
             "risk_tiers": [RISK_FRACTION],
             "risk_policy": "strict_fixed_risk_no_escalation",
             "aggregate_open_risk_cap": AGGREGATE_OPEN_RISK_CAP,
+            "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
             "strategies_in_test": list(STRATEGIES),
             "price_action_included": False,
             "trendline_break_included": False,
@@ -507,18 +541,24 @@ def main() -> int:
             "entry_slippage_price": ENTRY_SLIPPAGE_PRICE,
             "commission_rate_override": None,
             "commission_schedule": "existing historical portfolio schedule",
-            "breakout_max_concurrent_positions": 1,
             "sizing_basis": "marked equity immediately before each entry; exactly one risk tier at 1%",
-            "annual_metrics_basis": "closed trades grouped by exit_time; account equity is continuous across the boundary",
+            "annual_metrics_basis": "closed trades grouped by exit_time; one continuous account across the boundary",
         },
         "data_coverage": data_coverage,
-        "plan_counts": {
-            "all_generated_production_plans": int(len(all_plans)),
+        "input_counts": {
+            "saved_plan_source_rows": int(len(saved_plans)),
             "david_paul_plans_used": int(len(dp_plans)),
-            "plans_from_other_strategies_excluded": int(len(all_plans) - len(dp_plans)),
+            "non_dp_plan_rows_excluded": int(len(saved_plans) - len(dp_plans)),
             "david_paul_plan_counts_by_year": dp_counts,
-            "breakout_signals_generated": int(len(breakout_signals)),
-            "breakout_signal_statistics": breakout_signal_stats,
+            "saved_tfb_source_rows": int(len(saved_tfb_signals)),
+            "tfb_signals_used": int(len(tfb_signals)),
+            "tfb_signal_counts_by_year": tfb_counts,
+            "news_early_source_rows": int(len(early_news_raw)),
+            "news_current_source_rows": int(len(current_news_raw)),
+            "combined_news_rows_after_overlap_dedup": int(len(combined_news_raw)),
+            "prepared_news_rows": int(len(news)),
+            "m1_bars_in_source": int(len(m1)),
+            "h4_bars_in_source": int(len(h4)),
         },
         "input_hashes": {
             name: {"path": str(path.resolve()), "sha256": sha256_file(path)}
@@ -529,9 +569,8 @@ def main() -> int:
             for path in code_paths
             if path.is_file()
         },
-        "plan_generation_command": generator_command,
-        "plan_generation_mode": "plans-only; no portfolio simulation of generated PA/trendline plans",
-        "plan_generation_trade_results_used_for_test": False,
+        "saved_signal_reuse": True,
+        "causal_m5_reconstruction_rerun": False,
         "portfolio_metrics": portfolio_metrics,
         "strategy_metrics": strategy_metrics,
         "replay_result": replay_result,
@@ -552,14 +591,16 @@ def main() -> int:
     report = [
         "# Two-year DP + TFB portfolio experiment",
         "",
-        f"- Period: **{START.isoformat()}** to **{END.isoformat()}** (end exclusive).",
-        f"- Initial capital: **USD {INITIAL_CAPITAL:,.2f}**.",
-        f"- Risk per trade: **{RISK_FRACTION:.2%} fixed**, no adaptive escalation.",
-        f"- Aggregate open-risk cap: **{AGGREGATE_OPEN_RISK_CAP:.2%}**.",
-        "- Strategies: **David Paul Reverse Divergence + Trend Following Breakout only**.",
-        "- Price Action and Trendline Break trades are excluded from the tested portfolio.",
+        f"- Period: {START.isoformat()} to {END.isoformat()} (end exclusive).",
+        f"- Initial capital: USD {INITIAL_CAPITAL:,.2f}.",
+        f"- Risk per trade: {RISK_FRACTION:.2%} fixed; no adaptive escalation.",
+        "- Aggregate open-risk cap: none, matching the prior saved DP + TFB replay.",
+        "- TFB concurrent-position cap: none, matching the prior saved DP + TFB replay.",
+        "- Strategies: David Paul Reverse Divergence + Trend Following Breakout only.",
+        "- PA and Trendline Break trades are excluded from the measured portfolio.",
+        "- Reuses the previously saved two-year DP plans and TFB signal file; does not rerun 141,724 M5 causal cycles.",
         "- The account runs continuously across both annual slices; capital is not reset at the year boundary.",
-        "- Annual summaries assign closed trades by exit time. Full methodology and input hashes are in **run_manifest.json**.",
+        "- Annual summaries assign closed trades by exit time. Full methodology and input hashes are in run_manifest.json.",
         "",
         "## Combined portfolio",
         "",
@@ -596,10 +637,12 @@ def main() -> int:
             "",
             "## Notes",
             "",
-            "- Causal plan generation can emit other production strategy plans as intermediate artifacts, but the measured portfolio replay receives only David Paul plans and TFB signals; the generator is in plans-only mode and does not simulate a PA/trendline portfolio.",
-            "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, minimum lot constraints, and the existing M1 execution engine are retained.",
-            "- The aggregate open-risk cap is separate from the 1% per-trade sizing rule and is fixed at 4% for this run.",
-            "- This is a backtest, not evidence of live-trading profitability or margin safety; broker margin/stop-out is not modeled by the reused research engine.",
+            "- The saved plan source contains PA and DP plans; this run filters and passes DP plans only.",
+            "- TFB signals are loaded from the exact saved signal file listed in the manifest. Only H4 ATR values needed for trailing-stop management are recalculated from H4 bars.",
+            "- Both news datasets from the previous continuous replay are merged and overlapping events are deduplicated before normalization.",
+            "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
+            "- There is no aggregate open-risk cap: 1% is the per-entry sizing target, not a total portfolio exposure limit.",
+            "- This is a backtest; broker margin/stop-out and financing are not modeled by the reused research engine.",
             "",
             f"Output directory: {out_root.resolve()}",
             "",
@@ -610,8 +653,8 @@ def main() -> int:
     print("\n=== TWO-YEAR DP + TFB RESULTS ===")
     print(f"PERIOD={START.isoformat()} -> {END.isoformat()} (end-exclusive)")
     print(f"INITIAL_CAPITAL=USD {INITIAL_CAPITAL:,.2f}")
-    print(f"RISK_PER_TRADE={RISK_FRACTION:.2%}; AGGREGATE_OPEN_RISK_CAP={AGGREGATE_OPEN_RISK_CAP:.2%}")
-    print(f"DP_PLANS={len(dp_plans):,}; TFB_SIGNALS={len(breakout_signals):,}")
+    print("RISK_PER_TRADE=1.00%; AGGREGATE_OPEN_RISK_CAP=None; TFB_CONCURRENT_POSITION_CAP=None")
+    print(f"DP_PLANS={len(dp_plans):,}; SAVED_TFB_SIGNALS={len(tfb_signals):,}; NEWS_ROWS={len(news):,}")
     print(
         f"CLOSED_TRADES={portfolio_metrics.get('closed_trades', 0):,}; "
         f"NET_PNL=USD {portfolio_metrics.get('net_pnl', 0.0):,.2f}; "

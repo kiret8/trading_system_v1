@@ -292,7 +292,7 @@ class SharedExecutionConfig:
     timezone: str = "Europe/Skopje"
     breakout_atr_stop: float = 2.0
     breakout_trail_atr: float = 3.0
-    breakout_max_positions: int = 1
+    breakout_max_positions: int | None = 1
 
     def __post_init__(self) -> None:
         if self.initial_capital <= 0:
@@ -312,6 +312,8 @@ class SharedExecutionConfig:
             raise ValueError("volume_step and volume_min must be positive")
         if self.entry_slippage_price < 0:
             raise ValueError("entry_slippage_price must be non-negative")
+        if self.breakout_max_positions is not None and self.breakout_max_positions < 1:
+            raise ValueError("breakout_max_positions must be None or a positive integer")
 
     def engine_config(self) -> PortfolioBacktestConfig:
         return PortfolioBacktestConfig(
@@ -964,7 +966,11 @@ def run_shared_replay(
                 decision.update(status=skip_status, reason=why)
                 trade_rows.append(decision)
                 continue
-            if candidate["kind"] == "breakout" and breakout_active >= config.breakout_max_positions:
+            if (
+                candidate["kind"] == "breakout"
+                and config.breakout_max_positions is not None
+                and breakout_active >= config.breakout_max_positions
+            ):
                 decision.update(
                     status="skipped_breakout_position_already_open",
                     reason="breakout_max_concurrent_positions",

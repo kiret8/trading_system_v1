@@ -11,19 +11,22 @@ from scripts.dp_tfb_two_year_25k_1pct_experiment import (
     START,
     TFB_STRATEGY,
     build_execution_config,
+    combine_news_frames,
+    select_breakout_signals,
     select_david_paul_plans,
     summarize_closed_trades,
     yearly_windows,
 )
 
 
-def test_execution_config_is_fixed_one_percent_with_four_percent_portfolio_cap():
+def test_execution_config_is_fixed_one_percent_and_matches_uncapped_prior_replay():
     config = build_execution_config()
 
     assert config.initial_capital == 25_000.0
     assert config.risk_fraction == 0.01
     assert config.risk_tiers == (0.01,)
-    assert config.max_total_open_risk == 0.04
+    assert config.max_total_open_risk is None
+    assert config.breakout_max_positions is None
 
 
 def test_two_year_period_is_continuous_and_split_into_two_annual_slices():
@@ -123,3 +126,65 @@ def test_closed_trade_summary_computes_pnl_win_rate_profit_factor_and_r():
     assert result["win_rate"] == 0.5
     assert result["profit_factor"] == 2.0
     assert result["expectancy_r"] == 0.5
+
+
+def test_select_breakout_signals_only_keeps_unique_signals_inside_period():
+    signals = pd.DataFrame(
+        [
+            {
+                "signal_id": "tfb-in-range",
+                "direction": "long",
+                "signal_time": START,
+                "signal_close": 2500.0,
+                "atr": 10.0,
+            },
+            {
+                "signal_id": "tfb-at-end",
+                "direction": "short",
+                "signal_time": END,
+                "signal_close": 2500.0,
+                "atr": 10.0,
+            },
+        ]
+    )
+
+    selected = select_breakout_signals(signals)
+
+    assert selected["signal_id"].tolist() == ["tfb-in-range"]
+
+
+def test_select_breakout_signals_rejects_invalid_atr_and_duplicate_ids():
+    base = {
+        "signal_id": "tfb-1",
+        "direction": "long",
+        "signal_time": START,
+        "signal_close": 2500.0,
+        "atr": 10.0,
+    }
+    with pytest.raises(ValueError, match="Duplicate saved TFB signal_id"):
+        select_breakout_signals(pd.DataFrame([base, base]))
+
+    bad_atr = {**base, "signal_id": "tfb-2", "atr": 0.0}
+    with pytest.raises(ValueError, match="non-positive ATR"):
+        select_breakout_signals(pd.DataFrame([bad_atr]))
+
+
+def test_combine_news_frames_removes_overlapping_source_rows():
+    early = pd.DataFrame(
+        [
+            {"published_at": "2025-01-01T00:00:00Z", "event_at": None, "currency": "USD", "impact": "high", "title": "Fed"},
+            {"published_at": "2025-02-01T00:00:00Z", "event_at": None, "currency": "USD", "impact": "high", "title": "CPI"},
+        ]
+    )
+    recent = pd.DataFrame(
+        [
+            {"published_at": "2025-02-01T00:00:00Z", "event_at": None, "currency": "USD", "impact": "high", "title": "CPI"},
+            {"published_at": "2026-02-01T00:00:00Z", "event_at": None, "currency": "USD", "impact": "high", "title": "FOMC"},
+        ]
+    )
+
+    combined = combine_news_frames(early, recent)
+
+    assert len(combined) == 3
+    assert combined["title"].tolist() == ["Fed", "CPI", "FOMC"]
+

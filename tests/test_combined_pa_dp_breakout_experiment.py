@@ -310,6 +310,36 @@ def test_breakout_concurrency_is_limited_to_one_without_limiting_other_strategie
     ) == 1
 
 
+def test_breakout_concurrency_can_be_unlimited_when_configured_none():
+    bars = _bars([T0, T0 + pd.Timedelta(minutes=1)], [2000.0, 2000.0])
+    signals = [
+        {
+            "signal_id": signal_id,
+            "direction": "long",
+            "signal_time": T0,
+            "signal_close": 2000.0,
+            "atr": 2.0,
+        }
+        for signal_id in ("tfb-unlimited-a", "tfb-unlimited-b")
+    ]
+    h4_atr = pd.DataFrame(
+        [{"close_time": T0 - pd.Timedelta(hours=1), "atr": 2.0}]
+    )
+    config = SharedExecutionConfig(
+        initial_capital=25_000.0,
+        risk_fraction=0.01,
+        risk_tiers=(0.01,),
+        max_total_open_risk=None,
+        breakout_max_positions=None,
+    )
+
+    _, trades, result = _run([], bars, signals=signals, h4_atr=h4_atr, config=config)
+
+    assert result["max_open_positions_observed"] == 2
+    assert trades["status"].tolist().count("open_at_end") == 2
+    assert "skipped_breakout_position_already_open" not in trades["status"].tolist()
+
+
 def test_news_lock_is_scheduled_only_and_t3_exit_applies_to_breakout():
     event_time = pd.Timestamp("2026-01-06T12:00:00Z")
     scheduled = pd.DataFrame(

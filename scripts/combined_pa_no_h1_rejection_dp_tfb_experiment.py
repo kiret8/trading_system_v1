@@ -1384,7 +1384,7 @@ def run_shared_replay(
         "m1_bars_above_4pct_reserved_risk": int(
             equity_frame["reserved_open_risk_fraction_of_marked_equity"].gt(RISK_CAP).sum()
         ),
-        "breakout_max_concurrent_positions": int(config.breakout_max_positions),
+        "breakout_max_concurrent_positions": (int(config.breakout_max_positions) if config.breakout_max_positions is not None else None),
         "strategy_order_same_timestamp": list(STRATEGY_ORDER),
         "breakout_reservation_rule": (
             "Reserve the full initial stop-loss plus estimated entry/stop commissions for the "

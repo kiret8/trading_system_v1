@@ -457,8 +457,42 @@ class StrategyOrchestratorV33:
             trigger,treason=find_execution_trigger(m5,conf.timestamp,o.direction,max_bars=24,allow_next_candle=False,prepared=m5)
             if trigger is None:
                 lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf.timestamp,None,"waiting",treason); continue
-            entry=float(trigger.close); stop=float(o.price_extreme); risk=abs(entry-stop)
-            if risk<=0: continue
+            entry = float(trigger.close)
+            stop = float(o.price_extreme)
+            stop_side_valid = (
+                (o.direction == "bullish" and stop < entry)
+                or (o.direction == "bearish" and stop > entry)
+            )
+            if not np.isfinite(entry) or not np.isfinite(stop) or not stop_side_valid:
+                reason = (
+                    "divergence_pivot_not_valid_at_entry"
+                    if np.isfinite(entry) and np.isfinite(stop)
+                    else "invalid_entry_or_divergence_pivot_price"
+                )
+                lifecycles.append(
+                    SetupLifecycle(
+                        sid,
+                        "david_paul_reverse_divergence",
+                        o.direction,
+                        str(o.setup_tf),
+                        "invalidated",
+                        o.timestamp,
+                        conf.timestamp,
+                        trigger.timestamp,
+                        "rejected",
+                        reason,
+                        {
+                            "stop_basis": "divergence_pivot_extreme",
+                            "entry_price": entry,
+                            "stop_price": stop,
+                            "stop_side_valid": False,
+                        },
+                    )
+                )
+                continue
+            risk = abs(entry - stop)
+            if risk <= 0:
+                continue
             target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
             lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"execution",o.timestamp,conf.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"divergence_pivot_extreme"}))
             plans.append(TradePlanV33(sid,"david_paul_reverse_divergence",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="divergence_pivot_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":f"D1|H4|H1->{str(o.setup_tf)}->M15->M5","entry_confirmation":"short_term_swing_or_4bar_fractal"}))

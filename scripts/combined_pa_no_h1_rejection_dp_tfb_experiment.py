@@ -725,9 +725,15 @@ def run_shared_replay(
     news_events: pd.DataFrame,
     config: SharedExecutionConfig,
     strategies: set[str] | None = None,
+    audit_window_utc: tuple[pd.Timestamp, pd.Timestamp] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    """One M1 event loop, account, risk reservation, and marked-equity series."""
+    """One M1 event loop; optional forensic snapshots do not change execution rules."""
     engine_cfg = config.engine_config()
+    if audit_window_utc is not None:
+        audit_start, audit_end = (_norm_ts(v) for v in audit_window_utc)
+        if audit_start >= audit_end:
+            raise ValueError("audit_window_utc must have start < end")
+        audit_window_utc = (audit_start, audit_end)
     wanted = strategies or {
         "price_action",
         "david_paul_reverse_divergence",
@@ -744,6 +750,11 @@ def run_shared_replay(
     cutoffs = high_impact_exit_cutoffs(news, pre_exit_minutes=config.news_exit_pre_minutes)
     cutoff_map = {_norm_ts(ts): reason for ts, reason in cutoffs}
     sk = ZoneInfo(config.timezone)
+    audit_bar_rows: list[dict[str, Any]] = []
+    audit_position_rows: list[dict[str, Any]] = []
+    audit_event_rows: list[dict[str, Any]] = []
+    rollover_saved_stops: dict[str, float] = {}
+    rollover_breach_seen: set[str] = set()
 
     entries_at: dict[int, list[dict[str, Any]]] = {}
     skipped_before_replay: list[dict[str, Any]] = []
@@ -892,13 +903,75 @@ def run_shared_replay(
                 if active[pos_id].entry_time < now:
                     force_close(pos_id, now, bar, news_reason)
 
-        for pos in active.values():
+        for pos_id, pos in active.items():
             if isinstance(pos, BreakoutPosition):
+                # TFB breakout stops remain active during rollover in this engine.
                 continue
+            in_audit_window = (
+                audit_window_utc is not None
+                and audit_window_utc[0] <= now < audit_window_utc[1]
+            )
             if rollover:
+                if pos.current_stop is not None:
+                    saved_stop = float(pos.current_stop)
+                    rollover_saved_stops[pos_id] = saved_stop
+                    rollover_breach_seen.discard(pos_id)
+                    if in_audit_window:
+                        audit_event_rows.append(
+                            {
+                                "timestamp_utc": now.isoformat(),
+                                "timestamp_sk": local.isoformat(),
+                                "event": "stop_removed_for_rollover",
+                                "setup_id": pos_id,
+                                "strategy": pos.strategy,
+                                "position_type": "plan",
+                                "direction": pos.direction,
+                                "entry_time_utc": pos.entry_time.isoformat(),
+                                "stop_before_rollover": saved_stop,
+                                "stop_after_event": None,
+                                "stop_moved_to_be": bool(pos.stop_moved_to_be),
+                                "rollover_active": True,
+                                "m1_open": float(bar.open),
+                                "m1_high": float(bar.high),
+                                "m1_low": float(bar.low),
+                                "m1_close": float(bar.close),
+                            }
+                        )
+                elif pos_id not in rollover_saved_stops:
+                    # Defensive fallback if the audit window starts mid-rollover.
+                    rollover_saved_stops[pos_id] = float(
+                        pos.entry_price if pos.stop_moved_to_be else pos.original_stop
+                    )
                 pos.current_stop = None
             elif pos.current_stop is None:
-                pos.current_stop = pos.entry_price if pos.stop_moved_to_be else pos.original_stop
+                saved_stop = rollover_saved_stops.get(pos_id)
+                restored_stop = float(
+                    pos.entry_price if pos.stop_moved_to_be else pos.original_stop
+                )
+                pos.current_stop = restored_stop
+                if saved_stop is not None and in_audit_window:
+                    audit_event_rows.append(
+                        {
+                            "timestamp_utc": now.isoformat(),
+                            "timestamp_sk": local.isoformat(),
+                            "event": "stop_restored_after_rollover",
+                            "setup_id": pos_id,
+                            "strategy": pos.strategy,
+                            "position_type": "plan",
+                            "direction": pos.direction,
+                            "entry_time_utc": pos.entry_time.isoformat(),
+                            "stop_before_rollover": saved_stop,
+                            "stop_after_event": restored_stop,
+                            "stop_moved_to_be": bool(pos.stop_moved_to_be),
+                            "rollover_active": False,
+                            "m1_open": float(bar.open),
+                            "m1_high": float(bar.high),
+                            "m1_low": float(bar.low),
+                            "m1_close": float(bar.close),
+                        }
+                    )
+                rollover_saved_stops.pop(pos_id, None)
+                rollover_breach_seen.discard(pos_id)
 
         bid_open = float(bar.open)
         ask_open = bid_open + max(0.0, float(bar.spread)) * config.point
@@ -1201,6 +1274,45 @@ def run_shared_replay(
         # tightened with this bar's high/low are first active on the next M1.
         for pos_id in list(active):
             pos = active[pos_id]
+            if (
+                audit_window_utc is not None
+                and audit_window_utc[0] <= now < audit_window_utc[1]
+                and rollover
+                and not isinstance(pos, BreakoutPosition)
+                and pos.current_stop is None
+                and pos_id in rollover_saved_stops
+                and pos_id not in rollover_breach_seen
+            ):
+                saved_stop = rollover_saved_stops[pos_id]
+                spread_price_for_audit = max(0.0, float(bar.spread)) * config.point
+                saved_stop_hit = (
+                    float(bar.low) <= saved_stop
+                    if pos.direction == "long"
+                    else float(bar.high) + spread_price_for_audit >= saved_stop
+                )
+                if saved_stop_hit:
+                    rollover_breach_seen.add(pos_id)
+                    audit_event_rows.append(
+                        {
+                            "timestamp_utc": now.isoformat(),
+                            "timestamp_sk": local.isoformat(),
+                            "event": "price_crossed_saved_stop_while_stop_removed",
+                            "setup_id": pos_id,
+                            "strategy": pos.strategy,
+                            "position_type": "plan",
+                            "direction": pos.direction,
+                            "entry_time_utc": pos.entry_time.isoformat(),
+                            "stop_before_rollover": saved_stop,
+                            "stop_after_event": None,
+                            "stop_moved_to_be": bool(pos.stop_moved_to_be),
+                            "rollover_active": True,
+                            "m1_open": float(bar.open),
+                            "m1_high": float(bar.high),
+                            "m1_low": float(bar.low),
+                            "m1_close": float(bar.close),
+                            "note": "Counterfactual stop-touch only; actual replay kept position open because current_stop was None.",
+                        }
+                    )
             if isinstance(pos, BreakoutPosition):
                 is_entry_bar = pos.entry_idx == i
                 if not is_entry_bar:
@@ -1307,6 +1419,82 @@ def run_shared_replay(
             }
         )
 
+        if (
+            audit_window_utc is not None
+            and audit_window_utc[0] <= now < audit_window_utc[1]
+        ):
+            audit_bar_rows.append(
+                {
+                    "timestamp_utc": now.isoformat(),
+                    "timestamp_sk": local.isoformat(),
+                    "local_hour_minute": local.strftime("%H:%M"),
+                    "rollover_active": bool(rollover),
+                    "m1_open": float(bar.open),
+                    "m1_high": float(bar.high),
+                    "m1_low": float(bar.low),
+                    "m1_close": float(bar.close),
+                    "spread_points": float(bar.spread),
+                    "balance": float(balance),
+                    "equity": float(equity),
+                    "floating_pnl_at_close_mark": float(equity - balance),
+                    "open_positions": int(len(active)),
+                    "reserved_open_risk": float(reserved),
+                    "reserved_open_risk_fraction": float(reserved / equity) if equity > 0 else None,
+                }
+            )
+            for pos_id, pos in active.items():
+                is_breakout = isinstance(pos, BreakoutPosition)
+                direction = pos.direction
+                entry_price = float(pos.entry_price)
+                volume_lots = float(pos.volume_lots)
+                mark_price = close_bid if direction == "long" else close_ask
+                remaining_fraction = (
+                    1.0 if is_breakout else float(pos.remaining_fraction)
+                )
+                floating_pnl = (
+                    (mark_price - entry_price)
+                    * (1 if direction == "long" else -1)
+                    * config.contract_size
+                    * volume_lots
+                    * remaining_fraction
+                )
+                audit_position_rows.append(
+                    {
+                        "timestamp_utc": now.isoformat(),
+                        "timestamp_sk": local.isoformat(),
+                        "rollover_active": bool(rollover),
+                        "setup_id": pos_id,
+                        "strategy": BREAKOUT_NAME if is_breakout else pos.strategy,
+                        "position_type": "breakout" if is_breakout else "plan",
+                        "direction": direction,
+                        "entry_time_utc": pos.entry_time.isoformat(),
+                        "entry_price": entry_price,
+                        "current_stop": (
+                            float(pos.current_stop) if pos.current_stop is not None else None
+                        ),
+                        "saved_pre_rollover_stop": rollover_saved_stops.get(pos_id),
+                        "stop_is_removed": bool(
+                            not is_breakout
+                            and rollover
+                            and pos.current_stop is None
+                            and pos_id in rollover_saved_stops
+                        ),
+                        "stop_moved_to_be": (
+                            bool(pos.stop_moved_to_be) if not is_breakout else None
+                        ),
+                        "original_stop": (
+                            float(pos.original_stop) if not is_breakout else float(pos.initial_stop)
+                        ),
+                        "volume_lots": volume_lots,
+                        "actual_risk": (
+                            float(pos.risk_amount) if not is_breakout else float(pos.actual_risk)
+                        ),
+                        "remaining_fraction": remaining_fraction,
+                        "floating_pnl_at_close_mark": float(floating_pnl),
+                        "float_mark_price": float(mark_price),
+                    }
+                )
+
     last_bar = bars.iloc[-1]
     last_time = _norm_ts(last_bar["timestamp"])
     last_spread = max(0.0, float(last_bar["spread"])) * config.point
@@ -1403,6 +1591,14 @@ def run_shared_replay(
         ),
         "end_of_data_open_positions": len(active),
     }
+    if audit_window_utc is not None:
+        result["_rollover_audit"] = {
+            "window_start_utc": audit_window_utc[0].isoformat(),
+            "window_end_utc": audit_window_utc[1].isoformat(),
+            "bars": audit_bar_rows,
+            "positions": audit_position_rows,
+            "events": audit_event_rows,
+        }
     return equity_frame, trades, result
 
 

@@ -844,10 +844,7 @@ def main() -> int:
         f"| Final marked equity | USD {portfolio_metrics.get('final_marked_equity', 0.0):,.2f} |",
         f"| Skipped by aggregate risk cap | {portfolio_metrics.get('skips_risk_cap', 0):,} |",
         "",
-        "## Strategy contribution",
         "",
-        "| Strategy | Closed trades | Net P/L | Win rate | Profit factor | Expectancy (R) |",
-        "|---|---:|---:|---:|---:|---:|",
     ]
     report.extend(
         [
@@ -871,14 +868,17 @@ def main() -> int:
         daily_loss_value = month_row["worst_daily_loss_from_start_pct"]
         intraday_dd_value = month_row["worst_intraday_peak_to_trough_pct"]
         monthly_return_value = month_row["marked_equity_return_pct"]
+        monthly_return_text = f"{monthly_return_value:.2%}" if monthly_return_value is not None else "n/a"
+        daily_loss_text = f"{daily_loss_value:.2%}" if daily_loss_value is not None else "n/a"
+        intraday_dd_text = f"{intraday_dd_value:.2%}" if intraday_dd_value is not None else "n/a"
         report.append(
             f"| {month_row['month']} | {month_row['closed_trades']:,} | "
             f"USD {month_row['realized_closed_trade_net_pnl']:,.2f} | "
             f"USD {month_row['marked_equity_change_dollars']:,.2f} | "
-            f"{monthly_return_value:.2% if monthly_return_value is not None else 'n/a'} | "
+            f"{monthly_return_text} | "
             f"{month_row['monthly_max_drawdown_pct']:.2%} | "
-            f"{daily_loss_value:.2% if daily_loss_value is not None else 'n/a'} | "
-            f"{intraday_dd_value:.2% if intraday_dd_value is not None else 'n/a'} | "
+            f"{daily_loss_text} | "
+            f"{intraday_dd_text} | "
             f"{month_row['days_with_5pct_daily_drawdown']} |"
         )
     report.extend(["", "## Strategy contribution", "", "| Strategy | Closed trades | Net P/L | Win rate | Profit factor | Expectancy (R) |", "|---|---:|---:|---:|---:|---:|"])
@@ -951,14 +951,17 @@ def main() -> int:
         daily_loss_value = month_row["worst_daily_loss_from_start_pct"]
         intraday_dd_value = month_row["worst_intraday_peak_to_trough_pct"]
         monthly_return_value = month_row["marked_equity_return_pct"]
+        monthly_return_text = f"{monthly_return_value:.2%}" if monthly_return_value is not None else "n/a"
+        daily_loss_text = f"{daily_loss_value:.2%}" if daily_loss_value is not None else "n/a"
+        intraday_dd_text = f"{intraday_dd_value:.2%}" if intraday_dd_value is not None else "n/a"
         print(
             f"{month_row['month']} | {month_row['closed_trades']} | "
             f"{month_row['realized_closed_trade_net_pnl']:.2f} | "
             f"{month_row['marked_equity_change_dollars']:.2f} | "
-            f"{monthly_return_value:.2% if monthly_return_value is not None else 'n/a'} | "
+            f"{monthly_return_text} | "
             f"{month_row['monthly_max_drawdown_pct']:.2%} | "
-            f"{daily_loss_value:.2% if daily_loss_value is not None else 'n/a'} | "
-            f"{intraday_dd_value:.2% if intraday_dd_value is not None else 'n/a'} | "
+            f"{daily_loss_text} | "
+            f"{intraday_dd_text} | "
             f"{month_row['days_with_5pct_daily_drawdown']}"
         )
     print(f"DAILY_DRAWDOWN_CSV={out_root / 'daily_drawdown_analysis.csv'}")

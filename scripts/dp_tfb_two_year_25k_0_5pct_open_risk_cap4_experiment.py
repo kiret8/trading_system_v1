@@ -864,7 +864,7 @@ def main() -> int:
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
-    for month_row in monthly_account_rows:
+    for month_row in monthly_account_rows.to_dict("records"):
         daily_loss_value = month_row["worst_daily_loss_from_start_pct"]
         intraday_dd_value = month_row["worst_intraday_peak_to_trough_pct"]
         monthly_return_value = month_row["marked_equity_return_pct"]

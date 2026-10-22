@@ -13,6 +13,7 @@ from scripts.dp_tfb_two_year_25k_1pct_experiment import (
     build_execution_config,
     combine_news_frames,
     partition_david_paul_plans_by_stop_validity,
+    reanchor_invalid_dp_stops_to_m5_structure,
     select_breakout_signals,
     select_david_paul_plans,
     summarize_closed_trades,
@@ -268,3 +269,94 @@ def test_partition_dp_plans_rejects_missing_prices_and_unsupported_direction():
         "unsupported_direction",
     ]
 
+
+
+
+def test_reanchor_invalid_dp_stops_to_prior_m5_structure_and_preserve_r_multiple():
+    timestamps = pd.date_range("2026-01-01T00:00:00Z", periods=4, freq="5min")
+    bars = pd.DataFrame(
+        [
+            {"timestamp": timestamps[0], "high": 102.0, "low": 98.0},
+            {"timestamp": timestamps[1], "high": 103.0, "low": 97.0},
+            {"timestamp": timestamps[2], "high": 104.0, "low": 96.0},
+            # This entry-time bar is deliberately extreme. It must not be used
+            # for stop calculation because its timestamp may be the bar-open time.
+            {"timestamp": timestamps[3], "high": 150.0, "low": 50.0},
+        ]
+    )
+    invalid_plans = pd.DataFrame(
+        [
+            {
+                "setup_id": "invalid-long",
+                "direction": "bullish",
+                "entry_time": timestamps[3],
+                "entry_price": 100.0,
+                "stop_price": 105.0,
+                "target_price": 110.0,  # 2R from the original (wrong-side) stop distance
+                "stop_basis": "divergence_pivot_extreme",
+            },
+            {
+                "setup_id": "invalid-short",
+                "direction": "bearish",
+                "entry_time": timestamps[3],
+                "entry_price": 100.0,
+                "stop_price": 95.0,
+                "target_price": 90.0,  # 2R from the original (wrong-side) stop distance
+                "stop_basis": "divergence_pivot_extreme",
+            },
+        ]
+    )
+
+    repaired, audit = reanchor_invalid_dp_stops_to_m5_structure(
+        invalid_plans,
+        bars,
+        lookback_bars=3,
+        stop_buffer_price=0.02,
+    )
+
+    assert repaired["setup_id"].tolist() == ["invalid-long", "invalid-short"]
+    assert repaired["stop_price"].tolist() == pytest.approx([95.98, 104.02])
+    assert repaired["target_price"].tolist() == pytest.approx([108.04, 91.96])
+    assert repaired["stop_repair_applied"].all()
+    assert repaired["stop_basis"].eq("m5_recent_12_bar_extreme_reanchored").all()
+    assert audit["repair_status"].tolist() == ["reanchored", "reanchored"]
+    assert audit["bars_available"].tolist() == [3, 3]
+    assert audit["new_stop_price"].tolist() == pytest.approx([95.98, 104.02])
+    # Neither the trigger bar's 50 low nor 150 high is used.
+    assert 50.0 not in repaired["stop_price"].tolist()
+    assert 150.0 not in repaired["stop_price"].tolist()
+
+
+def test_reanchor_invalid_dp_stops_leaves_plan_unresolved_with_insufficient_history():
+    timestamp = pd.Timestamp("2026-01-01T00:10:00Z")
+    invalid_plans = pd.DataFrame(
+        [
+            {
+                "setup_id": "insufficient-history",
+                "direction": "bullish",
+                "entry_time": timestamp,
+                "entry_price": 100.0,
+                "stop_price": 105.0,
+                "target_price": 110.0,
+            }
+        ]
+    )
+    bars = pd.DataFrame(
+        [
+            {"timestamp": pd.Timestamp("2026-01-01T00:00:00Z"), "high": 101.0, "low": 99.0},
+            {"timestamp": pd.Timestamp("2026-01-01T00:05:00Z"), "high": 102.0, "low": 98.0},
+            # The entry timestamp itself cannot count as prior completed history.
+            {"timestamp": timestamp, "high": 150.0, "low": 50.0},
+        ]
+    )
+
+    repaired, audit = reanchor_invalid_dp_stops_to_m5_structure(
+        invalid_plans,
+        bars,
+        lookback_bars=3,
+    )
+
+    assert repaired.empty
+    assert audit.loc[0, "repair_status"] == "unresolved"
+    assert audit.loc[0, "repair_reason"] == "insufficient_completed_m5_history"
+    assert audit.loc[0, "bars_available"] == 2

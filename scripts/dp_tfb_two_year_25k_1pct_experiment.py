@@ -155,8 +155,9 @@ def reanchor_invalid_dp_stops_to_m5_structure(
 
     Only plans already diagnosed with a wrong-side pivot stop are candidates.
     For bullish plans, place the stop below the minimum low of the last completed
-    M5 bars available through the plan timestamp; for bearish plans, above their
-    maximum high. Recalculate TP at the plan's original R multiple. Never move
+    M5 bars with timestamps strictly before the plan timestamp; this avoids using
+    the entry bar's high/low if timestamps label bar opens. For bearish plans, place
+    above the maximum high. Recalculate TP at the plan's original R multiple. Never move
     a stop silently: the returned audit contains original and proposed levels.
     """
     if lookback_bars < 1:
@@ -240,7 +241,8 @@ def reanchor_invalid_dp_stops_to_m5_structure(
             audit_rows.append(audit)
             continue
 
-        history = bars.loc[bars["timestamp"].le(entry_time)].tail(lookback_bars)
+        # Use only bars timestamped before entry_time; do not use the entry/trigger bar.
+        history = bars.loc[bars["timestamp"].lt(entry_time)].tail(lookback_bars)
         audit["bars_available"] = int(len(history))
         if len(history) < lookback_bars:
             audit["repair_reason"] = "insufficient_completed_m5_history"
@@ -912,6 +914,7 @@ def main() -> int:
             "monthly_performance.csv",
             "yearly_performance.csv",
             "dp_invalid_stop_plans_audit.csv",
+            "dp_invalid_stop_plans_excluded.csv",
             "report.md",
             "run_manifest.json",
         ],

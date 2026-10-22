@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import sys
+import numpy as np
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,47 @@ def select_david_paul_plans(
             "Check that the plan generator and historical data cover both years."
         )
     return selected.sort_values(["entry_time", "setup_id"]).reset_index(drop=True)
+
+
+def partition_david_paul_plans_by_stop_validity(
+    plans: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Separate executable DP plans from invalid pivot-stop plans without modifying prices.
+
+    A bullish/long setup needs stop < entry. A bearish/short setup needs stop > entry.
+    Invalid historical plans are returned for an explicit audit file, not silently discarded.
+    """
+    required = {"direction", "entry_price", "stop_price"}
+    missing = required - set(plans.columns)
+    if missing:
+        raise ValueError(f"DP plan frame missing stop-validation columns: {sorted(missing)}")
+
+    selected = plans.copy()
+    directions = selected["direction"].astype(str).str.strip().str.lower()
+    entries = pd.to_numeric(selected["entry_price"], errors="coerce")
+    stops = pd.to_numeric(selected["stop_price"], errors="coerce")
+    finite_prices = pd.Series(
+        np.isfinite(entries.to_numpy(dtype=float, na_value=np.nan))
+        & np.isfinite(stops.to_numpy(dtype=float, na_value=np.nan)),
+        index=selected.index,
+    )
+    valid_long = directions.isin(["bullish", "long"]) & stops.lt(entries)
+    valid_short = directions.isin(["bearish", "short"]) & stops.gt(entries)
+    valid = finite_prices & (valid_long | valid_short)
+
+    reasons = pd.Series("divergence_pivot_stop_on_wrong_side_of_entry", index=selected.index, dtype=object)
+    reasons.loc[~finite_prices] = "missing_or_non_finite_entry_or_stop"
+    reasons.loc[~directions.isin(["bullish", "bearish", "long", "short"])] = "unsupported_direction"
+
+    invalid = selected.loc[~valid].copy()
+    invalid["stop_validation_reason"] = reasons.loc[~valid]
+    invalid["stop_validation_direction"] = directions.loc[~valid]
+    invalid["stop_validation_entry_price"] = entries.loc[~valid]
+    invalid["stop_validation_stop_price"] = stops.loc[~valid]
+
+    executable = selected.loc[valid].copy().reset_index(drop=True)
+    invalid = invalid.reset_index(drop=True)
+    return executable, invalid
 
 
 def select_breakout_signals(
@@ -389,13 +431,41 @@ def main() -> int:
 
     print("Loading saved annual DP plans; retaining only DP rows.", flush=True)
     saved_plans = pd.read_parquet(saved_plans_path)
-    dp_plans = select_david_paul_plans(saved_plans, start=START, end=END)
+    dp_plans_selected = select_david_paul_plans(saved_plans, start=START, end=END)
+    dp_plans, invalid_dp_plans = partition_david_paul_plans_by_stop_validity(
+        dp_plans_selected
+    )
+    dp_selected_counts = {
+        label: int(
+            (
+                dp_plans_selected["entry_time"].ge(start)
+                & dp_plans_selected["entry_time"].lt(end)
+            ).sum()
+        )
+        for label, start, end in yearly_windows()
+    }
     dp_counts = {
         label: int(
             (dp_plans["entry_time"].ge(start) & dp_plans["entry_time"].lt(end)).sum()
         )
         for label, start, end in yearly_windows()
     }
+    invalid_dp_counts = {
+        label: int(
+            (
+                pd.to_datetime(invalid_dp_plans["entry_time"], utc=True).ge(start)
+                & pd.to_datetime(invalid_dp_plans["entry_time"], utc=True).lt(end)
+            ).sum()
+        )
+        for label, start, end in yearly_windows()
+    }
+    audit_path = out_root / "dp_invalid_stop_plans_excluded.csv"
+    engine._atomic_csv(audit_path, invalid_dp_plans)
+    print(
+        f"DP source plans={len(dp_plans_selected):,}; valid plans={len(dp_plans):,}; "
+        f"invalid-stop plans excluded={len(invalid_dp_plans):,}.",
+        flush=True,
+    )
 
     print("Loading saved two-year TFB signals; no signal generation will be rerun.", flush=True)
     saved_tfb_signals = pd.read_parquet(tfb_signals_path)
@@ -521,6 +591,8 @@ def main() -> int:
                 "start_inclusive": start.isoformat(),
                 "end_exclusive": end.isoformat(),
                 "dp_plan_count": dp_counts[label],
+                "dp_source_plan_count": dp_selected_counts[label],
+                "dp_invalid_stop_plans_excluded": invalid_dp_counts[label],
                 "tfb_signal_count": tfb_counts[label],
                 "account_resets": False,
             }
@@ -547,9 +619,13 @@ def main() -> int:
         "data_coverage": data_coverage,
         "input_counts": {
             "saved_plan_source_rows": int(len(saved_plans)),
+            "david_paul_plans_selected_before_stop_validation": int(len(dp_plans_selected)),
             "david_paul_plans_used": int(len(dp_plans)),
-            "non_dp_plan_rows_excluded": int(len(saved_plans) - len(dp_plans)),
+            "david_paul_invalid_stop_plans_excluded": int(len(invalid_dp_plans)),
+            "non_dp_plan_rows_excluded": int(len(saved_plans) - len(dp_plans_selected)),
+            "david_paul_selected_plan_counts_by_year": dp_selected_counts,
             "david_paul_plan_counts_by_year": dp_counts,
+            "david_paul_invalid_stop_counts_by_year": invalid_dp_counts,
             "saved_tfb_source_rows": int(len(saved_tfb_signals)),
             "tfb_signals_used": int(len(tfb_signals)),
             "tfb_signal_counts_by_year": tfb_counts,
@@ -582,6 +658,7 @@ def main() -> int:
             "strategy_metrics.csv",
             "monthly_performance.csv",
             "yearly_performance.csv",
+            "dp_invalid_stop_plans_excluded.csv",
             "report.md",
             "run_manifest.json",
         ],
@@ -638,6 +715,8 @@ def main() -> int:
             "## Notes",
             "",
             "- The saved plan source contains PA and DP plans; this run filters and passes DP plans only.",
+        f"- DP plans selected from source: {len(dp_plans_selected):,}; excluded before replay because the divergence-pivot stop was on the wrong side or prices were invalid: {len(invalid_dp_plans):,}.",
+        "- Every excluded DP plan is recorded in dp_invalid_stop_plans_excluded.csv; no stop is moved or widened to force a trade.",
             "- TFB signals are loaded from the exact saved signal file listed in the manifest. Only H4 ATR values needed for trailing-stop management are recalculated from H4 bars.",
             "- Both news datasets from the previous continuous replay are merged and overlapping events are deduplicated before normalization.",
             "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
@@ -654,7 +733,11 @@ def main() -> int:
     print(f"PERIOD={START.isoformat()} -> {END.isoformat()} (end-exclusive)")
     print(f"INITIAL_CAPITAL=USD {INITIAL_CAPITAL:,.2f}")
     print("RISK_PER_TRADE=1.00%; AGGREGATE_OPEN_RISK_CAP=None; TFB_CONCURRENT_POSITION_CAP=None")
-    print(f"DP_PLANS={len(dp_plans):,}; SAVED_TFB_SIGNALS={len(tfb_signals):,}; NEWS_ROWS={len(news):,}")
+    print(
+        f"DP_PLANS_SELECTED={len(dp_plans_selected):,}; DP_PLANS_VALID={len(dp_plans):,}; "
+        f"DP_INVALID_STOP_EXCLUDED={len(invalid_dp_plans):,}; "
+        f"SAVED_TFB_SIGNALS={len(tfb_signals):,}; NEWS_ROWS={len(news):,}"
+    )
     print(
         f"CLOSED_TRADES={portfolio_metrics.get('closed_trades', 0):,}; "
         f"NET_PNL=USD {portfolio_metrics.get('net_pnl', 0.0):,.2f}; "

@@ -535,7 +535,7 @@ def build_rollover_audit_summary(
         merged = peak_cols.merge(
             trough_cols,
             on=["setup_id", "strategy", "direction", "entry_time_utc", "entry_price", "volume_lots"],
-            how="outer",
+            how="inner",
         )
         for col in ("floating_pnl_at_peak", "floating_pnl_at_trough"):
             merged[col] = pd.to_numeric(merged[col], errors="coerce")

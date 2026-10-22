@@ -695,11 +695,10 @@ def main() -> int:
     }
     audit_path = out_root / "dp_invalid_stop_plans_audit.csv"
     engine._atomic_csv(audit_path, stop_repair_audit)
-    if not invalid_dp_plans_remaining.empty:
-        engine._atomic_csv(
-            out_root / "dp_invalid_stop_plans_excluded.csv",
-            invalid_dp_plans_remaining,
-        )
+    engine._atomic_csv(
+        out_root / "dp_invalid_stop_plans_excluded.csv",
+        invalid_dp_plans_remaining,
+    )
     print(
         f"DP source plans={len(dp_plans_selected):,}; executable DP plans={len(dp_plans):,}; "
         f"wrong-side source stops={len(invalid_dp_plans):,}; "
@@ -814,6 +813,8 @@ def main() -> int:
         "news_2024_2025": early_news_path,
         "news_2025_2026": current_news_path,
     }
+    if args.invalid_dp_stop_policy == "m5_12bar_structure":
+        input_paths["m5_stop_bars"] = m5_path
     code_paths = (
         Path(__file__),
         ROOT / "src" / "trading_system" / "strategy_v33" / "orchestrator.py",
@@ -864,6 +865,9 @@ def main() -> int:
             "commission_schedule": "existing historical portfolio schedule",
             "sizing_basis": "marked equity immediately before each entry; exactly one risk tier at 1%",
             "annual_metrics_basis": "closed trades grouped by exit_time; one continuous account across the boundary",
+            "invalid_dp_stop_policy": args.invalid_dp_stop_policy,
+            "m5_stop_lookback_bars": 12 if args.invalid_dp_stop_policy == "m5_12bar_structure" else None,
+            "m5_stop_buffer_price": 0.02 if args.invalid_dp_stop_policy == "m5_12bar_structure" else None,
         },
         "data_coverage": data_coverage,
         "input_counts": {

@@ -130,3 +130,225 @@ def test_monthly_account_performance_covers_full_period_and_keeps_closed_trade_p
     assert monthly.iloc[-1]["month"] == "2026-09"
     assert START == pd.Timestamp("2024-09-10T00:00:00Z")
     assert END == pd.Timestamp("2026-09-10T00:00:00Z")
+
+
+
+def test_rollover_audit_summary_identifies_stop_cross_and_position_loss_contribution():
+    from scripts.dp_tfb_two_year_25k_0_5pct_open_risk_cap4_experiment import (
+        build_rollover_audit_summary,
+    )
+
+    peak_ts = "2025-10-09T20:45:00+00:00"
+    cross_ts = "2025-10-09T20:55:00+00:00"
+    trough_ts = "2025-10-09T21:05:00+00:00"
+    audit = {
+        "window_start_utc": "2025-10-08T00:00:00+00:00",
+        "window_end_utc": "2025-10-11T00:00:00+00:00",
+        "bars": [
+            {
+                "timestamp_utc": peak_ts,
+                "timestamp_sk": "2025-10-09T22:45:00+02:00",
+                "rollover_active": True,
+                "balance": 25_500.0,
+                "equity": 26_000.0,
+                "floating_pnl_at_close_mark": 500.0,
+                "open_positions": 1,
+            },
+            {
+                "timestamp_utc": cross_ts,
+                "timestamp_sk": "2025-10-09T22:55:00+02:00",
+                "rollover_active": True,
+                "balance": 25_500.0,
+                "equity": 25_000.0,
+                "floating_pnl_at_close_mark": -500.0,
+                "open_positions": 1,
+            },
+            {
+                "timestamp_utc": trough_ts,
+                "timestamp_sk": "2025-10-09T23:05:00+02:00",
+                "rollover_active": True,
+                "balance": 25_500.0,
+                "equity": 24_530.0,
+                "floating_pnl_at_close_mark": -970.0,
+                "open_positions": 1,
+            },
+        ],
+        "positions": [
+            {
+                "timestamp_utc": peak_ts,
+                "timestamp_sk": "2025-10-09T22:45:00+02:00",
+                "rollover_active": True,
+                "setup_id": "dp-1",
+                "strategy": "david_paul_reverse_divergence",
+                "position_type": "plan",
+                "direction": "long",
+                "entry_time_utc": "2025-10-09T20:43:00+00:00",
+                "entry_price": 2500.0,
+                "current_stop": None,
+                "saved_pre_rollover_stop": 2490.0,
+                "stop_is_removed": True,
+                "stop_moved_to_be": False,
+                "original_stop": 2490.0,
+                "volume_lots": 0.1,
+                "actual_risk": 100.0,
+                "remaining_fraction": 1.0,
+                "floating_pnl_at_close_mark": 500.0,
+                "float_mark_price": 2550.0,
+            },
+            {
+                "timestamp_utc": trough_ts,
+                "timestamp_sk": "2025-10-09T23:05:00+02:00",
+                "rollover_active": True,
+                "setup_id": "dp-1",
+                "strategy": "david_paul_reverse_divergence",
+                "position_type": "plan",
+                "direction": "long",
+                "entry_time_utc": "2025-10-09T20:43:00+00:00",
+                "entry_price": 2500.0,
+                "current_stop": None,
+                "saved_pre_rollover_stop": 2490.0,
+                "stop_is_removed": True,
+                "stop_moved_to_be": False,
+                "original_stop": 2490.0,
+                "volume_lots": 0.1,
+                "actual_risk": 100.0,
+                "remaining_fraction": 1.0,
+                "floating_pnl_at_close_mark": -970.0,
+                "float_mark_price": 2403.0,
+            },
+        ],
+        "events": [
+            {
+                "timestamp_utc": "2025-10-09T20:45:00+00:00",
+                "timestamp_sk": "2025-10-09T22:45:00+02:00",
+                "event": "stop_removed_for_rollover",
+                "setup_id": "dp-1",
+                "strategy": "david_paul_reverse_divergence",
+                "direction": "long",
+                "stop_before_rollover": 2490.0,
+                "stop_after_event": None,
+            },
+            {
+                "timestamp_utc": cross_ts,
+                "timestamp_sk": "2025-10-09T22:55:00+02:00",
+                "event": "price_crossed_saved_stop_while_stop_removed",
+                "setup_id": "dp-1",
+                "strategy": "david_paul_reverse_divergence",
+                "direction": "long",
+                "entry_time_utc": "2025-10-09T20:43:00+00:00",
+                "stop_before_rollover": 2490.0,
+                "m1_open": 2500.0,
+                "m1_high": 2501.0,
+                "m1_low": 2485.0,
+                "m1_close": 2490.0,
+            },
+        ],
+    }
+    daily = pd.DataFrame(
+        [
+            {
+                "date_utc": "2025-10-09",
+                "max_intraday_peak_to_trough_pct": -0.0565,
+                "max_intraday_peak_to_trough_dollars": -1470.0,
+                "intraday_peak_timestamp_utc": peak_ts,
+                "intraday_peak_equity": 26_000.0,
+                "intraday_trough_timestamp_utc": trough_ts,
+                "intraday_trough_equity": 24_530.0,
+            }
+        ]
+    )
+    trades = pd.DataFrame(
+        [
+            {
+                "setup_id": "dp-1",
+                "strategy": "david_paul_reverse_divergence",
+                "direction": "long",
+                "status": "closed",
+                "entry_time": pd.Timestamp("2025-10-09T20:43:00Z"),
+                "exit_time": pd.Timestamp(trough_ts),
+                "resolution": "stop",
+                "pnl": -970.0,
+                "initial_stop": 2490.0,
+                "final_stop": 2490.0,
+                "stop_updates": 0,
+            }
+        ]
+    )
+
+    summary = build_rollover_audit_summary(
+        audit, daily, trades, target_date_utc="2025-10-09"
+    )
+
+    assert summary["rollover_overlaps_peak_to_trough_window"] is True
+    assert summary["saved_stop_cross_event_count_in_audit_window"] == 1
+    assert summary["saved_stop_cross_count_between_peak_and_trough"] == 1
+    assert summary["closed_trade_count_between_peak_and_trough"] == 1
+    assert summary["balance_change_peak_to_trough"] == 0.0
+    assert summary["floating_pnl_change_peak_to_trough"] == -1470.0
+    assert summary["positions_with_largest_peak_to_trough_floating_pnl_drops"][0]["setup_id"] == "dp-1"
+
+
+def test_shared_replay_rollover_audit_logs_removed_stop_touch_and_restoration():
+    from scripts import combined_pa_no_h1_rejection_dp_tfb_experiment as engine
+
+    start = pd.Timestamp("2025-10-09T20:43:00Z")
+    timestamps = pd.date_range(start, periods=95, freq="min")
+    bars = []
+    for ts in timestamps:
+        if ts < pd.Timestamp("2025-10-09T20:45:00Z"):
+            o, h, l, close = 2500.0, 2502.0, 2498.0, 2500.0
+        elif ts < pd.Timestamp("2025-10-09T22:15:00Z"):
+            if ts == pd.Timestamp("2025-10-09T20:45:00Z"):
+                o, h, l, close = 2500.0, 2501.0, 2480.0, 2485.0
+            else:
+                o, h, l, close = 2485.0, 2490.0, 2478.0, 2480.0
+        elif ts == pd.Timestamp("2025-10-09T22:15:00Z"):
+            o, h, l, close = 2478.0, 2482.0, 2470.0, 2475.0
+        else:
+            o, h, l, close = 2475.0, 2478.0, 2470.0, 2475.0
+        bars.append(
+            {"timestamp": ts, "open": o, "high": h, "low": l, "close": close}
+        )
+    m1 = pd.DataFrame(bars)
+    plans = pd.DataFrame(
+        [
+            {
+                "setup_id": "rollover-audit-plan-1",
+                "strategy": "david_paul_reverse_divergence",
+                "direction": "bullish",
+                "entry_time": start,
+                "entry_price": 2500.0,
+                "stop_price": 2490.0,
+                "target_price": 2600.0,
+                "reward_r": 10.0,
+            }
+        ]
+    )
+    config = engine.SharedExecutionConfig(
+        initial_capital=25_000.0,
+        risk_fraction=0.005,
+        risk_tiers=(0.005,),
+        max_total_open_risk=0.04,
+        entry_slippage_price=0.02,
+        breakout_max_positions=None,
+    )
+    _, trades, result = engine.run_shared_replay(
+        plans,
+        pd.DataFrame(),
+        m1=m1,
+        h4_atr=pd.DataFrame(columns=["close_time", "atr"]),
+        news_events=None,
+        config=config,
+        strategies={"david_paul_reverse_divergence"},
+        audit_window_utc=(
+            pd.Timestamp("2025-10-09T20:40:00Z"),
+            pd.Timestamp("2025-10-09T22:20:00Z"),
+        ),
+    )
+
+    audit = result["_rollover_audit"]
+    event_types = [event["event"] for event in audit["events"]]
+    assert "stop_removed_for_rollover" in event_types
+    assert "price_crossed_saved_stop_while_stop_removed" in event_types
+    assert "stop_restored_after_rollover" in event_types
+    assert trades.loc[trades["setup_id"].eq("rollover-audit-plan-1"), "status"].iloc[0] == "closed"

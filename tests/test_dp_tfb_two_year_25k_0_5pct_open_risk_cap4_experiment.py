@@ -332,7 +332,7 @@ def test_shared_replay_rollover_audit_logs_removed_stop_touch_and_restoration():
         entry_slippage_price=0.02,
         breakout_max_positions=None,
     )
-    _, trades, result = engine.run_shared_replay(
+    equity_audit, trades, result = engine.run_shared_replay(
         plans,
         pd.DataFrame(),
         m1=m1,
@@ -345,6 +345,18 @@ def test_shared_replay_rollover_audit_logs_removed_stop_touch_and_restoration():
             pd.Timestamp("2025-10-09T22:20:00Z"),
         ),
     )
+    equity_plain, trades_plain, plain_result = engine.run_shared_replay(
+        plans,
+        pd.DataFrame(),
+        m1=m1,
+        h4_atr=pd.DataFrame(columns=["close_time", "atr"]),
+        news_events=None,
+        config=config,
+        strategies={"david_paul_reverse_divergence"},
+    )
+    pd.testing.assert_frame_equal(equity_audit, equity_plain)
+    pd.testing.assert_frame_equal(trades, trades_plain)
+    assert {key: value for key, value in result.items() if key != "_rollover_audit"} == plain_result
 
     audit = result["_rollover_audit"]
     event_types = [event["event"] for event in audit["events"]]

@@ -26,7 +26,8 @@ def test_four_percent_open_risk_cap_changes_only_the_aggregate_cap():
     assert capped.risk_fraction == RISK_FRACTION == 0.01
     assert capped.risk_tiers == (0.01,)
     assert capped.max_total_open_risk == 0.04
-    assert capped.breakout_max_positions is None == BREAKOUT_MAX_POSITIONS
+    assert capped.breakout_max_positions is None
+    assert BREAKOUT_MAX_POSITIONS is None
 
 
 def test_four_percent_cap_runner_keeps_the_original_two_year_period():

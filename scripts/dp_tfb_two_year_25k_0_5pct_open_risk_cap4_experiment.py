@@ -435,6 +435,240 @@ def summarize_daily_drawdowns(
     }
 
 
+
+def build_rollover_audit_summary(
+    audit_bundle: dict[str, Any],
+    daily_drawdowns: pd.DataFrame,
+    trades: pd.DataFrame,
+    *,
+    target_date_utc: str,
+) -> dict[str, Any]:
+    """Summarize the target day's M1 equity peak/trough and rollover stop events."""
+    date_text = pd.Timestamp(target_date_utc).strftime("%Y-%m-%d")
+    day_rows = daily_drawdowns.loc[daily_drawdowns["date_utc"].astype(str).eq(date_text)]
+    if day_rows.empty:
+        raise ValueError(f"No daily equity row exists for {date_text}.")
+    day = day_rows.iloc[0]
+
+    bars = pd.DataFrame(audit_bundle.get("bars", []))
+    positions = pd.DataFrame(audit_bundle.get("positions", []))
+    events = pd.DataFrame(audit_bundle.get("events", []))
+    if bars.empty:
+        raise ValueError("The selected rollover audit window has no M1 bars.")
+
+    peak_time = pd.Timestamp(day["intraday_peak_timestamp_utc"])
+    trough_time = pd.Timestamp(day["intraday_trough_timestamp_utc"])
+    peak_iso, trough_iso = peak_time.isoformat(), trough_time.isoformat()
+
+    def bar_at(ts_text: str) -> dict[str, Any]:
+        if bars.empty:
+            return {}
+        stamps = pd.to_datetime(bars["timestamp_utc"], utc=True, errors="coerce")
+        rows = bars.loc[stamps.eq(pd.Timestamp(ts_text))]
+        if rows.empty:
+            return {}
+        row = rows.iloc[0]
+        return {
+            "timestamp_utc": str(row["timestamp_utc"]),
+            "timestamp_sk": str(row["timestamp_sk"]),
+            "rollover_active": bool(row["rollover_active"]),
+            "balance": float(row["balance"]),
+            "equity": float(row["equity"]),
+            "floating_pnl_at_close_mark": float(row["floating_pnl_at_close_mark"]),
+            "open_positions": int(row["open_positions"]),
+        }
+
+    def positions_at(ts_text: str) -> pd.DataFrame:
+        if positions.empty:
+            return pd.DataFrame()
+        stamps = pd.to_datetime(positions["timestamp_utc"], utc=True, errors="coerce")
+        return positions.loc[stamps.eq(pd.Timestamp(ts_text))].copy()
+
+    peak_positions, trough_positions = positions_at(peak_iso), positions_at(trough_iso)
+
+    def floating_sum(frame: pd.DataFrame) -> float:
+        if frame.empty:
+            return 0.0
+        return float(pd.to_numeric(frame["floating_pnl_at_close_mark"], errors="coerce").fillna(0).sum())
+
+    def grouped_positions(frame: pd.DataFrame) -> list[dict[str, Any]]:
+        if frame.empty:
+            return []
+        out = []
+        for strategy, group in frame.groupby("strategy", dropna=False):
+            out.append({
+                "strategy": str(strategy),
+                "position_count": int(len(group)),
+                "floating_pnl_at_close_mark": float(
+                    pd.to_numeric(group["floating_pnl_at_close_mark"], errors="coerce").fillna(0).sum()
+                ),
+            })
+        return out
+
+    # Per-position marked-PnL changes reveal whether one trade dominates the drawdown.
+    position_moves: list[dict[str, Any]] = []
+    if not peak_positions.empty or not trough_positions.empty:
+        peak_cols = peak_positions[
+            ["setup_id", "strategy", "direction", "entry_time_utc", "entry_price", "volume_lots",
+             "floating_pnl_at_close_mark", "stop_is_removed", "current_stop", "saved_pre_rollover_stop"]
+        ].rename(columns={
+            "floating_pnl_at_close_mark": "floating_pnl_at_peak",
+            "stop_is_removed": "stop_removed_at_peak",
+            "current_stop": "current_stop_at_peak",
+            "saved_pre_rollover_stop": "saved_stop_at_peak",
+        }) if not peak_positions.empty else pd.DataFrame(
+            columns=["setup_id", "strategy", "direction", "entry_time_utc", "entry_price", "volume_lots",
+                     "floating_pnl_at_peak", "stop_removed_at_peak", "current_stop_at_peak", "saved_stop_at_peak"]
+        )
+        trough_cols = trough_positions[
+            ["setup_id", "strategy", "direction", "entry_time_utc", "entry_price", "volume_lots",
+             "floating_pnl_at_close_mark", "stop_is_removed", "current_stop", "saved_pre_rollover_stop"]
+        ].rename(columns={
+            "floating_pnl_at_close_mark": "floating_pnl_at_trough",
+            "stop_is_removed": "stop_removed_at_trough",
+            "current_stop": "current_stop_at_trough",
+            "saved_pre_rollover_stop": "saved_stop_at_trough",
+        }) if not trough_positions.empty else pd.DataFrame(
+            columns=["setup_id", "strategy", "direction", "entry_time_utc", "entry_price", "volume_lots",
+                     "floating_pnl_at_trough", "stop_removed_at_trough", "current_stop_at_trough", "saved_stop_at_trough"]
+        )
+        merged = peak_cols.merge(
+            trough_cols,
+            on=["setup_id", "strategy", "direction", "entry_time_utc", "entry_price", "volume_lots"],
+            how="outer",
+        )
+        for col in ("floating_pnl_at_peak", "floating_pnl_at_trough"):
+            merged[col] = pd.to_numeric(merged[col], errors="coerce")
+        merged["floating_pnl_delta"] = (
+            merged["floating_pnl_at_trough"].fillna(0.0)
+            - merged["floating_pnl_at_peak"].fillna(0.0)
+        )
+        merged = merged.sort_values("floating_pnl_delta")
+        for row in merged.head(25).to_dict("records"):
+            position_moves.append({
+                "setup_id": str(row.get("setup_id")),
+                "strategy": str(row.get("strategy")),
+                "direction": str(row.get("direction")),
+                "entry_time_utc": str(row.get("entry_time_utc")),
+                "entry_price": float(row["entry_price"]),
+                "volume_lots": float(row["volume_lots"]),
+                "floating_pnl_at_peak": float(row["floating_pnl_at_peak"]) if pd.notna(row.get("floating_pnl_at_peak")) else None,
+                "floating_pnl_at_trough": float(row["floating_pnl_at_trough"]) if pd.notna(row.get("floating_pnl_at_trough")) else None,
+                "floating_pnl_delta": float(row["floating_pnl_delta"]),
+                "stop_removed_at_peak": bool(row["stop_removed_at_peak"]) if pd.notna(row.get("stop_removed_at_peak")) else False,
+                "stop_removed_at_trough": bool(row["stop_removed_at_trough"]) if pd.notna(row.get("stop_removed_at_trough")) else False,
+                "current_stop_at_peak": float(row["current_stop_at_peak"]) if pd.notna(row.get("current_stop_at_peak")) else None,
+                "current_stop_at_trough": float(row["current_stop_at_trough"]) if pd.notna(row.get("current_stop_at_trough")) else None,
+                "saved_stop_at_peak": float(row["saved_stop_at_peak"]) if pd.notna(row.get("saved_stop_at_peak")) else None,
+                "saved_stop_at_trough": float(row["saved_stop_at_trough"]) if pd.notna(row.get("saved_stop_at_trough")) else None,
+            })
+
+    closed_between: list[dict[str, Any]] = []
+    if not trades.empty:
+        work = trades.copy()
+        work["_exit_ts"] = pd.to_datetime(work.get("exit_time"), utc=True, errors="coerce")
+        work["_entry_ts"] = pd.to_datetime(work.get("entry_time"), utc=True, errors="coerce")
+        status = work.get("status", pd.Series("", index=work.index)).astype(str)
+        subset = work.loc[
+            status.eq("closed") & work["_exit_ts"].gt(peak_time) & work["_exit_ts"].le(trough_time)
+        ].sort_values("_exit_ts")
+        for row in subset.to_dict("records"):
+            closed_between.append({
+                "setup_id": str(row.get("setup_id")),
+                "strategy": str(row.get("strategy")),
+                "direction": str(row.get("direction")),
+                "entry_time_utc": row["_entry_ts"].isoformat() if pd.notna(row["_entry_ts"]) else None,
+                "exit_time_utc": row["_exit_ts"].isoformat() if pd.notna(row["_exit_ts"]) else None,
+                "exit_reason": str(row.get("resolution", row.get("reason", ""))),
+                "pnl": float(row["pnl"]) if pd.notna(row.get("pnl")) else None,
+                "initial_stop": float(row["initial_stop"]) if pd.notna(row.get("initial_stop")) else None,
+                "final_stop": float(row["final_stop"]) if pd.notna(row.get("final_stop")) else None,
+                "stop_updates": int(row["stop_updates"]) if pd.notna(row.get("stop_updates")) else None,
+            })
+
+    stop_crosses: list[dict[str, Any]] = []
+    if not events.empty and "event" in events:
+        crosses = events.loc[
+            events["event"].eq("price_crossed_saved_stop_while_stop_removed")
+        ].copy()
+        crosses["_event_ts"] = pd.to_datetime(crosses["timestamp_utc"], utc=True, errors="coerce")
+        crosses.sort_values("_event_ts", inplace=True)
+        for row in crosses.to_dict("records"):
+            stop_crosses.append({
+                "timestamp_utc": str(row["timestamp_utc"]),
+                "timestamp_sk": str(row["timestamp_sk"]),
+                "setup_id": str(row["setup_id"]),
+                "strategy": str(row["strategy"]),
+                "direction": str(row["direction"]),
+                "entry_time_utc": str(row["entry_time_utc"]),
+                "stop_before_rollover": float(row["stop_before_rollover"]),
+                "m1_open": float(row["m1_open"]),
+                "m1_high": float(row["m1_high"]),
+                "m1_low": float(row["m1_low"]),
+                "m1_close": float(row["m1_close"]),
+            })
+
+    peak_bar, trough_bar = bar_at(peak_iso), bar_at(trough_iso)
+    peak_to_trough_bars = bars.copy()
+    peak_to_trough_bars["_ts"] = pd.to_datetime(peak_to_trough_bars["timestamp_utc"], utc=True, errors="coerce")
+    peak_to_trough_bars = peak_to_trough_bars.loc[
+        peak_to_trough_bars["_ts"].ge(peak_time) & peak_to_trough_bars["_ts"].le(trough_time)
+    ]
+    crosses_between = [
+        event for event in stop_crosses
+        if peak_time <= pd.Timestamp(event["timestamp_utc"]) <= trough_time
+    ]
+    return {
+        "target_date_utc": date_text,
+        "audit_window_start_utc": str(audit_bundle.get("window_start_utc")),
+        "audit_window_end_exclusive_utc": str(audit_bundle.get("window_end_utc")),
+        "equity_metric_basis": "M1 close-marked equity",
+        "daily_intraday_peak_to_trough_pct": float(day["max_intraday_peak_to_trough_pct"]),
+        "daily_intraday_peak_to_trough_dollars": float(day["max_intraday_peak_to_trough_dollars"]),
+        "peak_timestamp_utc": peak_iso,
+        "peak_equity": float(day["intraday_peak_equity"]),
+        "peak_timestamp_sk": peak_bar.get("timestamp_sk"),
+        "peak_rollover_active": peak_bar.get("rollover_active"),
+        "trough_timestamp_utc": trough_iso,
+        "trough_equity": float(day["intraday_trough_equity"]),
+        "trough_timestamp_sk": trough_bar.get("timestamp_sk"),
+        "trough_rollover_active": trough_bar.get("rollover_active"),
+        "equity_change_peak_to_trough": float(day["intraday_trough_equity"] - day["intraday_peak_equity"]),
+        "peak_balance": peak_bar.get("balance"),
+        "trough_balance": trough_bar.get("balance"),
+        "peak_floating_pnl": peak_bar.get("floating_pnl_at_close_mark"),
+        "trough_floating_pnl": trough_bar.get("floating_pnl_at_close_mark"),
+        "balance_change_peak_to_trough": (
+            float(trough_bar["balance"]) - float(peak_bar["balance"]) if peak_bar and trough_bar else None
+        ),
+        "floating_pnl_change_peak_to_trough": (
+            float(trough_bar["floating_pnl_at_close_mark"]) - float(peak_bar["floating_pnl_at_close_mark"])
+            if peak_bar and trough_bar else None
+        ),
+        "peak_open_position_count": int(len(peak_positions)),
+        "trough_open_position_count": int(len(trough_positions)),
+        "peak_open_positions_floating_pnl_total": floating_sum(peak_positions),
+        "trough_open_positions_floating_pnl_total": floating_sum(trough_positions),
+        "peak_positions_by_strategy": grouped_positions(peak_positions),
+        "trough_positions_by_strategy": grouped_positions(trough_positions),
+        "positions_with_largest_peak_to_trough_floating_pnl_drops": position_moves,
+        "closed_trade_count_between_peak_and_trough": int(len(closed_between)),
+        "closed_trades_between_peak_and_trough": closed_between,
+        "rollover_bars_in_audit_window": int(bars["rollover_active"].astype(bool).sum()),
+        "rollover_overlaps_peak_to_trough_window": bool(
+            not peak_to_trough_bars.empty and peak_to_trough_bars["rollover_active"].astype(bool).any()
+        ),
+        "saved_stop_cross_event_count_in_audit_window": int(len(stop_crosses)),
+        "saved_stop_cross_count_between_peak_and_trough": int(len(crosses_between)),
+        "saved_stop_cross_events_between_peak_and_trough": crosses_between,
+        "rollover_events": events.to_dict("records") if not events.empty else [],
+        "note": (
+            "A saved-stop cross is a counterfactual level touch while the plan-position stop was removed, "
+            "not an actual fill. Equity marks are from M1 closes, not tick-level prices."
+        ),
+    }
+
+
 def _coverage(path: Path, *, start: pd.Timestamp, end: pd.Timestamp) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"Missing required historical frame: {path}")
@@ -557,11 +791,34 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="New output directory. Must not already exist; defaults to a timestamped outputs/ directory.",
     )
+    parser.add_argument(
+        "--rollover-audit",
+        action="store_true",
+        help="Enable forensic snapshots around --audit-date without changing trade execution rules.",
+    )
+    parser.add_argument(
+        "--audit-date",
+        default="2025-10-09",
+        help="UTC date to investigate (default: 2025-10-09); only used with --rollover-audit.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
+    audit_date_utc: pd.Timestamp | None = None
+    audit_window_utc: tuple[pd.Timestamp, pd.Timestamp] | None = None
+    if args.rollover_audit:
+        audit_date_utc = pd.Timestamp(args.audit_date)
+        audit_date_utc = (
+            audit_date_utc.tz_localize("UTC")
+            if audit_date_utc.tzinfo is None
+            else audit_date_utc.tz_convert("UTC")
+        ).normalize()
+        audit_window_utc = (
+            audit_date_utc - pd.Timedelta(days=1),
+            audit_date_utc + pd.Timedelta(days=2),
+        )
     data_root = args.data_root.expanduser().resolve()
     input_dir = args.input_dir.expanduser().resolve()
     saved_plans_path = args.saved_plans.expanduser().resolve()
@@ -667,7 +924,9 @@ def main() -> int:
         news_events=news,
         config=execution_config,
         strategies=set(STRATEGIES),
+        audit_window_utc=audit_window_utc,
     )
+    rollover_audit = replay_result.pop("_rollover_audit", None)
     portfolio_metrics = engine._max_metrics(equity, trades, INITIAL_CAPITAL)
     engine._flatten_skips(portfolio_metrics)
     portfolio_metrics.update(
@@ -704,6 +963,16 @@ def main() -> int:
     monthly_account_rows = build_monthly_account_performance(
         equity, trades, daily_drawdowns, initial_capital=INITIAL_CAPITAL
     )
+    rollover_audit_summary: dict[str, Any] | None = None
+    if args.rollover_audit:
+        if rollover_audit is None or audit_window_utc is None or audit_date_utc is None:
+            raise RuntimeError("Rollover forensic audit requested but no audit snapshots were returned.")
+        rollover_audit_summary = build_rollover_audit_summary(
+            rollover_audit,
+            daily_drawdowns,
+            trades,
+            target_date_utc=str(audit_date_utc.date()),
+        )
 
     engine._atomic_csv(out_root / "equity_curve_m1.csv", equity)
     engine._atomic_csv(out_root / "trade_log.csv", trades)
@@ -720,6 +989,44 @@ def main() -> int:
     engine._atomic_csv(out_root / "yearly_performance.csv", pd.DataFrame(yearly_metrics))
     engine._atomic_csv(out_root / "daily_drawdown_analysis.csv", daily_drawdowns)
     engine._atomic_csv(out_root / "monthly_account_performance.csv", monthly_account_rows)
+    if rollover_audit is not None and rollover_audit_summary is not None and audit_window_utc is not None:
+        audit_bars_frame = pd.DataFrame(rollover_audit.get("bars", []))
+        audit_positions_frame = pd.DataFrame(rollover_audit.get("positions", []))
+        audit_events_frame = pd.DataFrame(rollover_audit.get("events", []))
+        engine._atomic_csv(out_root / "rollover_audit_bars.csv", audit_bars_frame)
+        engine._atomic_csv(out_root / "rollover_audit_positions.csv", audit_positions_frame)
+        engine._atomic_csv(out_root / "rollover_audit_events.csv", audit_events_frame)
+
+        audit_start, audit_end = audit_window_utc
+        entry_times = pd.to_datetime(trades.get("entry_time"), utc=True, errors="coerce")
+        exit_times = pd.to_datetime(trades.get("exit_time"), utc=True, errors="coerce")
+        audited_ids = set(audit_positions_frame["setup_id"].astype(str)) if not audit_positions_frame.empty else set()
+        time_mask = (
+            (entry_times.ge(audit_start) & entry_times.lt(audit_end))
+            | (exit_times.ge(audit_start) & exit_times.lt(audit_end))
+        )
+        audit_trades = trades.loc[
+            trades["setup_id"].astype(str).isin(audited_ids) | time_mask
+        ].copy()
+        engine._atomic_csv(out_root / "rollover_audit_trades.csv", audit_trades)
+
+        peak_iso = rollover_audit_summary["peak_timestamp_utc"]
+        trough_iso = rollover_audit_summary["trough_timestamp_utc"]
+        peak_rows = audit_positions_frame.loc[
+            pd.to_datetime(audit_positions_frame["timestamp_utc"], utc=True, errors="coerce").eq(pd.Timestamp(peak_iso))
+        ].copy() if not audit_positions_frame.empty else pd.DataFrame()
+        trough_rows = audit_positions_frame.loc[
+            pd.to_datetime(audit_positions_frame["timestamp_utc"], utc=True, errors="coerce").eq(pd.Timestamp(trough_iso))
+        ].copy() if not audit_positions_frame.empty else pd.DataFrame()
+        if not peak_rows.empty:
+            peak_rows["equity_point"] = "daily_peak"
+        if not trough_rows.empty:
+            trough_rows["equity_point"] = "daily_trough"
+        engine._atomic_csv(
+            out_root / "rollover_audit_peak_trough_positions.csv",
+            pd.concat([peak_rows, trough_rows], ignore_index=True, sort=False),
+        )
+        engine._atomic_json(out_root / "rollover_audit_summary.json", rollover_audit_summary)
 
     input_paths = {
         "saved_pa_dp_plan_source": saved_plans_path,
@@ -801,6 +1108,7 @@ def main() -> int:
         "replay_result": replay_result,
         "daily_drawdown_summary": daily_drawdown_summary,
         "monthly_account_performance_rows": int(len(monthly_account_rows)),
+        "rollover_forensic_audit": rollover_audit_summary,
         "outputs": [
             "equity_curve_m1.csv",
             "trade_log.csv",
@@ -815,6 +1123,15 @@ def main() -> int:
             "run_manifest.json",
         ],
     }
+    if rollover_audit_summary is not None:
+        manifest["outputs"].extend([
+            "rollover_audit_bars.csv",
+            "rollover_audit_positions.csv",
+            "rollover_audit_events.csv",
+            "rollover_audit_trades.csv",
+            "rollover_audit_peak_trough_positions.csv",
+            "rollover_audit_summary.json",
+        ])
     engine._atomic_json(out_root / "run_manifest.json", manifest)
 
     report = [
@@ -966,6 +1283,33 @@ def main() -> int:
         )
     print(f"DAILY_DRAWDOWN_CSV={out_root / 'daily_drawdown_analysis.csv'}")
     print(f"MONTHLY_ACCOUNT_CSV={out_root / 'monthly_account_performance.csv'}")
+    if rollover_audit_summary is not None:
+        print("\n=== ROLLOVER FORENSIC AUDIT ===")
+        print(
+            f"TARGET_DATE_UTC={rollover_audit_summary['target_date_utc']}; "
+            f"PEAK={rollover_audit_summary['peak_timestamp_utc']} ({rollover_audit_summary['peak_equity']:.2f}); "
+            f"TROUGH={rollover_audit_summary['trough_timestamp_utc']} ({rollover_audit_summary['trough_equity']:.2f}); "
+            f"DD={rollover_audit_summary['daily_intraday_peak_to_trough_pct']:.2%}"
+        )
+        print(
+            f"PEAK_LOCAL={rollover_audit_summary['peak_timestamp_sk']}; "
+            f"TROUGH_LOCAL={rollover_audit_summary['trough_timestamp_sk']}; "
+            f"ROLLOVER_OVERLAPS_PEAK_TO_TROUGH={rollover_audit_summary['rollover_overlaps_peak_to_trough_window']}"
+        )
+        print(
+            f"OPEN_POSITIONS_PEAK={rollover_audit_summary['peak_open_position_count']}; "
+            f"OPEN_POSITIONS_TROUGH={rollover_audit_summary['trough_open_position_count']}; "
+            f"BALANCE_CHANGE={rollover_audit_summary['balance_change_peak_to_trough']}; "
+            f"FLOATING_PNL_CHANGE={rollover_audit_summary['floating_pnl_change_peak_to_trough']}"
+        )
+        print(
+            f"STOP_CROSSES_WHILE_REMOVED={rollover_audit_summary['saved_stop_cross_event_count_in_audit_window']}; "
+            f"STOP_CROSSES_BETWEEN_PEAK_TROUGH={rollover_audit_summary['saved_stop_cross_count_between_peak_and_trough']}"
+        )
+        print(f"ROLLOVER_AUDIT_SUMMARY={out_root / 'rollover_audit_summary.json'}")
+        print(f"ROLLOVER_AUDIT_EVENTS={out_root / 'rollover_audit_events.csv'}")
+        print(f"ROLLOVER_AUDIT_POSITIONS={out_root / 'rollover_audit_peak_trough_positions.csv'}")
+        print(f"ROLLOVER_AUDIT_TRADES={out_root / 'rollover_audit_trades.csv'}")
     print(f"OUTPUT_DIR={out_root.resolve()}")
     return 0
 

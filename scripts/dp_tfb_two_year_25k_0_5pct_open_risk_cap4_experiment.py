@@ -157,7 +157,7 @@ def combine_news_frames(early: pd.DataFrame, recent: pd.DataFrame) -> pd.DataFra
 
 
 def build_execution_config() -> engine.SharedExecutionConfig:
-    """Fixed 1% risk per entry, 4% aggregate open-risk cap, no TFB concurrency cap."""
+    """Fixed 0.5% risk per entry, 4% aggregate open-risk cap, no TFB concurrency cap."""
     return engine.SharedExecutionConfig(
         initial_capital=INITIAL_CAPITAL,
         risk_fraction=RISK_FRACTION,

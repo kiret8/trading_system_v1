@@ -12,6 +12,7 @@ from scripts.dp_tfb_two_year_25k_1pct_experiment import (
     TFB_STRATEGY,
     build_execution_config,
     combine_news_frames,
+    partition_david_paul_plans_by_stop_validity,
     select_breakout_signals,
     select_david_paul_plans,
     summarize_closed_trades,
@@ -187,4 +188,83 @@ def test_combine_news_frames_removes_overlapping_source_rows():
 
     assert len(combined) == 3
     assert combined["title"].tolist() == ["Fed", "CPI", "FOMC"]
+
+
+def test_partition_dp_plans_rejects_wrong_side_pivot_stops_without_moving_prices():
+    plans = pd.DataFrame(
+        [
+            {
+                "setup_id": "valid-long",
+                "direction": "bullish",
+                "entry_price": 100.0,
+                "stop_price": 95.0,
+                "target_price": 110.0,
+            },
+            {
+                "setup_id": "valid-short",
+                "direction": "bearish",
+                "entry_price": 100.0,
+                "stop_price": 105.0,
+                "target_price": 90.0,
+            },
+            {
+                "setup_id": "invalid-long",
+                "direction": "bullish",
+                "entry_price": 100.0,
+                "stop_price": 101.0,
+                "target_price": 102.0,
+            },
+            {
+                "setup_id": "invalid-short",
+                "direction": "bearish",
+                "entry_price": 100.0,
+                "stop_price": 99.0,
+                "target_price": 98.0,
+            },
+        ]
+    )
+
+    executable, rejected = partition_david_paul_plans_by_stop_validity(plans)
+
+    assert executable["setup_id"].tolist() == ["valid-long", "valid-short"]
+    assert rejected["setup_id"].tolist() == ["invalid-long", "invalid-short"]
+    assert rejected["stop_validation_reason"].tolist() == [
+        "divergence_pivot_stop_on_wrong_side_of_entry",
+        "divergence_pivot_stop_on_wrong_side_of_entry",
+    ]
+    # Diagnostic must never "repair" or mutate the source stop by moving it.
+    assert rejected["stop_price"].tolist() == [101.0, 99.0]
+    assert plans["setup_id"].tolist() == [
+        "valid-long", "valid-short", "invalid-long", "invalid-short"
+    ]
+
+
+def test_partition_dp_plans_rejects_missing_prices_and_unsupported_direction():
+    plans = pd.DataFrame(
+        [
+            {
+                "setup_id": "missing-price",
+                "direction": "bullish",
+                "entry_price": float("nan"),
+                "stop_price": 95.0,
+                "target_price": 110.0,
+            },
+            {
+                "setup_id": "unknown-direction",
+                "direction": "sideways",
+                "entry_price": 100.0,
+                "stop_price": 95.0,
+                "target_price": 110.0,
+            },
+        ]
+    )
+
+    executable, rejected = partition_david_paul_plans_by_stop_validity(plans)
+
+    assert executable.empty
+    assert rejected["setup_id"].tolist() == ["missing-price", "unknown-direction"]
+    assert rejected["stop_validation_reason"].tolist() == [
+        "missing_or_non_finite_entry_or_stop",
+        "unsupported_direction",
+    ]
 

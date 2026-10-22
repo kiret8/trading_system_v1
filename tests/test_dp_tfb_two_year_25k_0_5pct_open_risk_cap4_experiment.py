@@ -288,9 +288,11 @@ def test_rollover_audit_summary_identifies_stop_cross_and_position_loss_contribu
     assert summary["positions_with_largest_peak_to_trough_floating_pnl_drops"][0]["setup_id"] == "dp-1"
 
 
-def test_shared_replay_rollover_audit_logs_removed_stop_touch_and_restoration():
+def test_shared_replay_rollover_audit_logs_removed_stop_touch_and_restoration(monkeypatch):
     from scripts import combined_pa_no_h1_rejection_dp_tfb_experiment as engine
 
+    monkeypatch.setattr(engine, "START", START)
+    monkeypatch.setattr(engine, "END", END)
     start = pd.Timestamp("2025-10-09T20:43:00Z")
     timestamps = pd.date_range(start, periods=95, freq="min")
     bars = []

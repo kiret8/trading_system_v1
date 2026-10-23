@@ -288,6 +288,7 @@ class SharedExecutionConfig:
     news_exit_pre_minutes: int = 3
     rollover_start_minute_sk: int = 22 * 60 + 45
     rollover_restore_minute_sk: int = 15
+    remove_stops_during_rollover: bool = True
     session_end_minute_sk: int = 22 * 60 + 45
     timezone: str = "Europe/Skopje"
     breakout_atr_stop: float = 2.0
@@ -911,7 +912,7 @@ def run_shared_replay(
                 audit_window_utc is not None
                 and audit_window_utc[0] <= now < audit_window_utc[1]
             )
-            if rollover:
+            if rollover and config.remove_stops_during_rollover:
                 if pos.current_stop is not None:
                     saved_stop = float(pos.current_stop)
                     rollover_saved_stops[pos_id] = saved_stop
@@ -943,7 +944,7 @@ def run_shared_replay(
                         pos.entry_price if pos.stop_moved_to_be else pos.original_stop
                     )
                 pos.current_stop = None
-            elif pos.current_stop is None:
+            elif not rollover and pos.current_stop is None:
                 saved_stop = rollover_saved_stops.get(pos_id)
                 restored_stop = float(
                     pos.entry_price if pos.stop_moved_to_be else pos.original_stop

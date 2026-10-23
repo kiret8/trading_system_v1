@@ -359,6 +359,9 @@ def build_daily_balance_equity_summary(
                 "first_m1_close_timestamp_local": first_local.isoformat(),
                 "last_m1_close_timestamp_local": last_local.isoformat(),
                 "partial_day_at_period_start": bool(pd.isna(prior_timestamp)),
+                "partial_day_at_period_end": bool(
+                    last_local.hour * 60 + last_local.minute < 23 * 60 + 59
+                ),
                 "opening_balance": opening_balance,
                 "closing_balance": closing_balance,
                 "balance_change": closing_balance - opening_balance,
@@ -1342,6 +1345,7 @@ def main() -> int:
             "- Both news datasets from the previous continuous replay are merged and overlapping events are deduplicated before normalization.",
             "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
             "- Aggregate open risk is capped at 4% of marked equity immediately before each new entry; 0.5% remains the per-entry sizing target.",
+            "- daily_balance_equity_summary.csv reports Europe/Skopje local-day opening balance/equity, closing balance/equity, and M1-close marked changes; partial period days are flagged.",
             "- This is a backtest; broker margin/stop-out and financing are not modeled by the reused research engine.",
             "",
             f"Output directory: {out_root.resolve()}",

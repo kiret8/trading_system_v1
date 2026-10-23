@@ -7,7 +7,7 @@ import math
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -294,6 +294,13 @@ class SharedExecutionConfig:
     breakout_trail_atr: float = 3.0
     breakout_max_positions: int | None = 1
     remove_stops_during_rollover: bool = True
+    swap_enabled: bool = False
+    swap_long_points: float = 0.0
+    swap_short_points: float = 0.0
+    swap_rollover_timezone: str = "America/New_York"
+    swap_rollover_hour: int = 17
+    swap_rollover_minute: int = 0
+    swap_triple_weekday: int = 2  # Python weekday: Monday=0, Wednesday=2
 
     def __post_init__(self) -> None:
         if self.initial_capital <= 0:
@@ -315,6 +322,12 @@ class SharedExecutionConfig:
             raise ValueError("entry_slippage_price must be non-negative")
         if self.breakout_max_positions is not None and self.breakout_max_positions < 1:
             raise ValueError("breakout_max_positions must be None or a positive integer")
+        if not 0 <= self.swap_triple_weekday <= 6:
+            raise ValueError("swap_triple_weekday must be in Python weekday range 0..6")
+        if not 0 <= self.swap_rollover_hour <= 23 or not 0 <= self.swap_rollover_minute <= 59:
+            raise ValueError("swap rollover time must be a valid hour/minute")
+        if self.swap_enabled and not self.swap_rollover_timezone:
+            raise ValueError("swap_rollover_timezone is required when swap is enabled")
 
     def engine_config(self) -> PortfolioBacktestConfig:
         return PortfolioBacktestConfig(

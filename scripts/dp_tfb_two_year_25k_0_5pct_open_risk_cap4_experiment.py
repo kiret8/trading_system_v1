@@ -302,6 +302,94 @@ def build_daily_drawdown_analysis(
     return pd.DataFrame(rows)
 
 
+def build_daily_balance_equity_summary(
+    equity_curve: pd.DataFrame,
+    *,
+    initial_capital: float = INITIAL_CAPITAL,
+    timezone_name: str = "Europe/Skopje",
+) -> pd.DataFrame:
+    """Summarize local-day opening balance/equity and closing balance/equity from M1 marks."""
+    required = {"timestamp", "balance", "equity"}
+    missing = required - set(equity_curve.columns)
+    if missing:
+        raise ValueError(f"Equity curve is missing required columns: {sorted(missing)}")
+    eq = equity_curve[["timestamp", "balance", "equity"]].copy()
+    eq["timestamp"] = pd.to_datetime(eq["timestamp"], utc=True, errors="raise")
+    eq["balance"] = pd.to_numeric(eq["balance"], errors="raise")
+    eq["equity"] = pd.to_numeric(eq["equity"], errors="raise")
+    eq = eq.loc[eq["timestamp"].ge(START) & eq["timestamp"].lt(END)]
+    eq = eq.sort_values("timestamp").reset_index(drop=True)
+    if eq.empty:
+        raise ValueError("No equity rows are available for daily balance/equity summary.")
+
+    eq["timestamp_local"] = eq["timestamp"].dt.tz_convert(timezone_name)
+    eq["date_local"] = eq["timestamp_local"].dt.strftime("%Y-%m-%d")
+    rows: list[dict[str, Any]] = []
+    prior_balance = float(initial_capital)
+    prior_equity = float(initial_capital)
+    prior_timestamp: Any = pd.NaT
+    for day, group in eq.groupby("date_local", sort=True):
+        group = group.reset_index(drop=True)
+        opening_balance = prior_balance
+        opening_equity = prior_equity
+        closing_balance = float(group["balance"].iloc[-1])
+        closing_equity = float(group["equity"].iloc[-1])
+        values = pd.Series(
+            [opening_equity, *group["equity"].astype(float).tolist()],
+            dtype=float,
+        )
+        running_peak = values.cummax()
+        drawdown = values.div(running_peak).sub(1.0)
+        trough_idx = int(drawdown.idxmin())
+        peak_idx = int(values.iloc[: trough_idx + 1].idxmax())
+        first_local = pd.Timestamp(group["timestamp_local"].iloc[0])
+        last_local = pd.Timestamp(group["timestamp_local"].iloc[-1])
+        rows.append(
+            {
+                "date_local": day,
+                "timezone": timezone_name,
+                "opening_reference_timestamp_local": (
+                    pd.Timestamp(prior_timestamp).tz_convert(timezone_name).isoformat()
+                    if pd.notna(prior_timestamp)
+                    else None
+                ),
+                "opening_reference_basis": (
+                    "initial_capital" if pd.isna(prior_timestamp) else "prior_available_M1_close"
+                ),
+                "first_m1_close_timestamp_local": first_local.isoformat(),
+                "last_m1_close_timestamp_local": last_local.isoformat(),
+                "partial_day_at_period_start": bool(pd.isna(prior_timestamp)),
+                "opening_balance": opening_balance,
+                "closing_balance": closing_balance,
+                "balance_change": closing_balance - opening_balance,
+                "balance_return_pct": (
+                    closing_balance / opening_balance - 1.0 if opening_balance > 0 else None
+                ),
+                "opening_equity": opening_equity,
+                "closing_equity": closing_equity,
+                "equity_change": closing_equity - opening_equity,
+                "equity_return_pct": (
+                    closing_equity / opening_equity - 1.0 if opening_equity > 0 else None
+                ),
+                "minimum_observed_equity": float(values.min()),
+                "intraday_peak_equity": float(values.iloc[peak_idx]),
+                "intraday_trough_equity": float(values.iloc[trough_idx]),
+                "max_intraday_peak_to_trough_dollars": float(
+                    values.iloc[trough_idx] - values.iloc[peak_idx]
+                ),
+                "max_intraday_peak_to_trough_pct": float(drawdown.iloc[trough_idx]),
+                "measurement_basis": (
+                    "Europe/Skopje calendar days; opening reference is initial capital or prior available M1 close; "
+                    "balance/equity snapshots use M1-close marks"
+                ),
+            }
+        )
+        prior_balance = closing_balance
+        prior_equity = closing_equity
+        prior_timestamp = pd.Timestamp(group["timestamp"].iloc[-1])
+    return pd.DataFrame(rows)
+
+
 def build_monthly_account_performance(
     equity_curve: pd.DataFrame,
     trades: pd.DataFrame,
@@ -973,6 +1061,9 @@ def main() -> int:
     yearly_metrics = _yearly_rows(trades)
     daily_drawdowns = build_daily_drawdown_analysis(equity, initial_capital=INITIAL_CAPITAL)
     daily_drawdown_summary = summarize_daily_drawdowns(daily_drawdowns)
+    daily_balance_equity = build_daily_balance_equity_summary(
+        equity, initial_capital=INITIAL_CAPITAL
+    )
     monthly_account_rows = build_monthly_account_performance(
         equity, trades, daily_drawdowns, initial_capital=INITIAL_CAPITAL
     )
@@ -1001,6 +1092,7 @@ def main() -> int:
     engine._atomic_csv(out_root / "monthly_performance.csv", pd.DataFrame(monthly_rows))
     engine._atomic_csv(out_root / "yearly_performance.csv", pd.DataFrame(yearly_metrics))
     engine._atomic_csv(out_root / "daily_drawdown_analysis.csv", daily_drawdowns)
+    engine._atomic_csv(out_root / "daily_balance_equity_summary.csv", daily_balance_equity)
     engine._atomic_csv(out_root / "monthly_account_performance.csv", monthly_account_rows)
     if rollover_audit is not None and rollover_audit_summary is not None and audit_window_utc is not None:
         audit_bars_frame = pd.DataFrame(rollover_audit.get("bars", []))
@@ -1137,6 +1229,7 @@ def main() -> int:
             "monthly_performance.csv",
             "monthly_account_performance.csv",
             "daily_drawdown_analysis.csv",
+            "daily_balance_equity_summary.csv",
             "yearly_performance.csv",
             "report.md",
             "run_manifest.json",

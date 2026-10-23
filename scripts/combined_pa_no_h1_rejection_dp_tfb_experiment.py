@@ -288,12 +288,12 @@ class SharedExecutionConfig:
     news_exit_pre_minutes: int = 3
     rollover_start_minute_sk: int = 22 * 60 + 45
     rollover_restore_minute_sk: int = 15
-    remove_stops_during_rollover: bool = True
     session_end_minute_sk: int = 22 * 60 + 45
     timezone: str = "Europe/Skopje"
     breakout_atr_stop: float = 2.0
     breakout_trail_atr: float = 3.0
     breakout_max_positions: int | None = 1
+    remove_stops_during_rollover: bool = True
 
     def __post_init__(self) -> None:
         if self.initial_capital <= 0:

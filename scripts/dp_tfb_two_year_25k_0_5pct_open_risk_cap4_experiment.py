@@ -1416,6 +1416,7 @@ def main() -> int:
             f"{month_row['days_with_5pct_daily_drawdown']}"
         )
     print(f"DAILY_DRAWDOWN_CSV={out_root / 'daily_drawdown_analysis.csv'}")
+    print(f"DAILY_BALANCE_EQUITY_CSV={out_root / 'daily_balance_equity_summary.csv'}")
     print(f"MONTHLY_ACCOUNT_CSV={out_root / 'monthly_account_performance.csv'}")
     if rollover_audit_summary is not None:
         print("\n=== ROLLOVER FORENSIC AUDIT ===")

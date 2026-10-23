@@ -38,6 +38,28 @@ def test_half_percent_risk_config_keeps_four_percent_cap_and_baseline_unchanged(
     assert half_percent.remove_stops_during_rollover is True
 
 
+def test_execution_config_supports_three_point_five_percent_open_risk_limit_with_active_rollover_stops():
+    config = build_execution_config(
+        keep_stops_during_rollover=True,
+        open_risk_limit_pct=3.5,
+    )
+
+    assert config.initial_capital == 25_000.0
+    assert config.risk_fraction == 0.005
+    assert config.risk_tiers == (0.005,)
+    assert config.max_total_open_risk == 0.035
+    assert config.remove_stops_during_rollover is False
+
+
+def test_execution_config_rejects_invalid_open_risk_limit():
+    import pytest
+
+    with pytest.raises(ValueError, match="open_risk_limit_pct"):
+        build_execution_config(open_risk_limit_pct=0.0)
+    with pytest.raises(ValueError, match="open_risk_limit_pct"):
+        build_execution_config(open_risk_limit_pct=100.1)
+
+
 def test_daily_drawdown_analysis_detects_five_percent_intraday_and_day_start_losses():
     times = pd.to_datetime(
         [

@@ -30,6 +30,18 @@ INITIAL_CAPITAL = 1_000.0
 RISK_FRACTION = 0.01
 RISK_TIERS = tuple(value / 200 for value in range(2, 11))  # 1.0%, 1.5%, ... 5.0%
 AGGREGATE_OPEN_RISK_CAP: float | None = None
+# Captured from the connected IC Markets MT5 terminal (XAUUSD, swap_mode=POINTS).
+# Rates are held constant over the replay because dated historical swap rates are unavailable.
+IC_MARKETS_SWAP_LONG_POINTS = -53.312
+IC_MARKETS_SWAP_SHORT_POINTS = 36.608
+IC_MARKETS_SWAP_ROLLOVER_TIMEZONE = "America/New_York"
+IC_MARKETS_SWAP_ROLLOVER_HOUR = 17
+IC_MARKETS_SWAP_ROLLOVER_MINUTE = 0
+IC_MARKETS_SWAP_TRIPLE_WEEKDAY = 2  # Wednesday; Python weekday Monday=0.
+IC_MARKETS_SWAP_POINT_VALUE_USD_PER_LOT = 1.0  # contract 100 x point 0.01, USD profit currency
+IC_MARKETS_SERVER = "ICMarketsSC-MT5-4"
+IC_MARKETS_COMPANY = "Raw Trading Ltd"
+IC_MARKETS_TERMINAL_ACCOUNT_CURRENCY = "EUR"
 BREAKOUT_MAX_POSITIONS: int | None = None
 ENTRY_SLIPPAGE_PRICE = 0.02
 DP_STRATEGY = "david_paul_reverse_divergence"
@@ -167,6 +179,13 @@ def build_execution_config() -> engine.SharedExecutionConfig:
         entry_slippage_price=ENTRY_SLIPPAGE_PRICE,
         breakout_max_positions=BREAKOUT_MAX_POSITIONS,
         remove_stops_during_rollover=False,
+        swap_enabled=True,
+        swap_long_points=IC_MARKETS_SWAP_LONG_POINTS,
+        swap_short_points=IC_MARKETS_SWAP_SHORT_POINTS,
+        swap_rollover_timezone=IC_MARKETS_SWAP_ROLLOVER_TIMEZONE,
+        swap_rollover_hour=IC_MARKETS_SWAP_ROLLOVER_HOUR,
+        swap_rollover_minute=IC_MARKETS_SWAP_ROLLOVER_MINUTE,
+        swap_triple_weekday=IC_MARKETS_SWAP_TRIPLE_WEEKDAY,
     )
 
 
@@ -1022,6 +1041,7 @@ def main() -> int:
         audit_window_utc=audit_window_utc,
     )
     rollover_audit = replay_result.pop("_rollover_audit", None)
+    swap_audit = replay_result.pop("_swap_audit", [])
     portfolio_metrics = engine._max_metrics(equity, trades, INITIAL_CAPITAL)
     engine._flatten_skips(portfolio_metrics)
     portfolio_metrics.update(
@@ -1033,6 +1053,13 @@ def main() -> int:
             "aggregate_open_risk_cap_fraction": None,
             "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
             "strategies_in_test": list(STRATEGIES),
+            "swap_enabled": True,
+            "swap_long_points": IC_MARKETS_SWAP_LONG_POINTS,
+            "swap_short_points": IC_MARKETS_SWAP_SHORT_POINTS,
+            "swap_total_pnl_usd": replay_result.get("swap_total_pnl_usd", 0.0),
+            "swap_total_charged_usd": replay_result.get("swap_total_charged_usd", 0.0),
+            "swap_total_credited_usd": replay_result.get("swap_total_credited_usd", 0.0),
+            "swap_position_charge_count": replay_result.get("swap_position_charge_count", 0),
         }
     )
 
@@ -1088,6 +1115,7 @@ def main() -> int:
     engine._atomic_csv(out_root / "daily_drawdown_analysis.csv", daily_drawdowns)
     engine._atomic_csv(out_root / "daily_balance_equity_summary.csv", daily_balance_equity)
     engine._atomic_csv(out_root / "monthly_account_performance.csv", monthly_account_rows)
+    engine._atomic_csv(out_root / "swap_rollover_audit.csv", pd.DataFrame(swap_audit))
     if rollover_audit is not None and rollover_audit_summary is not None and audit_window_utc is not None:
         audit_bars_frame = pd.DataFrame(rollover_audit.get("bars", []))
         audit_positions_frame = pd.DataFrame(rollover_audit.get("positions", []))
@@ -1167,6 +1195,27 @@ def main() -> int:
             "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
             "keep_stops_during_rollover": True,
             "stop_during_rollover_policy": "keep_existing_plan_stops_active",
+            "swap": {
+                "enabled": True,
+                "broker_company": IC_MARKETS_COMPANY,
+                "server": IC_MARKETS_SERVER,
+                "terminal_account_currency": IC_MARKETS_TERMINAL_ACCOUNT_CURRENCY,
+                "symbol": "XAUUSD",
+                "swap_mode": "SYMBOL_SWAP_MODE_POINTS",
+                "swap_mode_value": 1,
+                "swap_long_points_per_lot_per_rollover": IC_MARKETS_SWAP_LONG_POINTS,
+                "swap_short_points_per_lot_per_rollover": IC_MARKETS_SWAP_SHORT_POINTS,
+                "rollover_timezone": IC_MARKETS_SWAP_ROLLOVER_TIMEZONE,
+                "rollover_local_time": "17:00 America/New_York, equivalent to 00:00 IC Markets server time",
+                "triple_swap_weekday": "Wednesday",
+                "triple_swap_multiplier": 3,
+                "point_value_usd_per_lot": IC_MARKETS_SWAP_POINT_VALUE_USD_PER_LOT,
+                "point_value_basis": "100 oz contract x 0.01 point = USD 1 per point per lot in this USD-denominated replay",
+                "rate_source": "current XAUUSD symbol properties read from user's connected MT5 terminal",
+                "rates_held_constant_over_full_period": True,
+                "historical_rate_limitation": "Historical daily swap rates were not available; current terminal rates are assumed constant across 2024-09-10 to 2026-09-10.",
+                "currency_limitation": "Live MT5 account currency is EUR, while this experiment's capital/PnL is USD. Swap points are converted to the symbol's USD profit currency; this is not a full EUR-account equity simulation.",
+            },
             "strategies_in_test": list(STRATEGIES),
             "price_action_included": False,
             "trendline_break_included": False,
@@ -1221,6 +1270,7 @@ def main() -> int:
             "daily_drawdown_analysis.csv",
             "daily_balance_equity_summary.csv",
             "yearly_performance.csv",
+            "swap_rollover_audit.csv",
             "report.md",
             "run_manifest.json",
         ],
@@ -1325,7 +1375,11 @@ def main() -> int:
             "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
             "- No aggregate open-risk cap is applied. Risk-tier escalation is only used when the 0.01-lot minimum cannot be executed at the next-lower tier.",
             "- daily_balance_equity_summary.csv reports Europe/Skopje local-day opening balance/equity, closing balance/equity, and M1-close marked changes; partial period days are flagged.",
-            "- This is a backtest; broker margin/stop-out and financing are not modeled by the reused research engine.",
+            "- Swap is enabled using the current MT5 XAUUSD point rates: long -53.312 points, short +36.608 points per lot per rollover; Wednesday is charged triple.",
+        "- Rollover is modeled at 17:00 America/New_York (IC Markets server midnight), with DST-aware timestamps; swaps are charged only to positions remaining open after the final pre-rollover M1 bar is processed.",
+        "- The captured current rates are held constant over the historical period; this is an approximation, not a historical swap-rate reconstruction.",
+        "- The connected terminal's account currency is EUR, but the replay remains USD-denominated. Swap conversion uses XAUUSD's USD profit currency and 100 oz contract size, giving USD 1 per point per standard lot; actual EUR account equity/currency conversion is not modeled.",
+        "- Broker margin/stop-out is not modeled by the reused research engine.",
             "",
             f"Output directory: {out_root.resolve()}",
             "",
@@ -1338,6 +1392,16 @@ def main() -> int:
     print(f"INITIAL_CAPITAL=USD {INITIAL_CAPITAL:,.2f}")
     print(f"RISK_TIERS={[round(tier * 100, 2) for tier in RISK_TIERS]}; AGGREGATE_OPEN_RISK_CAP=None; TFB_CONCURRENT_POSITION_CAP=None")
     print("ROLLOVER_SL_POLICY=KEEP_ACTIVE")
+    print(
+        f"IC_MARKETS_XAUUSD_SWAP=LONG:{IC_MARKETS_SWAP_LONG_POINTS}pt, "
+        f"SHORT:{IC_MARKETS_SWAP_SHORT_POINTS}pt, MODE=POINTS, "
+        f"ROLLOVER=17:00 America/New_York, TRIPLE=Wednesday, "
+        f"TOTAL_SWAP_PNL_USD={replay_result.get('swap_total_pnl_usd', 0.0):.2f}, "
+        f"CHARGED_USD={replay_result.get('swap_total_charged_usd', 0.0):.2f}, "
+        f"CREDITED_USD={replay_result.get('swap_total_credited_usd', 0.0):.2f}, "
+        f"POSITION_CHARGES={replay_result.get('swap_position_charge_count', 0)}"
+    )
+    print(f"SWAP_AUDIT_CSV={out_root / 'swap_rollover_audit.csv'}")
     print(f"DP_PLANS={len(dp_plans):,}; SAVED_TFB_SIGNALS={len(tfb_signals):,}; NEWS_ROWS={len(news):,}")
     print(
         f"CLOSED_TRADES={portfolio_metrics.get('closed_trades', 0):,}; "

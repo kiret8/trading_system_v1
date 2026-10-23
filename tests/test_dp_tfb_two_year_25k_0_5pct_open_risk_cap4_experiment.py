@@ -431,3 +431,40 @@ def test_shared_replay_keeps_plan_stop_active_during_rollover_when_opted_in(monk
     assert "stop_removed_for_rollover" not in event_types
     assert "price_crossed_saved_stop_while_stop_removed" not in event_types
     assert not equity.empty
+
+
+
+def test_daily_balance_equity_summary_uses_local_day_open_and_close_references():
+    from scripts.dp_tfb_two_year_25k_0_5pct_open_risk_cap4_experiment import (
+        build_daily_balance_equity_summary,
+    )
+
+    equity = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2025-10-08T21:59:00Z",  # 23:59 in Skopje on Oct 8
+                    "2025-10-08T22:00:00Z",  # 00:00 in Skopje on Oct 9
+                    "2025-10-09T16:40:00Z",
+                    "2025-10-09T21:59:00Z",  # 23:59 in Skopje on Oct 9
+                    "2025-10-09T22:00:00Z",  # 00:00 in Skopje on Oct 10
+                ],
+                utc=True,
+            ),
+            "balance": [30_000.0, 30_000.0, 30_100.0, 30_050.0, 30_050.0],
+            "equity": [31_000.0, 31_200.0, 29_000.0, 30_050.0, 30_050.0],
+        }
+    )
+
+    daily = build_daily_balance_equity_summary(equity, initial_capital=25_000.0)
+    day = daily.loc[daily["date_local"].eq("2025-10-09")].iloc[0]
+
+    assert day["opening_reference_basis"] == "prior_available_M1_close"
+    assert day["opening_balance"] == 30_000.0
+    assert day["closing_balance"] == 30_050.0
+    assert day["balance_change"] == 50.0
+    assert day["opening_equity"] == 31_000.0
+    assert day["closing_equity"] == 30_050.0
+    assert day["equity_change"] == -950.0
+    assert day["partial_day_at_period_start"] is False
+    assert day["partial_day_at_period_end"] is False

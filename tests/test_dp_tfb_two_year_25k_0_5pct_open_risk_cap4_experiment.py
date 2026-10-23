@@ -35,6 +35,7 @@ def test_half_percent_risk_config_keeps_four_percent_cap_and_baseline_unchanged(
     assert half_percent.risk_tiers == (0.005,)
     assert half_percent.max_total_open_risk == 0.04
     assert half_percent.breakout_max_positions is None
+    assert half_percent.remove_stops_during_rollover is True
 
 
 def test_daily_drawdown_analysis_detects_five_percent_intraday_and_day_start_losses():
@@ -366,3 +367,67 @@ def test_shared_replay_rollover_audit_logs_removed_stop_touch_and_restoration(mo
     assert "price_crossed_saved_stop_while_stop_removed" in event_types
     assert "stop_restored_after_rollover" in event_types
     assert trades.loc[trades["setup_id"].eq("rollover-audit-plan-1"), "status"].iloc[0] == "closed"
+
+
+
+def test_shared_replay_keeps_plan_stop_active_during_rollover_when_opted_in(monkeypatch):
+    from scripts import combined_pa_no_h1_rejection_dp_tfb_experiment as engine
+    from scripts.dp_tfb_two_year_25k_0_5pct_open_risk_cap4_experiment import (
+        build_execution_config,
+    )
+
+    monkeypatch.setattr(engine, "START", START)
+    monkeypatch.setattr(engine, "END", END)
+    start = pd.Timestamp("2025-10-09T20:43:00Z")
+    timestamps = pd.date_range(start, periods=5, freq="min")
+    bars = []
+    for ts in timestamps:
+        if ts < pd.Timestamp("2025-10-09T20:45:00Z"):
+            o, h, low, close = 2500.0, 2502.0, 2498.0, 2500.0
+        elif ts == pd.Timestamp("2025-10-09T20:45:00Z"):
+            # First Skopje rollover minute: price crosses the plan's saved stop.
+            o, h, low, close = 2500.0, 2501.0, 2480.0, 2485.0
+        else:
+            o, h, low, close = 2485.0, 2488.0, 2478.0, 2480.0
+        bars.append({"timestamp": ts, "open": o, "high": h, "low": low, "close": close})
+    m1 = pd.DataFrame(bars)
+    plans = pd.DataFrame(
+        [
+            {
+                "setup_id": "always-active-rollover-plan-1",
+                "strategy": "david_paul_reverse_divergence",
+                "direction": "bullish",
+                "entry_time": start,
+                "entry_price": 2500.0,
+                "stop_price": 2490.0,
+                "target_price": 2600.0,
+                "reward_r": 10.0,
+            }
+        ]
+    )
+    config = build_execution_config(keep_stops_during_rollover=True)
+    assert config.remove_stops_during_rollover is False
+
+    equity, trades, result = engine.run_shared_replay(
+        plans,
+        pd.DataFrame(),
+        m1=m1,
+        h4_atr=pd.DataFrame(columns=["close_time", "atr"]),
+        news_events=None,
+        config=config,
+        strategies={"david_paul_reverse_divergence"},
+        audit_window_utc=(
+            pd.Timestamp("2025-10-09T20:40:00Z"),
+            pd.Timestamp("2025-10-09T20:50:00Z"),
+        ),
+    )
+
+    trade = trades.loc[trades["setup_id"].eq("always-active-rollover-plan-1")].iloc[0]
+    assert trade["status"] == "closed"
+    assert trade["resolution"] == "stop"
+    assert pd.Timestamp(trade["exit_time"]) == pd.Timestamp("2025-10-09T20:45:00Z")
+    events = result["_rollover_audit"]["events"]
+    event_types = [event["event"] for event in events]
+    assert "stop_removed_for_rollover" not in event_types
+    assert "price_crossed_saved_stop_while_stop_removed" not in event_types
+    assert not equity.empty

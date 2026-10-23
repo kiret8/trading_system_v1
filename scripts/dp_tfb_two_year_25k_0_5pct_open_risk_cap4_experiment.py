@@ -156,13 +156,19 @@ def combine_news_frames(early: pd.DataFrame, recent: pd.DataFrame) -> pd.DataFra
     return combined.reset_index(drop=True)
 
 
-def build_execution_config(*, keep_stops_during_rollover: bool = False) -> engine.SharedExecutionConfig:
-    """Fixed 0.5% risk and 4% cap; optionally keep plan SL active during rollover."""
+def build_execution_config(
+    *,
+    keep_stops_during_rollover: bool = False,
+    open_risk_limit_pct: float = AGGREGATE_OPEN_RISK_CAP * 100.0,
+) -> engine.SharedExecutionConfig:
+    """Build the fixed 0.5%-per-trade config with a selectable aggregate open-risk cap."""
+    if not 0.0 < open_risk_limit_pct <= 100.0:
+        raise ValueError("open_risk_limit_pct must be greater than 0 and at most 100.")
     return engine.SharedExecutionConfig(
         initial_capital=INITIAL_CAPITAL,
         risk_fraction=RISK_FRACTION,
         risk_tiers=(RISK_FRACTION,),
-        max_total_open_risk=AGGREGATE_OPEN_RISK_CAP,
+        max_total_open_risk=open_risk_limit_pct / 100.0,
         entry_slippage_price=ENTRY_SLIPPAGE_PRICE,
         breakout_max_positions=BREAKOUT_MAX_POSITIONS,
         remove_stops_during_rollover=not keep_stops_during_rollover,
@@ -845,7 +851,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Two-year continuous replay using only saved David Paul plans and saved TFB signals, "
-            "with USD 25,000 starting equity, fixed 0.5% risk per entry, and a 4% aggregate open-risk cap."
+            "with USD 25,000 starting equity, fixed 0.5% risk per entry, and a configurable aggregate open-risk cap."
         )
     )
     parser.add_argument("--data-root", type=Path, default=data_root)
@@ -884,6 +890,13 @@ def _parse_args() -> argparse.Namespace:
         help="New output directory. Must not already exist; defaults to a timestamped outputs/ directory.",
     )
     parser.add_argument(
+        "--open-risk-limit-pct",
+        type=float,
+        default=AGGREGATE_OPEN_RISK_CAP * 100.0,
+        metavar="PERCENT",
+        help="Aggregate open-risk cap as percent of marked equity (default: 4.0).",
+    )
+    parser.add_argument(
         "--rollover-audit",
         action="store_true",
         help="Enable forensic snapshots around --audit-date without changing trade execution rules.",
@@ -898,11 +911,15 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Experimental variant: keep existing plan SL active during rollover instead of removing it.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 0.0 < args.open_risk_limit_pct <= 100.0:
+        parser.error("--open-risk-limit-pct must be greater than 0 and at most 100.")
+    return args
 
 
 def main() -> int:
     args = _parse_args()
+    open_risk_cap_fraction = args.open_risk_limit_pct / 100.0
     audit_date_utc: pd.Timestamp | None = None
     audit_window_utc: tuple[pd.Timestamp, pd.Timestamp] | None = None
     if args.rollover_audit:
@@ -945,10 +962,12 @@ def main() -> int:
         "H4": _coverage(h4_path, start=START, end=END),
     }
 
+    cap_label = f"{args.open_risk_limit_pct:g}".replace(".", "p")
+    cap_experiment_id = EXPERIMENT_ID.replace("cap4pct", f"cap{cap_label}pct", 1)
     active_experiment_id = (
-        f"{EXPERIMENT_ID}_always_active_sl"
+        f"{cap_experiment_id}_always_active_sl"
         if args.keep_stops_during_rollover
-        else EXPERIMENT_ID
+        else cap_experiment_id
     )
     out_root = (
         args.output_dir.expanduser().resolve()
@@ -1016,7 +1035,8 @@ def main() -> int:
     engine.END = END
     engine.STRATEGY_ORDER = STRATEGIES
     execution_config = build_execution_config(
-        keep_stops_during_rollover=args.keep_stops_during_rollover
+        keep_stops_during_rollover=args.keep_stops_during_rollover,
+        open_risk_limit_pct=args.open_risk_limit_pct,
     )
 
     print("Running M1 portfolio replay using the saved DP plans and saved TFB signals.", flush=True)
@@ -1039,7 +1059,7 @@ def main() -> int:
             "risk_fraction_per_trade": RISK_FRACTION,
             "risk_tiers": [RISK_FRACTION],
             "risk_policy": "strict_fixed_risk_no_escalation",
-            "aggregate_open_risk_cap_fraction": AGGREGATE_OPEN_RISK_CAP,
+            "aggregate_open_risk_cap_fraction": open_risk_cap_fraction,
             "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
             "strategies_in_test": list(STRATEGIES),
         }
@@ -1172,7 +1192,7 @@ def main() -> int:
             "risk_fraction_per_trade": RISK_FRACTION,
             "risk_tiers": [RISK_FRACTION],
             "risk_policy": "strict_fixed_risk_no_escalation",
-            "aggregate_open_risk_cap": AGGREGATE_OPEN_RISK_CAP,
+            "aggregate_open_risk_cap": open_risk_cap_fraction,
             "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
             "keep_stops_during_rollover": bool(args.keep_stops_during_rollover),
             "stop_during_rollover_policy": (
@@ -1251,15 +1271,15 @@ def main() -> int:
 
     report = [
         (
-            "# Two-year DP + TFB portfolio experiment (0.5% risk, 4% aggregate open-risk cap, SL active during rollover)"
+            f"# Two-year DP + TFB portfolio experiment (0.5% risk, {args.open_risk_limit_pct:g}% aggregate open-risk cap, SL active during rollover)"
             if args.keep_stops_during_rollover
-            else "# Two-year DP + TFB portfolio experiment (0.5% risk, 4% aggregate open-risk cap)"
+            else f"# Two-year DP + TFB portfolio experiment (0.5% risk, {args.open_risk_limit_pct:g}% aggregate open-risk cap)"
         ),
         "",
         f"- Period: {START.isoformat()} to {END.isoformat()} (end exclusive).",
         f"- Initial capital: USD {INITIAL_CAPITAL:,.2f}.",
         f"- Risk per trade: {RISK_FRACTION:.2%} fixed; no adaptive escalation.",
-        "- Aggregate open-risk cap: 4% of marked equity immediately before each new entry.",
+        f"- Aggregate open-risk cap: {args.open_risk_limit_pct:g}% of marked equity immediately before each new entry.",
         (
             "- Rollover policy: existing plan SL remains active during rollover; TFB trailing stops remain active."
             if args.keep_stops_during_rollover
@@ -1344,7 +1364,7 @@ def main() -> int:
             "- TFB signals are loaded from the exact saved signal file listed in the manifest. Only H4 ATR values needed for trailing-stop management are recalculated from H4 bars.",
             "- Both news datasets from the previous continuous replay are merged and overlapping events are deduplicated before normalization.",
             "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
-            "- Aggregate open risk is capped at 4% of marked equity immediately before each new entry; 0.5% remains the per-entry sizing target.",
+            f"- Aggregate open risk is capped at {args.open_risk_limit_pct:g}% of marked equity immediately before each new entry; 0.5% remains the per-entry sizing target.",
             "- daily_balance_equity_summary.csv reports Europe/Skopje local-day opening balance/equity, closing balance/equity, and M1-close marked changes; partial period days are flagged.",
             "- This is a backtest; broker margin/stop-out and financing are not modeled by the reused research engine.",
             "",
@@ -1355,13 +1375,13 @@ def main() -> int:
     (out_root / "report.md").write_text("\n".join(report), encoding="utf-8")
 
     print(
-        "\n=== TWO-YEAR DP + TFB RESULTS (0.5% RISK, 4% OPEN-RISK CAP; SL ACTIVE DURING ROLLOVER) ==="
+        f"\n=== TWO-YEAR DP + TFB RESULTS (0.5% RISK, {args.open_risk_limit_pct:g}% OPEN-RISK CAP; SL ACTIVE DURING ROLLOVER) ==="
         if args.keep_stops_during_rollover
-        else "\n=== TWO-YEAR DP + TFB RESULTS (0.5% RISK, 4% OPEN-RISK CAP) ==="
+        else f"\n=== TWO-YEAR DP + TFB RESULTS (0.5% RISK, {args.open_risk_limit_pct:g}% OPEN-RISK CAP) ==="
     )
     print(f"PERIOD={START.isoformat()} -> {END.isoformat()} (end-exclusive)")
     print(f"INITIAL_CAPITAL=USD {INITIAL_CAPITAL:,.2f}")
-    print("RISK_PER_TRADE=0.50%; AGGREGATE_OPEN_RISK_CAP=4.00%; TFB_CONCURRENT_POSITION_CAP=None")
+    print(f"RISK_PER_TRADE=0.50%; AGGREGATE_OPEN_RISK_CAP={args.open_risk_limit_pct:.2f}%; TFB_CONCURRENT_POSITION_CAP=None")
     print(
         "ROLLOVER_SL_POLICY=KEEP_ACTIVE"
         if args.keep_stops_during_rollover

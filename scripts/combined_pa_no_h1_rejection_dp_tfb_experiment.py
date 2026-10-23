@@ -730,6 +730,42 @@ def _monthly_rows(
     return rows
 
 
+def _build_swap_rollover_schedule(
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    *,
+    timezone_name: str = "America/New_York",
+    rollover_hour: int = 17,
+    rollover_minute: int = 0,
+    triple_weekday: int = 2,
+) -> list[tuple[pd.Timestamp, int]]:
+    """Build DST-aware IC Markets-style 17:00 New York swap rollovers."""
+    start_utc = _norm_ts(start)
+    end_utc = _norm_ts(end)
+    if start_utc >= end_utc:
+        return []
+    tz = ZoneInfo(timezone_name)
+    first_day = start_utc.tz_convert(tz).date() - timedelta(days=1)
+    last_day = end_utc.tz_convert(tz).date() + timedelta(days=1)
+    events: list[tuple[pd.Timestamp, int]] = []
+    day = first_day
+    while day <= last_day:
+        if day.weekday() < 5:
+            local_naive = pd.Timestamp(
+                year=day.year,
+                month=day.month,
+                day=day.day,
+                hour=rollover_hour,
+                minute=rollover_minute,
+            )
+            event_utc = local_naive.tz_localize(tz).tz_convert("UTC")
+            if start_utc < event_utc <= end_utc:
+                multiplier = 3 if day.weekday() == triple_weekday else 1
+                events.append((event_utc, multiplier))
+        day += timedelta(days=1)
+    return events
+
+
 def run_shared_replay(
     plans: pd.DataFrame,
     breakout_signals: pd.DataFrame,
@@ -760,6 +796,27 @@ def run_shared_replay(
     bars = bars.loc[(bars["timestamp"] >= START) & (bars["timestamp"] < END)].reset_index(drop=True)
     if bars.empty:
         raise ValueError("No M1 execution bars exist in the requested period")
+    swap_rollovers_by_bar: dict[int, list[tuple[pd.Timestamp, int]]] = {}
+    swap_schedule: list[tuple[pd.Timestamp, int]] = []
+    if config.swap_enabled:
+        first_bar_time = pd.Timestamp(bars["timestamp"].iloc[0])
+        last_bar_time = pd.Timestamp(bars["timestamp"].iloc[-1])
+        swap_schedule = _build_swap_rollover_schedule(
+            first_bar_time - pd.Timedelta(minutes=1),
+            last_bar_time,
+            timezone_name=config.swap_rollover_timezone,
+            rollover_hour=config.swap_rollover_hour,
+            rollover_minute=config.swap_rollover_minute,
+            triple_weekday=config.swap_triple_weekday,
+        )
+        bar_times_ns = pd.DatetimeIndex(bars["timestamp"]).as_unit("ns").asi8
+        for event_time, multiplier in swap_schedule:
+            # Charge after processing the last observed M1 bar before rollover.
+            # Stop/target exits on that bar are handled first, so only positions
+            # surviving to the rollover boundary incur swap.
+            bar_idx = int(np.searchsorted(bar_times_ns, event_time.value, side="left") - 1)
+            if 0 <= bar_idx < len(bar_times_ns):
+                swap_rollovers_by_bar.setdefault(bar_idx, []).append((event_time, multiplier))
     news = prepare_news_events(news_events)
     cutoffs = high_impact_exit_cutoffs(news, pre_exit_minutes=config.news_exit_pre_minutes)
     cutoff_map = {_norm_ts(ts): reason for ts, reason in cutoffs}
@@ -847,9 +904,16 @@ def run_shared_replay(
     max_open_positions = 0
     risk_cap_rejections = 0
     breakout_active = 0
+    total_swap_pnl_usd = 0.0
+    total_swap_charges_usd = 0.0
+    total_swap_credits_usd = 0.0
+    swap_position_charge_count = 0
+    swap_audit_rows: list[dict[str, Any]] = []
+    swap_pnl_cumulative_usd = 0.0
 
     def annotate_latest(pos_id: str, row: dict[str, Any]) -> None:
         details = meta.get(pos_id, {})
+        row.setdefault("swap_pnl_usd", float(details.get("swap_pnl_usd", 0.0)))
         row.setdefault("intended_risk", details.get("intended_risk"))
         row.setdefault("actual_risk", details.get("actual_risk", 0.0))
         row.setdefault("reserved_risk", details.get("reserved_risk", 0.0))
@@ -900,6 +964,8 @@ def run_shared_replay(
 
     for i, bar in enumerate(bars.itertuples(index=False)):
         now = _norm_ts(bar.timestamp)
+        swap_pnl_this_bar_usd = 0.0
+        swap_positions_charged_this_bar = 0
         local = now.tz_convert(sk)
         local_minute = local.hour * 60 + local.minute
         rollover = (
@@ -1409,6 +1475,66 @@ def run_shared_replay(
                 elif len(trade_rows) > before:
                     raise RuntimeError("Portfolio position emitted an unexpected trade row")
 
+        # Apply rollover costs only after stop/target execution for the final
+        # pre-rollover M1 bar. The signed swap result affects balance immediately,
+        # therefore it also affects next-entry sizing and every subsequent equity mark.
+        for swap_event_time, swap_multiplier in swap_rollovers_by_bar.get(i, []):
+            for pos_id, pos in list(active.items()):
+                remaining_fraction = (
+                    1.0 if isinstance(pos, BreakoutPosition) else float(pos.remaining_fraction)
+                )
+                exposed_lots = float(pos.volume_lots) * remaining_fraction
+                if exposed_lots <= 0.0:
+                    continue
+                swap_points = (
+                    float(config.swap_long_points)
+                    if pos.direction == "long"
+                    else float(config.swap_short_points)
+                )
+                point_value_usd_per_lot = config.contract_size * config.point
+                swap_pnl_usd = (
+                    swap_points * point_value_usd_per_lot * exposed_lots * swap_multiplier
+                )
+                balance += swap_pnl_usd
+                total_swap_pnl_usd += swap_pnl_usd
+                swap_pnl_this_bar_usd += swap_pnl_usd
+                swap_positions_charged_this_bar += 1
+                swap_position_charge_count += 1
+                if swap_pnl_usd < 0:
+                    total_swap_charges_usd += -swap_pnl_usd
+                else:
+                    total_swap_credits_usd += swap_pnl_usd
+                meta[pos_id]["swap_pnl_usd"] = (
+                    float(meta[pos_id].get("swap_pnl_usd", 0.0)) + swap_pnl_usd
+                )
+                if isinstance(pos, BreakoutPosition):
+                    pos.costs -= swap_pnl_usd
+                else:
+                    pos.realized_costs -= swap_pnl_usd
+                swap_audit_rows.append({
+                    "rollover_timestamp_utc": swap_event_time.isoformat(),
+                    "rollover_timestamp_new_york": swap_event_time.tz_convert(
+                        config.swap_rollover_timezone
+                    ).isoformat(),
+                    "rollover_multiplier": int(swap_multiplier),
+                    "applied_at_m1_bar_utc": now.isoformat(),
+                    "setup_id": pos_id,
+                    "strategy": BREAKOUT_NAME if isinstance(pos, BreakoutPosition) else pos.strategy,
+                    "direction": pos.direction,
+                    "volume_lots": float(pos.volume_lots),
+                    "remaining_fraction": remaining_fraction,
+                    "exposed_lots": exposed_lots,
+                    "swap_mode": "points",
+                    "swap_points_per_lot": swap_points,
+                    "point_value_usd_per_lot": point_value_usd_per_lot,
+                    "swap_pnl_usd": float(swap_pnl_usd),
+                    "accounting_basis": (
+                        "USD simulation; XAUUSD contract size 100, point 0.01, "
+                        "profit currency USD; 1 USD per point per standard lot"
+                    ),
+                })
+
+        swap_pnl_cumulative_usd += swap_pnl_this_bar_usd
         spread = max(0.0, float(bar.spread)) * config.point
         close_bid = float(bar.close)
         close_ask = close_bid + spread
@@ -1430,6 +1556,9 @@ def run_shared_replay(
                 "reserved_open_risk_above_4pct": (
                     reserved / equity > RISK_CAP if equity > 0 else None
                 ),
+                "swap_pnl_this_bar_usd": swap_pnl_this_bar_usd,
+                "cumulative_swap_pnl_usd": swap_pnl_cumulative_usd,
+                "swap_positions_charged_this_bar": swap_positions_charged_this_bar,
             }
         )
 
@@ -1604,7 +1733,15 @@ def run_shared_replay(
             "from the next M1 bar."
         ),
         "end_of_data_open_positions": len(active),
+        "swap_enabled": bool(config.swap_enabled),
+        "swap_rollover_events_in_schedule": int(len(swap_schedule)),
+        "swap_position_charge_count": int(swap_position_charge_count),
+        "swap_total_pnl_usd": float(total_swap_pnl_usd),
+        "swap_total_charged_usd": float(total_swap_charges_usd),
+        "swap_total_credited_usd": float(total_swap_credits_usd),
     }
+    if config.swap_enabled:
+        result["_swap_audit"] = swap_audit_rows
     if audit_window_utc is not None:
         result["_rollover_audit"] = {
             "window_start_utc": audit_window_utc[0].isoformat(),

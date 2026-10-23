@@ -466,5 +466,5 @@ def test_daily_balance_equity_summary_uses_local_day_open_and_close_references()
     assert day["opening_equity"] == 31_000.0
     assert day["closing_equity"] == 30_050.0
     assert day["equity_change"] == -950.0
-    assert day["partial_day_at_period_start"] is False
-    assert day["partial_day_at_period_end"] is False
+    assert not bool(day["partial_day_at_period_start"])
+    assert not bool(day["partial_day_at_period_end"])

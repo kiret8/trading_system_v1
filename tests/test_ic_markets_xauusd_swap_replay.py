@@ -2,6 +2,12 @@ import pandas as pd
 import pytest
 
 from scripts import combined_pa_no_h1_rejection_dp_tfb_experiment as engine
+from scripts.dp_tfb_two_year_1k_adaptive_risk_1_to_5pct_no_open_cap_experiment import (
+    IC_MARKETS_SWAP_LONG_POINTS,
+    IC_MARKETS_SWAP_POINT_VALUE_USD_PER_LOT,
+    IC_MARKETS_SWAP_SHORT_POINTS,
+    build_execution_config,
+)
 
 
 def _config(*, swap_enabled: bool) -> engine.SharedExecutionConfig:
@@ -20,6 +26,22 @@ def _config(*, swap_enabled: bool) -> engine.SharedExecutionConfig:
         swap_rollover_minute=0,
         swap_triple_weekday=2,
     )
+
+
+def test_adaptive_replay_uses_captured_ic_swap_rates_without_open_risk_cap():
+    config = build_execution_config()
+
+    assert config.initial_capital == 1_000.0
+    assert config.risk_tiers == (0.01, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.045, 0.05)
+    assert config.max_total_open_risk is None
+    assert config.remove_stops_during_rollover is False
+    assert config.swap_enabled is True
+    assert config.swap_long_points == IC_MARKETS_SWAP_LONG_POINTS == -53.312
+    assert config.swap_short_points == IC_MARKETS_SWAP_SHORT_POINTS == 36.608
+    assert config.contract_size * config.point == IC_MARKETS_SWAP_POINT_VALUE_USD_PER_LOT == 1.0
+    assert config.swap_rollover_timezone == "America/New_York"
+    assert config.swap_rollover_hour == 17
+    assert config.swap_triple_weekday == 2
 
 
 def test_ic_swap_rollovers_are_dst_aware_and_triple_on_wednesday():

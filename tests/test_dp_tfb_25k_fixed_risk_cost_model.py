@@ -186,9 +186,9 @@ def test_fixed_fee_is_pro_rated_across_partial_exits(monkeypatch):
     )
     config = engine.SharedExecutionConfig(
         initial_capital=25_000.0,
-        risk_fraction=0.01,
-        risk_tiers=(0.01, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.045, 0.05),
-        max_total_open_risk=None,
+        risk_fraction=0.005,
+        risk_tiers=(0.005,),
+        max_total_open_risk=0.04,
         breakout_max_positions=None,
         remove_stops_during_rollover=False,
         commission_per_lot_round_trip=4.0,

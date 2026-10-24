@@ -142,7 +142,10 @@ def test_fixed_fee_is_pro_rated_across_partial_exits(monkeypatch):
         if ts == timestamps[4]:
             open_price, high, low, close = 2502.0, 2506.0, 2501.0, 2504.0
         elif ts == timestamps[8]:
-            open_price, high, low, close = 2505.0, 2511.0, 2502.0, 2510.0
+            open_price, high, low, close = 2505.0, 2511.0, 2503.0, 2510.0
+        elif ts > timestamps[4]:
+            # After TP1 moves the stop to entry, keep subsequent lows above breakeven.
+            open_price, high, low, close = 2504.0, 2504.5, 2503.0, 2504.0
         else:
             open_price, high, low, close = 2502.0, 2504.0, 2501.0, 2503.0
         bars.append(

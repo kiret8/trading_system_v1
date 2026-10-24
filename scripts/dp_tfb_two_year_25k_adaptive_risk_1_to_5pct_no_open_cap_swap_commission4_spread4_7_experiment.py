@@ -879,7 +879,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Two-year continuous replay using only saved David Paul plans and saved TFB signals, "
-            "with USD 1,000 starting equity, a minimum-lot adaptive 1%-to-5% risk ladder, and no aggregate open-risk cap."
+            "with USD 25,000 starting equity, an adaptive minimum-lot 1%-to-5% risk ladder, fixed USD 4/lot round-trip commission, synthetic seeded 4-7 point spread, swap, and no aggregate open-risk cap."
         )
     )
     parser.add_argument("--data-root", type=Path, default=data_root)
@@ -1341,7 +1341,7 @@ def main() -> int:
     engine._atomic_json(out_root / "run_manifest.json", manifest)
 
     report = [
-        "# Two-year DP + TFB portfolio experiment ($1,000 capital; adaptive minimum-lot risk 1%-5%; no aggregate open-risk cap; SL active during rollover)",
+        "# Two-year DP + TFB portfolio experiment ($25,000 capital; adaptive minimum-lot risk 1%-5%; swap; fixed $4/lot round-trip commission; seeded 4-7 point spread; no aggregate open-risk cap; SL active during rollover)",
         "",
         f"- Period: {START.isoformat()} to {END.isoformat()} (end exclusive).",
         f"- Initial capital: USD {INITIAL_CAPITAL:,.2f}.",

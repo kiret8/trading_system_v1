@@ -1757,6 +1757,11 @@ def run_shared_replay(
                     "intended_risk": pos.intended_risk,
                     "actual_risk": pos.actual_risk,
                     "reserved_risk": pos.reserved_risk,
+                    "gross_pnl": pos.gross_pnl,
+                    "costs": pos.costs,
+                    "commission_entry_usd": pos.entry_commission,
+                    "commission_exit_usd": 0.0,
+                    "commission_total_usd": pos.entry_commission,
                     "floating_pnl": (close_mark - pos.entry_price)
                     * (1 if pos.direction == "long" else -1)
                     * config.contract_size * pos.volume_lots,

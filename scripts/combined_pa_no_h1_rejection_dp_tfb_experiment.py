@@ -301,6 +301,7 @@ class SharedExecutionConfig:
     swap_rollover_hour: int = 17
     swap_rollover_minute: int = 0
     swap_triple_weekday: int = 2  # Python weekday: Monday=0, Wednesday=2
+    commission_per_lot_round_trip: float | None = None
 
     def __post_init__(self) -> None:
         if self.initial_capital <= 0:
@@ -328,6 +329,11 @@ class SharedExecutionConfig:
             raise ValueError("swap rollover time must be a valid hour/minute")
         if self.swap_enabled and not self.swap_rollover_timezone:
             raise ValueError("swap_rollover_timezone is required when swap is enabled")
+        if self.commission_per_lot_round_trip is not None and (
+            not math.isfinite(self.commission_per_lot_round_trip)
+            or self.commission_per_lot_round_trip <= 0
+        ):
+            raise ValueError("commission_per_lot_round_trip must be positive and finite")
 
     def engine_config(self) -> PortfolioBacktestConfig:
         return PortfolioBacktestConfig(
@@ -351,7 +357,9 @@ class SharedExecutionConfig:
             rollover_restore_minute_sk=self.rollover_restore_minute_sk,
             session_end_minute_sk=self.session_end_minute_sk,
             timezone=self.timezone,
-            commission_rate_override=None,
+            commission_rate_override=(
+                0.0 if self.commission_per_lot_round_trip is not None else None
+            ),
             entry_slippage_price=self.entry_slippage_price,
         )
 
@@ -389,15 +397,20 @@ def fixed_risk_volume(
     volume_step: float = 0.01,
     volume_min: float = 0.01,
     commission_rate: float = MAX_COMMISSION_RATE,
+    commission_per_lot_round_trip: float | None = None,
 ) -> dict[str, float]:
-    """Size from marked equity with no risk fallback; include entry and stop commissions."""
+    """Size from marked equity, including the selected round-trip commission model."""
     budget = float(equity) * float(risk_fraction)
     distance = abs(float(entry) - float(stop))
-    per_lot = (
-        distance * contract_size
-        + _commission(float(entry) * contract_size, commission_rate)
-        + _commission(float(stop) * contract_size, commission_rate)
+    commission_cost = (
+        float(commission_per_lot_round_trip)
+        if commission_per_lot_round_trip is not None
+        else (
+            _commission(float(entry) * contract_size, commission_rate)
+            + _commission(float(stop) * contract_size, commission_rate)
+        )
     )
+    per_lot = distance * contract_size + commission_cost
     minimum_risk = volume_min * per_lot
     result = {
         "intended_risk": budget,
@@ -435,6 +448,7 @@ def size_for_risk_policy(
     volume_step: float = 0.01,
     volume_min: float = 0.01,
     commission_rate: float = MAX_COMMISSION_RATE,
+    commission_per_lot_round_trip: float | None = None,
 ) -> dict[str, Any]:
     """Return the lowest configured tier whose cost-aware size meets minimum volume."""
     if not risk_tiers:
@@ -450,6 +464,7 @@ def size_for_risk_policy(
             volume_step=volume_step,
             volume_min=volume_min,
             commission_rate=commission_rate,
+            commission_per_lot_round_trip=commission_per_lot_round_trip,
         )
         last = {
             **sized,
@@ -514,9 +529,13 @@ def _close_breakout(
 ) -> tuple[float, dict[str, Any]]:
     sign = 1.0 if pos.direction == "long" else -1.0
     gross = (float(price) - pos.entry_price) * sign * cfg.contract_size * pos.volume_lots
-    commission = _commission(
-        float(price) * cfg.contract_size * pos.volume_lots,
-        _commission_rate_for_timestamp(timestamp, engine_cfg),
+    commission = (
+        float(cfg.commission_per_lot_round_trip) * 0.5 * pos.volume_lots
+        if cfg.commission_per_lot_round_trip is not None
+        else _commission(
+            float(price) * cfg.contract_size * pos.volume_lots,
+            _commission_rate_for_timestamp(timestamp, engine_cfg),
+        )
     )
     pos.gross_pnl += gross
     pos.costs += commission
@@ -544,6 +563,9 @@ def _close_breakout(
         "gross_pnl": pos.gross_pnl,
         "costs": pos.costs,
         "pnl": pos.gross_pnl - pos.costs,
+        "commission_entry_usd": float(pos.entry_commission),
+        "commission_exit_usd": float(commission),
+        "commission_total_usd": float(pos.entry_commission + commission),
         "r_multiple": (pos.gross_pnl - pos.costs) / pos.actual_risk if pos.actual_risk else None,
         "resolution": reason,
         **pos.fundamental_context,
@@ -560,6 +582,14 @@ def _record_plan_trade(
     actual_risk: float,
 ) -> dict[str, Any]:
     row = _trade_record(pos, exit_time, exit_price, resolution, status)
+    if bool(getattr(pos, "_flat_commission_mode", False)):
+        entry_commission = float(getattr(pos, "_flat_commission_entry_usd", 0.0))
+        exit_commission = float(getattr(pos, "_flat_commission_exit_usd", 0.0))
+        row.update(
+            commission_entry_usd=entry_commission,
+            commission_exit_usd=exit_commission,
+            commission_total_usd=entry_commission + exit_commission,
+        )
     row.update(
         {
             "intended_risk": float(pos.risk_before_execution * pos.risk_fraction),
@@ -904,6 +934,8 @@ def run_shared_replay(
     max_open_positions = 0
     risk_cap_rejections = 0
     breakout_active = 0
+    total_commission_entry_usd = 0.0
+    total_commission_exit_usd = 0.0
     total_swap_pnl_usd = 0.0
     total_swap_charges_usd = 0.0
     total_swap_credits_usd = 0.0
@@ -921,7 +953,7 @@ def run_shared_replay(
         row.update(details.get("trade_details", {}))
 
     def force_close(pos_id: str, now: pd.Timestamp, bar: Any, reason: str) -> None:
-        nonlocal balance, breakout_active
+        nonlocal balance, breakout_active, total_commission_exit_usd
         pos = active[pos_id]
         price = _price_at_open(pos, bar, config)
         if isinstance(pos, BreakoutPosition):
@@ -934,9 +966,11 @@ def run_shared_replay(
                 cfg=config,
                 engine_cfg=engine_cfg,
             )
+            total_commission_exit_usd += float(record.get("commission_exit_usd", 0.0))
             trade_rows.append(record)
             breakout_active -= 1
         else:
+            remaining_fraction_before_close = float(pos.remaining_fraction)
             _close_fraction(
                 pos,
                 pos.remaining_fraction,
@@ -946,6 +980,21 @@ def run_shared_replay(
                 cfg=engine_cfg,
             )
             balance = float(balance_holder["balance"])
+            if config.commission_per_lot_round_trip is not None:
+                exit_commission = (
+                    float(config.commission_per_lot_round_trip)
+                    * 0.5
+                    * pos.volume_lots
+                    * remaining_fraction_before_close
+                )
+                balance -= exit_commission
+                pos.realized_costs += exit_commission
+                setattr(
+                    pos,
+                    "_flat_commission_exit_usd",
+                    float(getattr(pos, "_flat_commission_exit_usd", 0.0)) + exit_commission,
+                )
+                total_commission_exit_usd += exit_commission
             record = _record_plan_trade(
                 pos,
                 exit_time=now,
@@ -1183,6 +1232,7 @@ def run_shared_replay(
                 commission_rate=max(
                     _commission_rate_for_timestamp(now, engine_cfg), MAX_COMMISSION_RATE
                 ),
+                commission_per_lot_round_trip=config.commission_per_lot_round_trip,
             )
             decision.update(
                 intended_risk=sized["intended_risk"],
@@ -1248,11 +1298,16 @@ def run_shared_replay(
                 trade_rows.append(decision)
                 continue
 
-            entry_commission = _commission(
-                entry * config.contract_size * volume,
-                _commission_rate_for_timestamp(now, engine_cfg),
+            entry_commission = (
+                float(config.commission_per_lot_round_trip) * 0.5 * volume
+                if config.commission_per_lot_round_trip is not None
+                else _commission(
+                    entry * config.contract_size * volume,
+                    _commission_rate_for_timestamp(now, engine_cfg),
+                )
             )
             balance -= entry_commission
+            total_commission_entry_usd += entry_commission
             if candidate["kind"] == "plan":
                 target_events = _targets_for_plan(raw)
                 target_price = logical_target
@@ -1303,6 +1358,10 @@ def run_shared_replay(
                     costs=entry_commission,
                 )
                 breakout_active += 1
+            if config.commission_per_lot_round_trip is not None and candidate["kind"] == "plan":
+                setattr(pos, "_flat_commission_mode", True)
+                setattr(pos, "_flat_commission_entry_usd", entry_commission)
+                setattr(pos, "_flat_commission_exit_usd", 0.0)
             active[pos_id] = pos
             meta[pos_id] = {
                 "intended_risk": intended,
@@ -1426,6 +1485,7 @@ def run_shared_replay(
                         cfg=config,
                         engine_cfg=engine_cfg,
                     )
+                    total_commission_exit_usd += float(record.get("commission_exit_usd", 0.0))
                     trade_rows.append(record)
                     annotate_latest(pos_id, trade_rows[-1])
                     active.pop(pos_id)
@@ -1450,6 +1510,7 @@ def run_shared_replay(
                         pos.stop_updates += 1
             else:
                 before = len(trade_rows)
+                remaining_fraction_before = float(pos.remaining_fraction)
                 balance, closed = _process_position_bar(
                     pos,
                     bar,
@@ -1459,6 +1520,40 @@ def run_shared_replay(
                     trade_rows=trade_rows,
                     entry_bar=pos.entry_time == now,
                 )
+                if config.commission_per_lot_round_trip is not None:
+                    fraction_closed = max(
+                        0.0, remaining_fraction_before - float(pos.remaining_fraction)
+                    )
+                    exit_commission = (
+                        float(config.commission_per_lot_round_trip)
+                        * 0.5
+                        * pos.volume_lots
+                        * fraction_closed
+                    )
+                    if exit_commission > 0:
+                        balance -= exit_commission
+                        pos.realized_costs += exit_commission
+                        setattr(
+                            pos,
+                            "_flat_commission_exit_usd",
+                            float(getattr(pos, "_flat_commission_exit_usd", 0.0))
+                            + exit_commission,
+                        )
+                        total_commission_exit_usd += exit_commission
+                        if closed and len(trade_rows) > before:
+                            closed_row = trade_rows[-1]
+                            closed_row["costs"] = float(closed_row.get("costs", 0.0)) + exit_commission
+                            closed_row["pnl"] = float(closed_row.get("pnl", 0.0)) - exit_commission
+                            closed_row["commission_entry_usd"] = float(
+                                getattr(pos, "_flat_commission_entry_usd", 0.0)
+                            )
+                            closed_row["commission_exit_usd"] = float(
+                                getattr(pos, "_flat_commission_exit_usd", 0.0)
+                            )
+                            closed_row["commission_total_usd"] = (
+                                closed_row["commission_entry_usd"]
+                                + closed_row["commission_exit_usd"]
+                            )
                 if closed:
                     annotate_latest(pos_id, trade_rows[-1])
                     trade_rows[-1]["intended_risk"] = meta[pos_id]["intended_risk"]
@@ -1739,6 +1834,24 @@ def run_shared_replay(
         "swap_total_pnl_usd": float(total_swap_pnl_usd),
         "swap_total_charged_usd": float(total_swap_charges_usd),
         "swap_total_credited_usd": float(total_swap_credits_usd),
+        "commission_model": (
+            "fixed_usd_per_lot_round_trip"
+            if config.commission_per_lot_round_trip is not None
+            else "historical_rate_schedule"
+        ),
+        "commission_per_lot_round_trip_usd": config.commission_per_lot_round_trip,
+        "commission_total_entry_usd": (
+            float(total_commission_entry_usd)
+            if config.commission_per_lot_round_trip is not None else None
+        ),
+        "commission_total_exit_usd": (
+            float(total_commission_exit_usd)
+            if config.commission_per_lot_round_trip is not None else None
+        ),
+        "commission_total_paid_usd": (
+            float(total_commission_entry_usd + total_commission_exit_usd)
+            if config.commission_per_lot_round_trip is not None else None
+        ),
     }
     if config.swap_enabled:
         result["_swap_audit"] = swap_audit_rows

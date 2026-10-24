@@ -53,7 +53,7 @@ DP_STRATEGY = "david_paul_reverse_divergence"
 TFB_STRATEGY = engine.BREAKOUT_NAME
 STRATEGIES = (DP_STRATEGY, TFB_STRATEGY)
 SAVED_ARTIFACT_DIRNAME = "continuous_saved_pa_dp_tfb_20240910_20260910_1pct_uncapped"
-EXPERIMENT_ID = "dp_tfb_two_year_25k_fixed_risk_0_5pct_4pct_open_cap_swap_commission4_spread4_7_sl_active_20240910_20260910"
+EXPERIMENT_ID = "dp25k_fixed05_cap04_swap4_spread4_7"
 
 
 def main_repo_root() -> Path:

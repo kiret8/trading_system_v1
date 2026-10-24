@@ -1018,6 +1018,8 @@ def main() -> int:
     print("Loading M1, H4 ATR, and the two news datasets used by the previous replay.", flush=True)
     m1 = pd.read_parquet(m1_path)
     m1["timestamp"] = pd.to_datetime(m1["timestamp"], utc=True, errors="raise")
+    m1 = m1.loc[(m1["timestamp"] >= START) & (m1["timestamp"] < END)].copy()
+    m1 = m1.sort_values("timestamp").reset_index(drop=True)
     m1["spread"] = deterministic_spread_points(m1["timestamp"])
 
     h4 = pd.read_parquet(h4_path)
@@ -1347,6 +1349,8 @@ def main() -> int:
         f"- Initial capital: USD {INITIAL_CAPITAL:,.2f}.",
         f"- Commission: USD {FIXED_COMMISSION_PER_LOT_ROUND_TRIP:.2f} per standard lot round trip (USD 2.00/lot at entry and USD 2.00/lot at exit; pro-rata for partial exits).",
         f"- Spread: synthetic integer points {SPREAD_MIN_POINTS}-{SPREAD_MAX_POINTS}, deterministic seed {SPREAD_RANDOM_SEED}; not reconstructed historical spread data.",
+        f"- Commission actually charged in replay: entry USD {replay_result.get('commission_total_entry_usd', 0.0):,.2f}, exit USD {replay_result.get('commission_total_exit_usd', 0.0):,.2f}, total USD {replay_result.get('commission_total_paid_usd', 0.0):,.2f}.",
+        f"- Spread observations by point value: {m1['spread'].value_counts().sort_index().to_dict()}.",
         "- Risk policy: start at 1.0%; if the 0.01-lot minimum is not executable within that risk budget, try 1.5%, 2.0%, 2.5%, 3.0%, 3.5%, 4.0%, 4.5%, then 5.0%; skip the setup if it still cannot support 0.01 lot.",
         "- Aggregate open-risk limit: disabled; multiple open positions are not blocked by a portfolio-wide risk cap.",
         "- Rollover policy: existing plan SL remains active during rollover; TFB trailing stops remain active.",

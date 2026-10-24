@@ -198,8 +198,8 @@ def test_fixed_fee_is_pro_rated_across_partial_exits(monkeypatch):
     trade = trades.iloc[0]
     lots = float(trade["volume_lots"])
     assert trade["resolution"] == "targets"
-    assert trade["tp1_hit"] is True
-    assert trade["tp2_hit"] is True
+    assert bool(trade["tp1_hit"]) is True
+    assert bool(trade["tp2_hit"]) is True
     assert trade["commission_entry_usd"] == pytest.approx(2.0 * lots)
     assert trade["commission_exit_usd"] == pytest.approx(2.0 * lots)
     assert trade["commission_total_usd"] == pytest.approx(4.0 * lots)

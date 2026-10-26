@@ -21,12 +21,16 @@ class ManagedPositionState:
     rollover_saved_sl: float | None = None
     last_seen_sl: float = 0.0
     last_seen_tp: float = 0.0
+    # TFB-only live trailing state; defaults preserve compatibility with older state files.
+    trailing_extreme: float | None = None
+    last_trailing_m1: str | None = None
 
 
 @dataclass
 class LiveState:
     schema_version: int = 1
     last_processed_m5: str | None = None
+    last_processed_tfb_h4: str | None = None
     executed_setups: dict[str, dict[str, Any]] = field(default_factory=dict)
     positions: dict[str, ManagedPositionState] = field(default_factory=dict)
 
@@ -49,6 +53,7 @@ class StateStore:
         self.state = LiveState(
             schema_version=int(raw.get("schema_version", 1)),
             last_processed_m5=raw.get("last_processed_m5"),
+            last_processed_tfb_h4=raw.get("last_processed_tfb_h4"),
             executed_setups=dict(raw.get("executed_setups", {})),
             positions={
                 str(key): ManagedPositionState(**value)

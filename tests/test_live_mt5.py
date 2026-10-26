@@ -355,6 +355,26 @@ def test_demo_profile_defaults_to_25k_and_half_percent_risk() -> None:
     }
 
 
+def test_demo_runner_uses_extended_live_market_data_counts(tmp_path: Path) -> None:
+    from trading_system.live_mt5.runner import LiveConfig, LiveMT5Runner
+
+    runner = LiveMT5Runner(
+        SimpleNamespace(mt5=FakeMT5()),
+        LiveConfig(
+            state_path=tmp_path / "state.json",
+            audit_path=tmp_path / "audit.jsonl",
+        ),
+    )
+
+    assert runner._market_data().config.resolved_counts() == {
+        "D1": 260,
+        "H4": 300,
+        "H1": 750,
+        "M15": 1500,
+        "M5": 3000,
+        "M1": 5000,
+    }
+
 
 def test_demo_guard_rejects_real_account_and_wrong_starting_balance(tmp_path: Path) -> None:
     from trading_system.live_mt5.runner import LiveConfig, LiveMT5Runner

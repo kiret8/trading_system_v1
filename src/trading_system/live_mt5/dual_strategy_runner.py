@@ -542,12 +542,24 @@ class LiveMT5Runner:
     ) -> None:
         positions = [p for p in self._positions() if self._is_our_position(p)]
         suffix = str(setup_id)[-18:]
+        expected_tag = "TFBREAK" if strategy == "trend_following_breakout" else "DAVIDPA"
         matched = next(
-            (p for p in positions if str(getattr(p, "comment", "")).endswith(suffix)),
+            (
+                p for p in positions
+                if self._tag(p) == expected_tag
+                and str(getattr(p, "comment", "")).endswith(suffix)
+            ),
             None,
         )
         if matched is None and order_ticket is not None:
-            matched = next((p for p in positions if int(getattr(p, "ticket", 0)) == int(order_ticket)), None)
+            matched = next(
+                (
+                    p for p in positions
+                    if self._tag(p) == expected_tag
+                    and int(getattr(p, "ticket", 0)) == int(order_ticket)
+                ),
+                None,
+            )
         if matched is None:
             self.audit.write("position_registration_pending", setup_id=setup_id, strategy=strategy)
             self.state_store.save()

@@ -112,13 +112,11 @@ def test_server_epoch_series_conversion_uses_configured_server_timezone() -> Non
 
 def test_live_strategy_diagnostics_contract_names_only_production_strategies() -> None:
     production = {
-        "price_action",
-        "trendline_break",
+        "trend_following_breakout",
         "david_paul_reverse_divergence",
     }
     assert production == {
-        "price_action",
-        "trendline_break",
+        "trend_following_breakout",
         "david_paul_reverse_divergence",
     }
 
@@ -323,3 +321,34 @@ def test_state_store_round_trip(tmp_path: Path) -> None:
         restored.state.executed_setups["setup-1"]["order_ticket"]
         == 456
     )
+
+
+
+def test_tfb_market_order_can_be_submitted_without_fixed_target() -> None:
+    mt5 = FakeMT5()
+    executor = MT5Executor(mt5, symbol="XAUUSD", magic=332000, dry_run=False)
+    result = executor.market_entry(
+        setup_id="tfb-setup-20261026",
+        strategy="TFBREAK",
+        direction="bullish",
+        volume=0.05,
+        stop_price=1990.0,
+        target_price=None,
+    )
+    assert result.success is True
+    assert mt5.requests[-1]["sl"] == 1990.0
+    assert mt5.requests[-1]["tp"] == 0.0
+    assert "TFBREAK" in mt5.requests[-1]["comment"]
+
+
+def test_demo_profile_defaults_to_25k_and_half_percent_risk() -> None:
+    from trading_system.live_mt5.runner import LiveConfig, STRATEGY_NAMES
+
+    config = LiveConfig()
+    assert config.expected_initial_balance == 25_000.0
+    assert config.risk_fraction == 0.005
+    assert config.max_total_open_risk == 0.04
+    assert STRATEGY_NAMES == {
+        "trend_following_breakout",
+        "david_paul_reverse_divergence",
+    }

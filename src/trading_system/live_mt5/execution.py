@@ -111,7 +111,7 @@ class MT5Executor:
         direction: str,
         volume: float,
         stop_price: float,
-        target_price: float,
+        target_price: float | None,
     ) -> ExecutionResult:
         info = self.mt5.symbol_info(self.symbol)
         tick = self.mt5.symbol_info_tick(self.symbol)
@@ -132,8 +132,15 @@ class MT5Executor:
 
         digits = int(getattr(info, "digits", 2))
         sl = round(float(stop_price), digits)
-        tp = round(float(target_price), digits)
-        comment = f"TS33|{str(strategy)[:8]}|{str(setup_id)[-18:]}"
+        tp = 0.0 if target_price is None else round(float(target_price), digits)
+        strategy_name = str(strategy)
+        if strategy_name in {"TFBREAK", "trend_following_breakout"}:
+            strategy_tag = "TFBREAK"
+        elif strategy_name == "david_paul_reverse_divergence":
+            strategy_tag = "DAVIDPA"
+        else:
+            strategy_tag = strategy_name[:8]
+        comment = f"TS33|{strategy_tag}|{str(setup_id)[-18:]}"
 
         request = {
             "action": int(self.mt5.TRADE_ACTION_DEAL),

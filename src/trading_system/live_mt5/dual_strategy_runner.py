@@ -25,7 +25,7 @@ from trading_system.strategy_v33.trend_following_breakout import (
 from .audit import AuditLog
 from .connection import MT5Connection
 from .execution import MT5Executor
-from .market_data import MT5MarketData, MarketDataConfig
+from .market_data import DEFAULT_LIVE_COUNTS, MT5MarketData, MarketDataConfig
 from .news import LiveNewsFeed
 from .risk import LiveRiskManager
 from .state import LiveState, ManagedPositionState, StateStore
@@ -96,11 +96,15 @@ class LiveMT5Runner:
         self._seen_external_tickets: set[int] = set()
 
     def _market_data(self) -> MT5MarketData:
+        counts = {
+            **DEFAULT_LIVE_COUNTS,
+            **(self.config.market_data_counts or {}),
+        }
         return MT5MarketData(
             self.connection.mt5,
             symbol=self.config.symbol,
             config=MarketDataConfig(
-                self.config.market_data_counts,
+                counts,
                 server_timezone=self.config.mt5_server_timezone,
             ),
         )

@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from trading_system.fundamental.replay import setup_reading_allowed
 from trading_system.live_mt5.features import build_live_feature_layers
@@ -352,3 +353,46 @@ def test_demo_profile_defaults_to_25k_and_half_percent_risk() -> None:
         "trend_following_breakout",
         "david_paul_reverse_divergence",
     }
+
+
+
+def test_demo_guard_rejects_real_account_and_wrong_starting_balance(tmp_path: Path) -> None:
+    from trading_system.live_mt5.runner import LiveConfig, LiveMT5Runner
+
+    class AccountMT5:
+        ACCOUNT_TRADE_MODE_DEMO = 0
+
+        def __init__(self, trade_mode: int, balance: float) -> None:
+            self._account = SimpleNamespace(
+                trade_mode=trade_mode,
+                balance=balance,
+                equity=balance,
+                login=123456,
+                server="ICMarketsSC-Demo",
+            )
+
+        def account_info(self):
+            return self._account
+
+        def last_error(self):
+            return (0, "ok")
+
+    def make_runner(mt5):
+        return LiveMT5Runner(
+            SimpleNamespace(mt5=mt5),
+            LiveConfig(
+                state_path=tmp_path / "state.json",
+                audit_path=tmp_path / "audit.jsonl",
+            ),
+        )
+
+    with pytest.raises(RuntimeError, match="DEMO SAFETY STOP"):
+        make_runner(AccountMT5(trade_mode=2, balance=25_000.0))._verify_demo_account()
+
+    with pytest.raises(RuntimeError, match="DEMO BALANCE SAFETY STOP"):
+        make_runner(AccountMT5(trade_mode=0, balance=24_999.0))._verify_demo_account()
+
+    runner = make_runner(AccountMT5(trade_mode=0, balance=25_000.0))
+    runner._verify_demo_account()
+    assert runner.state_store.state.initial_account_balance == 25_000.0
+    assert runner.state_store.state.account_login == 123456

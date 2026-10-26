@@ -647,6 +647,10 @@ class LiveMT5Runner:
             )
         except Exception as exc:
             self.audit.write("tfb_fundamental_context_error", error_type=type(exc).__name__, error=str(exc))
+            # The strategy's fundamental bias is soft context, but a failed
+            # context build means the required live fundamentals were not read.
+            # Fail closed for this entry rather than silently bypassing context.
+            return
 
         row = signals.iloc[-1].to_dict()
         self._execute_tfb_signal(row, now, news_events, latest_m1)

@@ -877,6 +877,8 @@ class LiveMT5Runner:
 
     def run_once(self) -> None:
         self.connection.ensure()
+        # Re-check on every cycle as a reconnect must never silently switch the bot to a real account.
+        self._verify_demo_account()
         now = self._now_utc()
 
         if self._last_news_refresh is None or (now - self._last_news_refresh).total_seconds() >= self.config.news_refresh_seconds:

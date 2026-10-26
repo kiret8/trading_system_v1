@@ -87,17 +87,39 @@ def test_live_news_feed_refresh_uses_existing_forexfactory_provider(tmp_path, mo
 
 
 def test_mt5_epoch_timestamp_is_normalized_from_ic_markets_server_time() -> None:
-    # On the connected IC Markets terminal, raw MT5 epoch values correspond
-    # to broker-server wall-clock time. Convert through the configured
-    # server timezone before exposing canonical UTC to the strategy engine.
-    utc = MT5MarketData.mt5_time_to_utc(
-        1790852400,
-        "Europe/Athens",
-    )
+    # 2026-10-01 is within the IC Markets GMT+3 server season.
+    utc = MT5MarketData.mt5_time_to_utc(1790852400)
     assert utc == pd.Timestamp("2026-10-01 08:00:00+00:00")
 
 
-def test_server_epoch_series_conversion_uses_configured_server_timezone() -> None:
+def test_ic_markets_server_epoch_series_conversion_uses_broker_dst_schedule() -> None:
+    market_data = MT5MarketData(
+        SimpleNamespace(),
+        config=MarketDataConfig(server_timezone="ICMarkets"),
+    )
+    values = pd.Series([1793055900, 1793056200, 1793056500])
+    converted = market_data._server_epoch_to_utc(values)
+
+    assert list(converted) == [
+        pd.Timestamp("2026-10-26 20:05:00+00:00"),
+        pd.Timestamp("2026-10-26 20:10:00+00:00"),
+        pd.Timestamp("2026-10-26 20:15:00+00:00"),
+    ]
+
+
+def test_ic_markets_server_timezone_uses_broker_specific_dst_boundaries() -> None:
+    # IC Markets remains GMT+3 after Europe/Athens changes to GMT+2 in October.
+    assert MT5MarketData.mt5_time_to_utc(1793056500) == pd.Timestamp(
+        "2026-10-26 20:15:00+00:00"
+    )
+    # By 2026-11-02 the broker has returned to GMT+2.
+    raw_november = int(pd.Timestamp("2026-11-02 12:00:00", tz="UTC").timestamp())
+    assert MT5MarketData.mt5_time_to_utc(raw_november) == pd.Timestamp(
+        "2026-11-02 10:00:00+00:00"
+    )
+
+
+def test_server_epoch_series_conversion_supports_explicit_iana_timezone() -> None:
     market_data = MT5MarketData(
         SimpleNamespace(),
         config=MarketDataConfig(server_timezone="Europe/Athens"),

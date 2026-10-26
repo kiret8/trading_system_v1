@@ -15,6 +15,7 @@ from trading_system.strategy_v33.orchestrator import StrategyOrchestratorV33
 from trading_system.strategy_v33.schema import TradePlanV33
 from trading_system.strategy_v33.trend_following_breakout import (
     TrendFollowingBreakoutConfig,
+    attach_fundamental_context,
     d1_regime_table,
     generate_signals,
     h4_breakout_table,
@@ -24,7 +25,6 @@ from trading_system.strategy_v33.trend_following_breakout import (
 from .audit import AuditLog
 from .connection import MT5Connection
 from .execution import MT5Executor
-from .features import build_live_feature_layers
 from .market_data import MT5MarketData, MarketDataConfig
 from .news import LiveNewsFeed
 from .risk import LiveRiskManager
@@ -600,6 +600,10 @@ class LiveMT5Runner:
 
         # Record that this H4 candle is being handled before any broker side-effect;
         # restart recovery then relies on executed_setup IDs and broker tickets.
+        if not self.news.is_ready(now):
+            self.audit.write("news_data_not_ready", strategy="trend_following_breakout")
+            return
+
         self.state_store.state.last_processed_tfb_h4 = bar_close.isoformat()
         self.state_store.save()
 
@@ -612,6 +616,25 @@ class LiveMT5Runner:
         self.audit.write("tfb_signal_scan", h4_close=bar_close, stats=stats, signals_found=len(signals))
         if signals.empty:
             return
+
+        try:
+            signals = attach_fundamental_context(
+                signals,
+                news_events,
+                daily_context=self.news._daily_context,
+            )
+            self.audit.write(
+                "tfb_fundamental_signal_context",
+                h4_close=bar_close,
+                rows=len(signals),
+                fundamental_available=bool(signals["fundamental_available"].iloc[-1]),
+                fundamental_score=float(signals["fundamental_score"].iloc[-1]),
+                fundamental_alignment=str(signals["fundamental_alignment"].iloc[-1]),
+                recent_news=str(signals["fundamental_recent_news"].iloc[-1]),
+                news_window_active=bool(signals["fundamental_news_window_active"].iloc[-1]),
+            )
+        except Exception as exc:
+            self.audit.write("tfb_fundamental_context_error", error_type=type(exc).__name__, error=str(exc))
 
         row = signals.iloc[-1].to_dict()
         self._execute_tfb_signal(row, now, news_events, latest_m1)
@@ -913,7 +936,6 @@ class LiveMT5Runner:
                 self.state_store.save()
                 return
 
-            features = build_live_feature_layers(frames)
             plans = self._new_dp_plans(frames, latest_m5)
             self.audit.write(
                 "strategy_cycle",

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+
+from dateutil import tz
+from dateutil.relativedelta import SU, relativedelta
 import pandas as pd
 
 
@@ -28,14 +31,95 @@ DEFAULT_LIVE_COUNTS = {
     "M1": 5000,
 }
 
+ICMARKETS_TIMEZONE_NAME = "ICMarkets"
+# IC Markets server time uses GMT+2 in standard time and GMT+3 during its
+# broker DST season. Its DST dates follow the second Sunday in March through
+# the first Sunday in November, not the Europe/Athens DST transition dates.
+_ICMARKETS_SERVER_TZ = tz.tzrange(
+    "ICMarketsStandard",
+    timedelta(hours=2),
+    "ICMarketsDST",
+    timedelta(hours=3),
+    start=relativedelta(month=3, day=1, weekday=SU(2), hours=2),
+    end=relativedelta(month=11, day=1, weekday=SU(1), hours=2),
+)
+
+
+def _first_sunday_in_november(year: int) -> date:
+    first = date(year, 11, 1)
+    return first + timedelta(days=(6 - first.weekday()) % 7)
+
+
+def _icmarkets_server_times_to_utc(
+    naive: pd.DatetimeIndex,
+) -> pd.DatetimeIndex:
+    """Normalize observed IC Markets server-wall-clock timestamps to UTC.
+
+    The terminal's time field has been observed to contain broker wall-clock
+    values encoded as epoch seconds. The custom tzrange follows IC Markets'
+    GMT+2/GMT+3 DST schedule, which differs from the European timezone calendar.
+    Repeated fall-back-hour timestamps are resolved by detecting the clock's
+    backward step in the ordered broker bars; ambiguous isolated samples fail
+    closed rather than silently shifting bars by an hour.
+    """
+    values = list(naive.to_pydatetime())
+    rollback_days: set[date] = set()
+    previous: datetime | None = None
+    for value in values:
+        if (
+            previous is not None
+            and value < previous
+            and value.date() == previous.date()
+            and value.date() == _first_sunday_in_november(value.year)
+        ):
+            rollback_days.add(value.date())
+        previous = value
+
+    utc_values: list[datetime] = []
+    previous = None
+    after_rollback: set[date] = set()
+    for value in values:
+        start_sunday = date(value.year, 3, 1)
+        start_sunday += timedelta(days=(6 - start_sunday.weekday()) % 7 + 7)
+        if value.date() == start_sunday and value.hour == 2:
+            raise ValueError(
+                "Ambiguous/nonexistent IC Markets server time during the spring DST transition; "
+                "refusing to normalize this bar timestamp."
+            )
+
+        fallback_day = _first_sunday_in_november(value.year)
+        if (
+            previous is not None
+            and value < previous
+            and value.date() == previous.date()
+            and value.date() == fallback_day
+        ):
+            after_rollback.add(value.date())
+
+        if value.date() == fallback_day and value.hour == 2:
+            if value.date() not in rollback_days:
+                raise ValueError(
+                    "Ambiguous IC Markets server time in the fall DST hour; "
+                    "fetch a bar window spanning the clock rollback and retry."
+                )
+            fold = 1 if value.date() in after_rollback else 0
+        else:
+            fold = 0
+
+        aware = value.replace(tzinfo=_ICMARKETS_SERVER_TZ, fold=fold)
+        utc_values.append(aware.astimezone(timezone.utc))
+        previous = value
+
+    return pd.DatetimeIndex(utc_values)
+
 
 @dataclass(frozen=True)
 class MarketDataConfig:
     counts: dict[str, int] | None = None
-    # IC Markets terminal observed timestamps correspond to broker/server
-    # local wall-clock time. Normalize them to canonical UTC with this
-    # timezone (DST-aware) before strategy evaluation.
-    server_timezone: str = "Europe/Athens"
+    # The ICMarkets profile follows the broker's GMT+2/GMT+3 DST schedule.
+    # Other IANA timezone names remain supported for terminals with a different
+    # server-time convention.
+    server_timezone: str = ICMARKETS_TIMEZONE_NAME
 
     def resolved_counts(self) -> dict[str, int]:
         return {
@@ -73,10 +157,12 @@ class MT5MarketData:
         return info
 
     def _server_epoch_to_utc(self, values: Any) -> pd.DatetimeIndex:
-        # pd.to_datetime(Series) returns a Series, whose timezone methods live
-        # under .dt. Convert to DatetimeIndex so the same vectorized path works
-        # for Series, lists, arrays, and other sequence-like inputs.
+        # The observed IC Markets feed represents server-local wall-clock
+        # values in the MT5 time field. Its GMT+2/GMT+3 calendar differs from
+        # Europe/Athens by one week at each DST transition in 2026.
         naive = pd.DatetimeIndex(pd.to_datetime(values, unit="s"))
+        if self.config.server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
+            return _icmarkets_server_times_to_utc(naive)
         localized = naive.tz_localize(
             self.config.server_timezone,
             ambiguous="infer",
@@ -180,11 +266,13 @@ class MT5MarketData:
     @staticmethod
     def mt5_time_to_utc(
         value: int | float,
-        server_timezone: str = "Europe/Athens",
+        server_timezone: str = ICMARKETS_TIMEZONE_NAME,
     ) -> pd.Timestamp:
         """Convert an MT5 broker-server epoch timestamp to canonical UTC."""
-        naive = pd.Timestamp(pd.to_datetime(value, unit="s"))
-        return naive.tz_localize(server_timezone).tz_convert("UTC")
+        naive = pd.DatetimeIndex([pd.Timestamp(pd.to_datetime(value, unit="s"))])
+        if server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
+            return _icmarkets_server_times_to_utc(naive)[0]
+        return naive.tz_localize(server_timezone).tz_convert("UTC")[0]
 
     @staticmethod
     def latest_timestamp(frame: pd.DataFrame):

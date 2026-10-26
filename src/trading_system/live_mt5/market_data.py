@@ -19,11 +19,12 @@ class MarketDataConfig:
 
     def resolved_counts(self) -> dict[str, int]:
         return {
-            "D1": 120,
+            "D1": 260,
             "H4": 300,
             "H1": 750,
             "M15": 1500,
             "M5": 3000,
+            "M1": 5000,
             **(self.counts or {}),
         }
 
@@ -71,7 +72,7 @@ class MT5MarketData:
     def fetch(self, timeframe: str, count: int | None = None) -> pd.DataFrame:
         self.ensure_symbol()
         name = str(timeframe).upper()
-        if name not in TIMEFRAME_NAMES:
+        if name not in (*TIMEFRAME_NAMES, "M1"):
             raise ValueError(f"Unsupported timeframe: {timeframe}")
 
         tf = getattr(self.mt5, f"TIMEFRAME_{name}")

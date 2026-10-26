@@ -31,6 +31,9 @@ class LiveState:
     schema_version: int = 1
     last_processed_m5: str | None = None
     last_processed_tfb_h4: str | None = None
+    initial_account_balance: float | None = None
+    account_login: int | None = None
+    account_server: str | None = None
     executed_setups: dict[str, dict[str, Any]] = field(default_factory=dict)
     positions: dict[str, ManagedPositionState] = field(default_factory=dict)
 
@@ -54,6 +57,9 @@ class StateStore:
             schema_version=int(raw.get("schema_version", 1)),
             last_processed_m5=raw.get("last_processed_m5"),
             last_processed_tfb_h4=raw.get("last_processed_tfb_h4"),
+            initial_account_balance=(float(raw["initial_account_balance"]) if raw.get("initial_account_balance") is not None else None),
+            account_login=(int(raw["account_login"]) if raw.get("account_login") is not None else None),
+            account_server=(str(raw["account_server"]) if raw.get("account_server") is not None else None),
             executed_setups=dict(raw.get("executed_setups", {})),
             positions={
                 str(key): ManagedPositionState(**value)

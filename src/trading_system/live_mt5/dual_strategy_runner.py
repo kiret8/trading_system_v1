@@ -52,7 +52,7 @@ class LiveConfig:
     news_events_path: Path = Path("data/processed/fundamental/news_events.parquet")
     news_max_age_minutes: int = 30
     daily_context_path: Path = Path("data/processed/fundamental/gdelt_daily_context.parquet")
-    mt5_server_timezone: str = "Europe/Athens"
+    mt5_server_timezone: str = "ICMarkets"
     state_path: Path = Path("data/live_mt5/state.json")
     audit_path: Path = Path("data/live_mt5/audit.jsonl")
     dry_run: bool = True

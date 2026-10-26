@@ -8,6 +8,26 @@ import pandas as pd
 
 TIMEFRAME_NAMES = ("D1", "H4", "H1", "M15", "M5")
 
+# Preserve the historical rolling windows used by the existing replay scripts.
+DEFAULT_COUNTS = {
+    "D1": 120,
+    "H4": 300,
+    "H1": 750,
+    "M15": 1500,
+    "M5": 3000,
+}
+
+# The two-strategy demo runner needs 200+ D1 bars for EMA200 and M1 bars
+# to manage its server-side trailing stop.
+DEFAULT_LIVE_COUNTS = {
+    "D1": 260,
+    "H4": 300,
+    "H1": 750,
+    "M15": 1500,
+    "M5": 3000,
+    "M1": 5000,
+}
+
 
 @dataclass(frozen=True)
 class MarketDataConfig:
@@ -19,12 +39,7 @@ class MarketDataConfig:
 
     def resolved_counts(self) -> dict[str, int]:
         return {
-            "D1": 260,
-            "H4": 300,
-            "H1": 750,
-            "M15": 1500,
-            "M5": 3000,
-            "M1": 5000,
+            **DEFAULT_COUNTS,
             **(self.counts or {}),
         }
 
@@ -76,7 +91,13 @@ class MT5MarketData:
             raise ValueError(f"Unsupported timeframe: {timeframe}")
 
         tf = getattr(self.mt5, f"TIMEFRAME_{name}")
-        n = int(count or self.config.resolved_counts()[name])
+        if count is not None:
+            n = int(count)
+        else:
+            resolved = self.config.resolved_counts()
+            n = int(resolved.get(name, 5000 if name == "M1" else 0))
+            if n <= 0:
+                raise ValueError(f"No default bar count configured for timeframe: {name}")
         rates = self.mt5.copy_rates_from_pos(self.symbol, tf, 0, n)
         if rates is None:
             raise RuntimeError(

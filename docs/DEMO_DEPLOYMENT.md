@@ -20,7 +20,7 @@ This branch is the isolated deployment branch for the current demo test. It does
 - Persistence: the deployment has its own `data/live_mt5/state.json` baseline and `data/live_mt5/audit.jsonl` log.
 - Safety: startup refuses a non-demo account, a wrong starting-balance baseline, or a login/server mismatch against the saved baseline.
 
-The previous three-strategy live runner is kept as `src/trading_system/live_mt5/legacy_runner.py` for rollback/reference. The active public `runner.py` delegates to the two-strategy implementation in `dual_strategy_runner.py`.
+The previous three-strategy live runner is kept as `src/trading_system/live_mt5/legacy_runner.py` for rollback/reference. The active public `runner.py` delegates to the two-strategy implementation in `dual_strategy_runner.py`. **Run only one bot process per deployment/account/magic number**; do not start `legacy_runner.py` or another copy alongside this runner.
 
 ## Local validation on Windows
 

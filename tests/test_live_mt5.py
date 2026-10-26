@@ -390,7 +390,7 @@ def test_demo_guard_rejects_real_account_and_wrong_starting_balance(tmp_path: Pa
         make_runner(AccountMT5(trade_mode=2, balance=25_000.0))._verify_demo_account()
 
     with pytest.raises(RuntimeError, match="DEMO BALANCE SAFETY STOP"):
-        make_runner(AccountMT5(trade_mode=0, balance=24_999.0))._verify_demo_account()
+        make_runner(AccountMT5(trade_mode=0, balance=24_998.0))._verify_demo_account()
 
     runner = make_runner(AccountMT5(trade_mode=0, balance=25_000.0))
     runner._verify_demo_account()

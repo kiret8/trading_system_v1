@@ -36,8 +36,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--mt5-server-timezone",
-        default="Europe/Athens",
-        help="Broker server timezone used to normalize MT5 timestamps to UTC.",
+        default="ICMarkets",
+        help="Broker server timezone profile (ICMarkets follows broker GMT+2/GMT+3 DST).",
     )
     parser.add_argument("--state-path", type=Path, default=Path(
         "data/live_mt5/state.json"

@@ -10,8 +10,7 @@ from .runner import LiveConfig, LiveMT5Runner
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Live/dry-run MT5 bridge around the existing "
-            "Python V33 strategy engine."
+            "Demo-only MT5 bridge for TrendFollowingBreakout and David Paul Reverse."
         )
     )
     parser.add_argument("--symbol", default="XAUUSD")
@@ -20,6 +19,8 @@ def main() -> None:
     parser.add_argument("--password", default=None)
     parser.add_argument("--server", default=None)
     parser.add_argument("--risk-fraction", type=float, default=0.005)
+    parser.add_argument("--expected-initial-balance", type=float, default=25000.0)
+    parser.add_argument("--balance-tolerance", type=float, default=1.0)
     parser.add_argument("--max-total-open-risk", type=float, default=0.04)
     parser.add_argument("--magic", type=int, default=332000)
     parser.add_argument("--deviation-points", type=int, default=50)
@@ -66,6 +67,8 @@ def main() -> None:
         symbol=args.symbol,
         risk_fraction=args.risk_fraction,
         max_total_open_risk=args.max_total_open_risk,
+        expected_initial_balance=args.expected_initial_balance,
+        balance_tolerance=args.balance_tolerance,
         magic=args.magic,
         deviation_points=args.deviation_points,
         poll_seconds=args.poll_seconds,

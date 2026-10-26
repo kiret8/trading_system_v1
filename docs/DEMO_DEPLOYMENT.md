@@ -5,6 +5,7 @@ This branch is the isolated deployment branch for the current demo test. It does
 ## Fixed deployment profile
 
 - Instrument: XAUUSD
+- Server time: `ICMarkets` timezone profile (GMT+3 during broker DST, GMT+2 otherwise); do not substitute `Europe/Athens` because its seasonal transition dates differ.
 - Account: MetaTrader 5 **demo only**
 - Starting balance guard: $25,000 (must be set when creating/resetting the demo account with the broker; the program cannot replenish or reset broker balance)
 - Per-trade risk: 0.5% of current account equity; the MT5-aware size calculation rounds volume down to the symbol's volume step

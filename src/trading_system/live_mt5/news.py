@@ -19,18 +19,30 @@ from trading_system.fundamental.replay import (
 
 @dataclass
 class LiveNewsFeed:
-    """File-backed feed using the repository's normalized news schema."""
+    """Combine scheduled ForexFactory events with context-only Marketaux news.
+
+    ForexFactory remains the authoritative scheduled calendar and readiness
+    source. Marketaux is optional supplementary context and is never allowed
+    to create scheduled-news locks or force-close cutoffs.
+    """
 
     path: Path = Path("data/processed/fundamental/news_events.parquet")
     max_age_minutes: int = 30
     daily_context_path: Path = Path(
         "data/processed/fundamental/gdelt_daily_context.parquet"
     )
+    marketaux_path: Path = Path(
+        "data/processed/fundamental/news_realtime_marketaux_final_v2.parquet"
+    )
 
     def __post_init__(self) -> None:
         self._events = pd.DataFrame()
+        self._calendar_events = pd.DataFrame()
+        self._marketaux_events = pd.DataFrame()
         self._loaded_mtime_ns: int | None = None
+        self._marketaux_loaded_mtime_ns: int | None = None
         self._valid = False
+        self._marketaux_error: str | None = None
         self._daily_context = pd.DataFrame()
         self._daily_loaded_mtime_ns: int | None = None
 
@@ -80,11 +92,40 @@ class LiveNewsFeed:
                 raw = pd.read_parquet(self.path)
                 required = {"published_at", "event_at", "impact", "currency", "scheduled"}
                 self._valid = required.issubset(raw.columns)
-                self._events = prepare_news_events(raw) if self._valid else pd.DataFrame()
+                self._calendar_events = (
+                    prepare_news_events(raw) if self._valid else pd.DataFrame()
+                )
             except Exception:
-                self._events = pd.DataFrame()
+                self._calendar_events = pd.DataFrame()
                 self._valid = False
             self._loaded_mtime_ns = stat.st_mtime_ns
+
+        # Marketaux is deliberately a separate, optional archive. Its rows are
+        # forcibly normalized as unscheduled context so they can never activate
+        # the ForexFactory scheduled-news entry lock or force-close rules.
+        self._refresh_marketaux_archive()
+
+        frames = [
+            frame
+            for frame in (self._calendar_events, self._marketaux_events)
+            if not frame.empty
+        ]
+        if frames:
+            combined = pd.concat(frames, ignore_index=True, sort=False)
+            if "event_id" in combined.columns:
+                combined = combined.drop_duplicates(
+                    subset=["event_id"], keep="last"
+                )
+            if "published_at" in combined.columns:
+                combined["published_at"] = pd.to_datetime(
+                    combined["published_at"], utc=True, errors="coerce"
+                )
+                combined = combined.dropna(subset=["published_at"])
+                combined = combined.sort_values("published_at")
+            self._events = combined.reset_index(drop=True)
+        else:
+            self._events = pd.DataFrame()
+
         if self.daily_context_path.exists():
             daily_stat = self.daily_context_path.stat()
             if self._daily_loaded_mtime_ns != daily_stat.st_mtime_ns:
@@ -100,6 +141,50 @@ class LiveNewsFeed:
             self._daily_loaded_mtime_ns = None
 
         return self._events
+
+    def _refresh_marketaux_archive(self) -> None:
+        """Load Marketaux breaking-news context without affecting FF readiness."""
+        if not self.marketaux_path.exists():
+            self._marketaux_events = pd.DataFrame()
+            self._marketaux_loaded_mtime_ns = None
+            self._marketaux_error = None
+            return
+
+        try:
+            stat = self.marketaux_path.stat()
+        except OSError as exc:
+            self._marketaux_error = f"{type(exc).__name__}: {exc}"
+            return
+
+        if self._marketaux_loaded_mtime_ns == stat.st_mtime_ns:
+            return
+
+        try:
+            raw = pd.read_parquet(self.marketaux_path)
+            required = {"event_id", "published_at", "title", "impact"}
+            missing = required.difference(raw.columns)
+            if missing:
+                raise ValueError(
+                    "Marketaux archive is missing required columns: "
+                    + ", ".join(sorted(missing))
+                )
+
+            raw = raw.copy()
+            # Hard isolation invariant: Marketaux stories are descriptive
+            # breaking-news context only, never scheduled calendar events.
+            raw["event_at"] = pd.NaT
+            raw["scheduled"] = False
+            raw["importance_stars"] = pd.NA
+            raw["currency"] = None
+            self._marketaux_events = prepare_news_events(raw)
+            self._marketaux_error = None
+        except Exception as exc:
+            # The supplementary provider must not invalidate the ForexFactory
+            # calendar or stop an otherwise-ready live news feed.
+            self._marketaux_events = pd.DataFrame()
+            self._marketaux_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self._marketaux_loaded_mtime_ns = stat.st_mtime_ns
 
     def is_fresh(self, now: pd.Timestamp) -> bool:
         if not self.path.exists() or not self._valid:

@@ -74,6 +74,7 @@ def test_live_news_feed_refresh_uses_existing_forexfactory_provider(tmp_path, mo
         path=path,
         max_age_minutes=30,
         daily_context_path=tmp_path / "gdelt.parquet",
+        marketaux_path=tmp_path / "marketaux.parquet",
     )
     now = pd.Timestamp("2026-10-01 11:45:00+00:00")
     events = feed.refresh(now)

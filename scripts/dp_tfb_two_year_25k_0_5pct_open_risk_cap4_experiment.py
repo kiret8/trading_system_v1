@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
+import random
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +33,9 @@ RISK_FRACTION = 0.005
 AGGREGATE_OPEN_RISK_CAP: float | None = 0.04
 BREAKOUT_MAX_POSITIONS: int | None = None
 ENTRY_SLIPPAGE_PRICE = 0.02
+XAUUSD_POINT = 0.01
+XAUUSD_CONTRACT_SIZE_OZ = 100.0
+SWAP_POSITION_UNIT_LOTS = 0.01
 DP_STRATEGY = "david_paul_reverse_divergence"
 TFB_STRATEGY = engine.BREAKOUT_NAME
 STRATEGIES = (DP_STRATEGY, TFB_STRATEGY)
@@ -156,22 +161,74 @@ def combine_news_frames(early: pd.DataFrame, recent: pd.DataFrame) -> pd.DataFra
     return combined.reset_index(drop=True)
 
 
+def deterministic_spread_points(
+    timestamps: pd.Series,
+    *,
+    minimum: int,
+    maximum: int,
+    seed: int,
+) -> pd.Series:
+    if minimum <= 0 or maximum < minimum:
+        raise ValueError("Spread bounds must be positive and maximum must be >= minimum.")
+    generator = random.Random(seed)
+    values = [
+        float(generator.randint(minimum, maximum))
+        for _ in range(len(timestamps))
+    ]
+    return pd.Series(values, index=timestamps.index, name="spread")
+
+
 def build_execution_config(
     *,
     keep_stops_during_rollover: bool = False,
     open_risk_limit_pct: float = AGGREGATE_OPEN_RISK_CAP * 100.0,
+    force_close_on_high_impact_news: bool = True,
+    force_close_on_weekend: bool = True,
+    news_exit_pre_minutes: int = 3,
+    commission_rate_override: float | None = None,
+    swap_enabled: bool = False,
+    swap_long_usd_per_001_lot: float = 0.0,
+    swap_short_usd_per_001_lot: float = 0.0,
 ) -> engine.SharedExecutionConfig:
     """Build the fixed 0.5%-per-trade config with a selectable aggregate open-risk cap."""
     if not 0.0 < open_risk_limit_pct <= 100.0:
         raise ValueError("open_risk_limit_pct must be greater than 0 and at most 100.")
+    if news_exit_pre_minutes < 0:
+        raise ValueError("news_exit_pre_minutes must be non-negative.")
+    if not math.isfinite(swap_long_usd_per_001_lot) or not math.isfinite(
+        swap_short_usd_per_001_lot
+    ):
+        raise ValueError("Swap rates must be finite.")
+    swap_usd_per_point_per_lot = XAUUSD_CONTRACT_SIZE_OZ * XAUUSD_POINT
+    swap_long_points = (
+        swap_long_usd_per_001_lot
+        / (SWAP_POSITION_UNIT_LOTS * swap_usd_per_point_per_lot)
+    )
+    swap_short_points = (
+        swap_short_usd_per_001_lot
+        / (SWAP_POSITION_UNIT_LOTS * swap_usd_per_point_per_lot)
+    )
     return engine.SharedExecutionConfig(
         initial_capital=INITIAL_CAPITAL,
         risk_fraction=RISK_FRACTION,
         risk_tiers=(RISK_FRACTION,),
         max_total_open_risk=open_risk_limit_pct / 100.0,
         entry_slippage_price=ENTRY_SLIPPAGE_PRICE,
+        point=XAUUSD_POINT,
+        contract_size=XAUUSD_CONTRACT_SIZE_OZ,
         breakout_max_positions=BREAKOUT_MAX_POSITIONS,
         remove_stops_during_rollover=not keep_stops_during_rollover,
+        force_close_on_high_impact_news=force_close_on_high_impact_news,
+        force_close_on_weekend=force_close_on_weekend,
+        news_exit_pre_minutes=news_exit_pre_minutes,
+        commission_rate_override=commission_rate_override,
+        swap_enabled=swap_enabled,
+        swap_long_points=swap_long_points,
+        swap_short_points=swap_short_points,
+        swap_rollover_timezone="America/New_York",
+        swap_rollover_hour=17,
+        swap_rollover_minute=0,
+        swap_triple_weekday=2,
     )
 
 
@@ -911,9 +968,58 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Experimental variant: keep existing plan SL active during rollover instead of removing it.",
     )
+    parser.add_argument(
+        "--no-commissions",
+        action="store_true",
+        help="Set the portfolio commission-rate override to zero.",
+    )
+    parser.add_argument(
+        "--disable-high-impact-news-force-close",
+        action="store_true",
+        help="Keep scheduled high-impact-news entry locks but do not force-close open positions.",
+    )
+    parser.add_argument(
+        "--disable-weekend-force-close",
+        action="store_true",
+        help="Keep normal weekend/session entry restrictions but do not force-close open positions.",
+    )
+    parser.add_argument(
+        "--news-force-close-minutes-before",
+        type=int,
+        default=3,
+        help="Force-close open trades this many minutes before scheduled high-impact news.",
+    )
+    parser.add_argument("--spread-min-points", type=int, default=None)
+    parser.add_argument("--spread-max-points", type=int, default=None)
+    parser.add_argument("--spread-seed", type=int, default=20261117)
+    parser.add_argument(
+        "--enable-swap",
+        action="store_true",
+        help="Apply swap rates supplied per 0.01 lot, with the existing New York rollover schedule.",
+    )
+    parser.add_argument(
+        "--swap-long-usd-per-001-lot",
+        type=float,
+        default=-0.525,
+        help="Long swap in USD for 0.01 lot (default: -0.525).",
+    )
+    parser.add_argument(
+        "--swap-short-usd-per-001-lot",
+        type=float,
+        default=0.36,
+        help="Short swap in USD for 0.01 lot (default: 0.36).",
+    )
     args = parser.parse_args()
     if not 0.0 < args.open_risk_limit_pct <= 100.0:
         parser.error("--open-risk-limit-pct must be greater than 0 and at most 100.")
+    if args.news_force_close_minutes_before < 0:
+        parser.error("--news-force-close-minutes-before must be non-negative.")
+    if (args.spread_min_points is None) != (args.spread_max_points is None):
+        parser.error("--spread-min-points and --spread-max-points must be specified together.")
+    if args.spread_min_points is not None and (
+        args.spread_min_points <= 0 or args.spread_max_points < args.spread_min_points
+    ):
+        parser.error("Spread bounds must be positive and maximum must be >= minimum.")
     return args
 
 
@@ -969,12 +1075,47 @@ def main() -> int:
         if args.keep_stops_during_rollover
         else cap_experiment_id
     )
+    scenario_labels = []
+    if args.no_commissions:
+        scenario_labels.append("no_commissions")
+    if args.enable_swap:
+        scenario_labels.append("swap")
+    if args.disable_high_impact_news_force_close:
+        scenario_labels.append("no_news_force_close")
+    elif args.news_force_close_minutes_before != 3:
+        scenario_labels.append(
+            f"news_force_close_t{args.news_force_close_minutes_before}"
+        )
+    if args.disable_weekend_force_close:
+        scenario_labels.append("no_weekend_force_close")
+    if args.spread_min_points is not None:
+        scenario_labels.append(
+            f"spread{args.spread_min_points}_{args.spread_max_points}"
+        )
+    if scenario_labels:
+        active_experiment_id = f"{active_experiment_id}_{'_'.join(scenario_labels)}"
+        output_labels = []
+        if args.no_commissions:
+            output_labels.append("nocomm")
+        if args.enable_swap:
+            output_labels.append("swap")
+        if args.disable_high_impact_news_force_close:
+            output_labels.append("nonewsfc")
+        elif args.news_force_close_minutes_before != 3:
+            output_labels.append(f"newsfc{args.news_force_close_minutes_before}")
+        if args.disable_weekend_force_close:
+            output_labels.append("noweekendfc")
+        if args.spread_min_points is not None:
+            output_labels.append(f"spr{args.spread_min_points}_{args.spread_max_points}")
+        output_name_prefix = f"dp_tfb25k05_{'_'.join(output_labels)}"
+    else:
+        output_name_prefix = active_experiment_id
     out_root = (
         args.output_dir.expanduser().resolve()
         if args.output_dir
         else ROOT
         / "outputs"
-        / f"{active_experiment_id}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}"
+        / f"{output_name_prefix}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}"
     )
     if out_root.exists():
         raise FileExistsError(
@@ -1011,7 +1152,20 @@ def main() -> int:
     print("Loading M1, H4 ATR, and the two news datasets used by the previous replay.", flush=True)
     m1 = pd.read_parquet(m1_path)
     m1["timestamp"] = pd.to_datetime(m1["timestamp"], utc=True, errors="raise")
-    m1["spread"] = engine.standard_account_spread_points(m1["timestamp"])
+    if args.spread_min_points is None:
+        m1["spread"] = engine.standard_account_spread_points(m1["timestamp"])
+        spread_model = "standard-12-14"
+    else:
+        m1["spread"] = deterministic_spread_points(
+            m1["timestamp"],
+            minimum=args.spread_min_points,
+            maximum=args.spread_max_points,
+            seed=args.spread_seed,
+        )
+        spread_model = (
+            f"seeded_uniform_integer_{args.spread_min_points}_{args.spread_max_points}"
+            f"_seed_{args.spread_seed}"
+        )
 
     h4 = pd.read_parquet(h4_path)
     h4["timestamp"] = pd.to_datetime(h4["timestamp"], utc=True, errors="raise")
@@ -1037,6 +1191,13 @@ def main() -> int:
     execution_config = build_execution_config(
         keep_stops_during_rollover=args.keep_stops_during_rollover,
         open_risk_limit_pct=args.open_risk_limit_pct,
+        force_close_on_high_impact_news=not args.disable_high_impact_news_force_close,
+        force_close_on_weekend=not args.disable_weekend_force_close,
+        news_exit_pre_minutes=args.news_force_close_minutes_before,
+        commission_rate_override=0.0 if args.no_commissions else None,
+        swap_enabled=args.enable_swap,
+        swap_long_usd_per_001_lot=args.swap_long_usd_per_001_lot,
+        swap_short_usd_per_001_lot=args.swap_short_usd_per_001_lot,
     )
 
     print("Running M1 portfolio replay using the saved DP plans and saved TFB signals.", flush=True)
@@ -1051,6 +1212,11 @@ def main() -> int:
         audit_window_utc=audit_window_utc,
     )
     rollover_audit = replay_result.pop("_rollover_audit", None)
+    closed_trades = trades.loc[trades["status"].astype(str).eq("closed")]
+    exit_reason_counts = {
+        str(reason): int(count)
+        for reason, count in closed_trades["resolution"].fillna("unknown").value_counts().items()
+    }
     portfolio_metrics = engine._max_metrics(equity, trades, INITIAL_CAPITAL)
     engine._flatten_skips(portfolio_metrics)
     portfolio_metrics.update(
@@ -1203,10 +1369,48 @@ def main() -> int:
             "strategies_in_test": list(STRATEGIES),
             "price_action_included": False,
             "trendline_break_included": False,
-            "spread_model": "standard-12-14",
+            "spread_model": spread_model,
+            "spread_bounds_points": (
+                [args.spread_min_points, args.spread_max_points]
+                if args.spread_min_points is not None
+                else [12, 14]
+            ),
+            "spread_seed": args.spread_seed if args.spread_min_points is not None else None,
             "entry_slippage_price": ENTRY_SLIPPAGE_PRICE,
-            "commission_rate_override": None,
-            "commission_schedule": "existing historical portfolio schedule",
+            "commission_rate_override": (
+                0.0 if args.no_commissions else None
+            ),
+            "commission_schedule": (
+                "disabled"
+                if args.no_commissions
+                else "existing historical portfolio schedule"
+            ),
+            "force_close_on_high_impact_news": not args.disable_high_impact_news_force_close,
+            "force_close_on_weekend": not args.disable_weekend_force_close,
+            "weekend_entry_and_session_restrictions": True,
+            "news_force_close_minutes_before": (
+                execution_config.news_exit_pre_minutes
+                if not args.disable_high_impact_news_force_close
+                else None
+            ),
+            "news_entry_lock_minutes_before": 15,
+            "news_entry_lock_minutes_after": 15,
+            "swap_enabled": args.enable_swap,
+            "swap_rates_usd_per_0_01_lot": {
+                "long": args.swap_long_usd_per_001_lot,
+                "short": args.swap_short_usd_per_001_lot,
+            },
+            "swap_points_per_full_lot": {
+                "long": execution_config.swap_long_points,
+                "short": execution_config.swap_short_points,
+            },
+            "swap_contract_size_oz": XAUUSD_CONTRACT_SIZE_OZ,
+            "swap_rollover_timezone": execution_config.swap_rollover_timezone,
+            "swap_rollover_time": (
+                f"{execution_config.swap_rollover_hour:02d}:"
+                f"{execution_config.swap_rollover_minute:02d}"
+            ),
+            "swap_triple_weekday": execution_config.swap_triple_weekday,
             "sizing_basis": "marked equity immediately before each entry; exactly one risk tier at 0.5%",
             "annual_metrics_basis": "closed trades grouped by exit_time; one continuous account across the boundary",
         },
@@ -1305,6 +1509,15 @@ def main() -> int:
         f"| Final marked equity | USD {portfolio_metrics.get('final_marked_equity', 0.0):,.2f} |",
         f"| Skipped by aggregate risk cap | {portfolio_metrics.get('skips_risk_cap', 0):,} |",
         "",
+        "## Closed-trade exit reasons",
+        "",
+        "| Exit reason | Closed trades |",
+        "|---|---:|",
+        *[
+            f"| {reason} | {count:,} |"
+            for reason, count in sorted(exit_reason_counts.items())
+        ],
+        "",
         "",
     ]
     report.extend(
@@ -1363,10 +1576,36 @@ def main() -> int:
             "- The saved plan source contains PA and DP plans; this run filters and passes DP plans only.",
             "- TFB signals are loaded from the exact saved signal file listed in the manifest. Only H4 ATR values needed for trailing-stop management are recalculated from H4 bars.",
             "- Both news datasets from the previous continuous replay are merged and overlapping events are deduplicated before normalization.",
-            "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
+            f"- Spread model: {spread_model}; entry slippage remains {ENTRY_SLIPPAGE_PRICE:.2f} XAUUSD price units.",
+            (
+                "- Commissions are disabled with a 0.0 commission-rate override."
+                if args.no_commissions
+                else "- Historical commissions use the existing time-dependent portfolio schedule."
+            ),
+            (
+                "- Scheduled high-impact news blocks new entries from T-15 through T+15 minutes; open positions are not force-closed for news."
+                if args.disable_high_impact_news_force_close
+                else (
+                    f"- Scheduled high-impact news force-closes open positions at "
+                    f"T-{execution_config.news_exit_pre_minutes}; new entries remain "
+                    "blocked from T-15 through T+15 minutes."
+                )
+            ),
+            (
+                "- Weekend force-close is disabled; normal weekend and session entry restrictions remain."
+                if args.disable_weekend_force_close
+                else "- Positions are force-closed at the weekly session boundary."
+            ),
+            (
+                f"- Swap is {args.swap_long_usd_per_001_lot:g} USD long / "
+                f"{args.swap_short_usd_per_001_lot:g} USD short per 0.01 lot; "
+                "it is applied at 17:00 America/New_York with Wednesday triple rollover."
+                if args.enable_swap
+                else "- Swap is disabled."
+            ),
             f"- Aggregate open risk is capped at {args.open_risk_limit_pct:g}% of marked equity immediately before each new entry; 0.5% remains the per-entry sizing target.",
             "- daily_balance_equity_summary.csv reports Europe/Skopje local-day opening balance/equity, closing balance/equity, and M1-close marked changes; partial period days are flagged.",
-            "- This is a backtest; broker margin/stop-out and financing are not modeled by the reused research engine.",
+            "- This is a backtest; broker margin/stop-out are not modeled by the reused research engine.",
             "",
             f"Output directory: {out_root.resolve()}",
             "",
@@ -1382,6 +1621,17 @@ def main() -> int:
     print(f"PERIOD={START.isoformat()} -> {END.isoformat()} (end-exclusive)")
     print(f"INITIAL_CAPITAL=USD {INITIAL_CAPITAL:,.2f}")
     print(f"RISK_PER_TRADE=0.50%; AGGREGATE_OPEN_RISK_CAP={args.open_risk_limit_pct:.2f}%; TFB_CONCURRENT_POSITION_CAP=None")
+    news_close_label = (
+        "DISABLED"
+        if args.disable_high_impact_news_force_close
+        else f"T-{execution_config.news_exit_pre_minutes}"
+    )
+    print(f"HIGH_IMPACT_NEWS_FORCE_CLOSE={news_close_label}; ENTRY_LOCK=T-15/T+15")
+    print(
+        "WEEKEND_FORCE_CLOSE="
+        + ("DISABLED" if args.disable_weekend_force_close else "ENABLED")
+        + "; WEEKEND_ENTRY_LOCK=ENABLED"
+    )
     print(
         "ROLLOVER_SL_POLICY=KEEP_ACTIVE"
         if args.keep_stops_during_rollover

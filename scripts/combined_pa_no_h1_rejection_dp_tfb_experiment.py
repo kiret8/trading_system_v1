@@ -286,6 +286,8 @@ class SharedExecutionConfig:
     pre_news_minutes: int = 15
     post_news_minutes: int = 15
     news_exit_pre_minutes: int = 3
+    force_close_on_high_impact_news: bool = True
+    force_close_on_weekend: bool = True
     rollover_start_minute_sk: int = 22 * 60 + 45
     rollover_restore_minute_sk: int = 15
     session_end_minute_sk: int = 22 * 60 + 45
@@ -302,6 +304,7 @@ class SharedExecutionConfig:
     swap_rollover_minute: int = 0
     swap_triple_weekday: int = 2  # Python weekday: Monday=0, Wednesday=2
     commission_per_lot_round_trip: float | None = None
+    commission_rate_override: float | None = None
 
     def __post_init__(self) -> None:
         if self.initial_capital <= 0:
@@ -334,6 +337,18 @@ class SharedExecutionConfig:
             or self.commission_per_lot_round_trip <= 0
         ):
             raise ValueError("commission_per_lot_round_trip must be positive and finite")
+        if self.commission_rate_override is not None and (
+            not math.isfinite(self.commission_rate_override)
+            or self.commission_rate_override < 0
+        ):
+            raise ValueError("commission_rate_override must be finite and non-negative")
+        if (
+            self.commission_per_lot_round_trip is not None
+            and self.commission_rate_override is not None
+        ):
+            raise ValueError(
+                "commission_per_lot_round_trip and commission_rate_override are mutually exclusive"
+            )
 
     def engine_config(self) -> PortfolioBacktestConfig:
         return PortfolioBacktestConfig(
@@ -358,7 +373,13 @@ class SharedExecutionConfig:
             session_end_minute_sk=self.session_end_minute_sk,
             timezone=self.timezone,
             commission_rate_override=(
-                0.0 if self.commission_per_lot_round_trip is not None else None
+                self.commission_rate_override
+                if self.commission_rate_override is not None
+                else (
+                    0.0
+                    if self.commission_per_lot_round_trip is not None
+                    else None
+                )
             ),
             entry_slippage_price=self.entry_slippage_price,
         )
@@ -1022,11 +1043,17 @@ def run_shared_replay(
             or local_minute < config.rollover_restore_minute_sk
         )
 
-        if weekend_close_due(now, close_minute=config.session_end_minute_sk):
+        if config.force_close_on_weekend and weekend_close_due(
+            now, close_minute=config.session_end_minute_sk
+        ):
             for pos_id in list(active):
                 if active[pos_id].entry_time < now:
                     force_close(pos_id, now, bar, "weekend_force_close")
-        news_reason = cutoff_map.get(now)
+        news_reason = (
+            cutoff_map.get(now)
+            if config.force_close_on_high_impact_news
+            else None
+        )
         if news_reason is not None:
             for pos_id in list(active):
                 if active[pos_id].entry_time < now:
@@ -1839,23 +1866,35 @@ def run_shared_replay(
         "swap_total_pnl_usd": float(total_swap_pnl_usd),
         "swap_total_charged_usd": float(total_swap_charges_usd),
         "swap_total_credited_usd": float(total_swap_credits_usd),
+        "commission_rate_override": config.commission_rate_override,
         "commission_model": (
             "fixed_usd_per_lot_round_trip"
             if config.commission_per_lot_round_trip is not None
-            else "historical_rate_schedule"
+            else (
+                "disabled"
+                if config.commission_rate_override == 0.0
+                else (
+                    "rate_override"
+                    if config.commission_rate_override is not None
+                    else "historical_rate_schedule"
+                )
+            )
         ),
         "commission_per_lot_round_trip_usd": config.commission_per_lot_round_trip,
         "commission_total_entry_usd": (
             float(total_commission_entry_usd)
-            if config.commission_per_lot_round_trip is not None else None
+            if config.commission_per_lot_round_trip is not None
+            else (0.0 if config.commission_rate_override == 0.0 else None)
         ),
         "commission_total_exit_usd": (
             float(total_commission_exit_usd)
-            if config.commission_per_lot_round_trip is not None else None
+            if config.commission_per_lot_round_trip is not None
+            else (0.0 if config.commission_rate_override == 0.0 else None)
         ),
         "commission_total_paid_usd": (
             float(total_commission_entry_usd + total_commission_exit_usd)
-            if config.commission_per_lot_round_trip is not None else None
+            if config.commission_per_lot_round_trip is not None
+            else (0.0 if config.commission_rate_override == 0.0 else None)
         ),
     }
     if config.swap_enabled:

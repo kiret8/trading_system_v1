@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,15 +18,21 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from scripts import combined_pa_no_h1_rejection_dp_tfb_experiment as engine
+from scripts.dp_tfb_two_year_25k_0_5pct_open_risk_cap4_experiment import (
+    deterministic_spread_points,
+)
 from trading_system.fundamental.replay import prepare_news_events
 from trading_system.strategy_v33.trend_following_breakout import (
     TrendFollowingBreakoutConfig,
     h4_breakout_table,
 )
 
-START = pd.Timestamp("2024-09-10T00:00:00Z")
-MID = pd.Timestamp("2025-09-10T00:00:00Z")
-END = pd.Timestamp("2026-09-10T00:00:00Z")
+DEFAULT_START = pd.Timestamp("2024-09-10T00:00:00Z")
+DEFAULT_MID = pd.Timestamp("2025-09-10T00:00:00Z")
+DEFAULT_END = pd.Timestamp("2026-09-10T00:00:00Z")
+START = DEFAULT_START
+MID = DEFAULT_MID
+END = DEFAULT_END
 INITIAL_CAPITAL = 1_000.0
 RISK_FRACTION = 0.01
 RISK_TIERS = tuple(value / 200 for value in range(2, 11))  # 1.0%, 1.5%, ... 5.0%
@@ -44,6 +51,10 @@ IC_MARKETS_COMPANY = "Raw Trading Ltd"
 IC_MARKETS_TERMINAL_ACCOUNT_CURRENCY = "EUR"
 BREAKOUT_MAX_POSITIONS: int | None = None
 ENTRY_SLIPPAGE_PRICE = 0.02
+XAUUSD_POINT = 0.01
+XAUUSD_CONTRACT_SIZE_OZ = 100.0
+SWAP_POSITION_UNIT_LOTS = 0.01
+SPREAD_SEED = 20261117
 DP_STRATEGY = "david_paul_reverse_divergence"
 TFB_STRATEGY = engine.BREAKOUT_NAME
 STRATEGIES = (DP_STRATEGY, TFB_STRATEGY)
@@ -169,19 +180,53 @@ def combine_news_frames(early: pd.DataFrame, recent: pd.DataFrame) -> pd.DataFra
     return combined.reset_index(drop=True)
 
 
-def build_execution_config() -> engine.SharedExecutionConfig:
+def build_execution_config(
+    *,
+    news_exit_pre_minutes: int = 3,
+    force_close_on_high_impact_news: bool = True,
+    force_close_on_weekend: bool = True,
+    commission_rate_override: float | None = None,
+    swap_long_usd_per_001_lot: float | None = None,
+    swap_short_usd_per_001_lot: float | None = None,
+    remove_stops_during_rollover: bool = False,
+) -> engine.SharedExecutionConfig:
     """$1,000 account; try minimum-lot executable risk tiers from 1% through 5%; no open-risk cap."""
+    if news_exit_pre_minutes < 0:
+        raise ValueError("news_exit_pre_minutes must be non-negative.")
+    if (swap_long_usd_per_001_lot is None) != (swap_short_usd_per_001_lot is None):
+        raise ValueError("Both long and short USD swap rates must be supplied together.")
+    if swap_long_usd_per_001_lot is None:
+        swap_long_points = IC_MARKETS_SWAP_LONG_POINTS
+        swap_short_points = IC_MARKETS_SWAP_SHORT_POINTS
+    else:
+        if not math.isfinite(swap_long_usd_per_001_lot) or not math.isfinite(
+            swap_short_usd_per_001_lot
+        ):
+            raise ValueError("Swap rates must be finite.")
+        usd_per_point_per_lot = XAUUSD_CONTRACT_SIZE_OZ * XAUUSD_POINT
+        swap_long_points = swap_long_usd_per_001_lot / (
+            SWAP_POSITION_UNIT_LOTS * usd_per_point_per_lot
+        )
+        swap_short_points = swap_short_usd_per_001_lot / (
+            SWAP_POSITION_UNIT_LOTS * usd_per_point_per_lot
+        )
     return engine.SharedExecutionConfig(
         initial_capital=INITIAL_CAPITAL,
         risk_fraction=RISK_FRACTION,
         risk_tiers=RISK_TIERS,
         max_total_open_risk=None,
         entry_slippage_price=ENTRY_SLIPPAGE_PRICE,
+        point=XAUUSD_POINT,
+        contract_size=XAUUSD_CONTRACT_SIZE_OZ,
         breakout_max_positions=BREAKOUT_MAX_POSITIONS,
-        remove_stops_during_rollover=False,
+        remove_stops_during_rollover=remove_stops_during_rollover,
+        news_exit_pre_minutes=news_exit_pre_minutes,
+        force_close_on_high_impact_news=force_close_on_high_impact_news,
+        force_close_on_weekend=force_close_on_weekend,
+        commission_rate_override=commission_rate_override,
         swap_enabled=True,
-        swap_long_points=IC_MARKETS_SWAP_LONG_POINTS,
-        swap_short_points=IC_MARKETS_SWAP_SHORT_POINTS,
+        swap_long_points=swap_long_points,
+        swap_short_points=swap_short_points,
         swap_rollover_timezone=IC_MARKETS_SWAP_ROLLOVER_TIMEZONE,
         swap_rollover_hour=IC_MARKETS_SWAP_ROLLOVER_HOUR,
         swap_rollover_minute=IC_MARKETS_SWAP_ROLLOVER_MINUTE,
@@ -231,10 +276,23 @@ def summarize_closed_trades(trades: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def yearly_windows() -> list[tuple[str, pd.Timestamp, pd.Timestamp]]:
+def yearly_windows(
+    start: pd.Timestamp | None = None,
+    end: pd.Timestamp | None = None,
+) -> list[tuple[str, pd.Timestamp, pd.Timestamp]]:
+    period_start = START if start is None else start
+    period_end = END if end is None else end
+    if period_start == DEFAULT_START and period_end == DEFAULT_END:
+        return [
+            ("year_1_2024-09-10_to_2025-09-10", period_start, DEFAULT_MID),
+            ("year_2_2025-09-10_to_2026-09-10", DEFAULT_MID, period_end),
+        ]
     return [
-        ("year_1_2024-09-10_to_2025-09-10", START, MID),
-        ("year_2_2025-09-10_to_2026-09-10", MID, END),
+        (
+            f"period_{period_start:%Y-%m-%d}_to_{period_end:%Y-%m-%d}",
+            period_start,
+            period_end,
+        )
     ]
 
 
@@ -864,8 +922,8 @@ def _parse_args() -> argparse.Namespace:
     data_root = default_data_root()
     parser = argparse.ArgumentParser(
         description=(
-            "Two-year continuous replay using only saved David Paul plans and saved TFB signals, "
-            "with USD 1,000 starting equity, a minimum-lot adaptive 1%-to-5% risk ladder, and no aggregate open-risk cap."
+            "Replay selected periods using saved David Paul plans and TFB signals, with USD 1,000 starting equity, "
+            "a minimum-lot adaptive 1%-to-5% risk ladder, and no aggregate open-risk cap."
         )
     )
     parser.add_argument("--data-root", type=Path, default=data_root)
@@ -913,12 +971,74 @@ def _parse_args() -> argparse.Namespace:
         default="2025-10-09",
         help="UTC date to investigate (default: 2025-10-09); only used with --rollover-audit.",
     )
+    parser.add_argument(
+        "--period-start",
+        default=None,
+        help="UTC start of this replay, inclusive; must be supplied with --period-end.",
+    )
+    parser.add_argument(
+        "--period-end",
+        default=None,
+        help="UTC end of this replay, exclusive; must be supplied with --period-start.",
+    )
+    parser.add_argument("--no-commissions", action="store_true")
+    parser.add_argument("--news-force-close-minutes-before", type=int, default=3)
+    parser.add_argument("--disable-news-force-close", action="store_true")
+    parser.add_argument("--disable-weekend-force-close", action="store_true")
+    parser.add_argument("--spread-min-points", type=int, default=None)
+    parser.add_argument("--spread-max-points", type=int, default=None)
+    parser.add_argument("--spread-seed", type=int, default=SPREAD_SEED)
+    parser.add_argument("--swap-long-usd-per-001-lot", type=float, default=None)
+    parser.add_argument("--swap-short-usd-per-001-lot", type=float, default=None)
+    parser.add_argument("--remove-stops-during-rollover", action="store_true")
     args = parser.parse_args()
+    if args.news_force_close_minutes_before < 0:
+        parser.error("--news-force-close-minutes-before must be non-negative.")
+    if (args.spread_min_points is None) != (args.spread_max_points is None):
+        parser.error("--spread-min-points and --spread-max-points must be specified together.")
+    if args.spread_min_points is not None and (
+        args.spread_min_points <= 0 or args.spread_max_points < args.spread_min_points
+    ):
+        parser.error("Spread bounds must be positive and maximum must be >= minimum.")
+    if (args.swap_long_usd_per_001_lot is None) != (
+        args.swap_short_usd_per_001_lot is None
+    ):
+        parser.error("Both long and short USD swap rates must be supplied together.")
+    if (args.period_start is None) != (args.period_end is None):
+        parser.error("--period-start and --period-end must be specified together.")
+    if args.period_start is not None:
+        try:
+            period_start = pd.Timestamp(args.period_start)
+            period_end = pd.Timestamp(args.period_end)
+        except (TypeError, ValueError) as exc:
+            parser.error(f"Invalid period bounds: {exc}")
+        period_start = (
+            period_start.tz_localize("UTC")
+            if period_start.tzinfo is None
+            else period_start.tz_convert("UTC")
+        )
+        period_end = (
+            period_end.tz_localize("UTC")
+            if period_end.tzinfo is None
+            else period_end.tz_convert("UTC")
+        )
+        if period_start >= period_end:
+            parser.error("--period-start must be earlier than --period-end.")
+        if period_start < DEFAULT_START or period_end > DEFAULT_END:
+            parser.error(
+                f"Period must stay within {DEFAULT_START.isoformat()} to {DEFAULT_END.isoformat()}."
+            )
+        args.period_start = period_start
+        args.period_end = period_end
     return args
 
 
 def main() -> int:
+    global START, END
     args = _parse_args()
+    if args.period_start is not None:
+        START = args.period_start
+        END = args.period_end
     audit_date_utc: pd.Timestamp | None = None
     audit_window_utc: tuple[pd.Timestamp, pd.Timestamp] | None = None
     if args.rollover_audit:
@@ -961,13 +1081,37 @@ def main() -> int:
         "H4": _coverage(h4_path, start=START, end=END),
     }
 
-    active_experiment_id = EXPERIMENT_ID
+    scenario_tags = []
+    if args.period_start is not None:
+        scenario_tags.append(f"p{START:%Y%m%d}_{END:%Y%m%d}")
+    if args.no_commissions:
+        scenario_tags.append("nocomm")
+    if args.disable_news_force_close:
+        scenario_tags.append("nonewsfc")
+    if args.disable_weekend_force_close:
+        scenario_tags.append("noweekendfc")
+    if args.news_force_close_minutes_before != 3:
+        scenario_tags.append(f"newsfc{args.news_force_close_minutes_before}")
+    if args.spread_min_points is not None:
+        scenario_tags.append(f"spr{args.spread_min_points}_{args.spread_max_points}")
+    if args.swap_long_usd_per_001_lot is not None:
+        scenario_tags.append("userswap")
+    if args.remove_stops_during_rollover:
+        scenario_tags.append("rmrollsl")
+    active_experiment_id = EXPERIMENT_ID + (
+        "_" + "_".join(scenario_tags) if scenario_tags else ""
+    )
+    output_name_prefix = (
+        "dp_tfb1k_" + "_".join(scenario_tags)
+        if scenario_tags
+        else active_experiment_id
+    )
     out_root = (
         args.output_dir.expanduser().resolve()
         if args.output_dir
         else ROOT
         / "outputs"
-        / f"{active_experiment_id}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}"
+        / f"{output_name_prefix}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}"
     )
     if out_root.exists():
         raise FileExistsError(
@@ -1004,7 +1148,20 @@ def main() -> int:
     print("Loading M1, H4 ATR, and the two news datasets used by the previous replay.", flush=True)
     m1 = pd.read_parquet(m1_path)
     m1["timestamp"] = pd.to_datetime(m1["timestamp"], utc=True, errors="raise")
-    m1["spread"] = engine.standard_account_spread_points(m1["timestamp"])
+    if args.spread_min_points is None:
+        spread_model = "standard-12-14"
+        m1["spread"] = engine.standard_account_spread_points(m1["timestamp"])
+    else:
+        spread_model = (
+            f"seeded-uniform-{args.spread_min_points}-{args.spread_max_points}"
+            f"-seed-{args.spread_seed}"
+        )
+        m1["spread"] = deterministic_spread_points(
+            m1["timestamp"],
+            minimum=args.spread_min_points,
+            maximum=args.spread_max_points,
+            seed=args.spread_seed,
+        )
 
     h4 = pd.read_parquet(h4_path)
     h4["timestamp"] = pd.to_datetime(h4["timestamp"], utc=True, errors="raise")
@@ -1027,7 +1184,15 @@ def main() -> int:
     engine.START = START
     engine.END = END
     engine.STRATEGY_ORDER = STRATEGIES
-    execution_config = build_execution_config()
+    execution_config = build_execution_config(
+        news_exit_pre_minutes=args.news_force_close_minutes_before,
+        force_close_on_high_impact_news=not args.disable_news_force_close,
+        force_close_on_weekend=not args.disable_weekend_force_close,
+        commission_rate_override=0.0 if args.no_commissions else None,
+        swap_long_usd_per_001_lot=args.swap_long_usd_per_001_lot,
+        swap_short_usd_per_001_lot=args.swap_short_usd_per_001_lot,
+        remove_stops_during_rollover=args.remove_stops_during_rollover,
+    )
 
     print("Running M1 portfolio replay using the saved DP plans and saved TFB signals.", flush=True)
     equity, trades, replay_result = engine.run_shared_replay(
@@ -1042,6 +1207,11 @@ def main() -> int:
     )
     rollover_audit = replay_result.pop("_rollover_audit", None)
     swap_audit = replay_result.pop("_swap_audit", [])
+    closed_trades = trades.loc[trades["status"].astype(str).eq("closed")]
+    exit_reason_counts = {
+        str(reason): int(count)
+        for reason, count in closed_trades["resolution"].fillna("unknown").value_counts().items()
+    }
     portfolio_metrics = engine._max_metrics(equity, trades, INITIAL_CAPITAL)
     engine._flatten_skips(portfolio_metrics)
     portfolio_metrics.update(
@@ -1054,8 +1224,8 @@ def main() -> int:
             "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
             "strategies_in_test": list(STRATEGIES),
             "swap_enabled": True,
-            "swap_long_points": IC_MARKETS_SWAP_LONG_POINTS,
-            "swap_short_points": IC_MARKETS_SWAP_SHORT_POINTS,
+            "swap_long_points": execution_config.swap_long_points,
+            "swap_short_points": execution_config.swap_short_points,
             "swap_total_pnl_usd": replay_result.get("swap_total_pnl_usd", 0.0),
             "swap_total_charged_usd": replay_result.get("swap_total_charged_usd", 0.0),
             "swap_total_credited_usd": replay_result.get("swap_total_credited_usd", 0.0),
@@ -1193,8 +1363,22 @@ def main() -> int:
             "risk_policy": "minimum_lot_adaptive_risk_ladder",
             "aggregate_open_risk_cap": None,
             "breakout_max_concurrent_positions": BREAKOUT_MAX_POSITIONS,
-            "keep_stops_during_rollover": True,
-            "stop_during_rollover_policy": "keep_existing_plan_stops_active",
+            "high_impact_news_force_close": execution_config.force_close_on_high_impact_news,
+            "high_impact_news_force_close_minutes_before": (
+                execution_config.news_exit_pre_minutes
+                if execution_config.force_close_on_high_impact_news
+                else None
+            ),
+            "high_impact_news_entry_lock_minutes_before": execution_config.pre_news_minutes,
+            "high_impact_news_entry_lock_minutes_after": execution_config.post_news_minutes,
+            "weekend_force_close": execution_config.force_close_on_weekend,
+            "weekend_entry_and_session_restrictions": True,
+            "keep_stops_during_rollover": not execution_config.remove_stops_during_rollover,
+            "stop_during_rollover_policy": (
+                "remove_and_restore_existing_plan_stops"
+                if execution_config.remove_stops_during_rollover
+                else "keep_existing_plan_stops_active"
+            ),
             "swap": {
                 "enabled": True,
                 "broker_company": IC_MARKETS_COMPANY,
@@ -1203,17 +1387,36 @@ def main() -> int:
                 "symbol": "XAUUSD",
                 "swap_mode": "SYMBOL_SWAP_MODE_POINTS",
                 "swap_mode_value": 1,
-                "swap_long_points_per_lot_per_rollover": IC_MARKETS_SWAP_LONG_POINTS,
-                "swap_short_points_per_lot_per_rollover": IC_MARKETS_SWAP_SHORT_POINTS,
+                "swap_long_points_per_lot_per_rollover": execution_config.swap_long_points,
+                "swap_short_points_per_lot_per_rollover": execution_config.swap_short_points,
+                "swap_long_usd_per_0_01_lot_per_rollover": (
+                    execution_config.swap_long_points
+                    * XAUUSD_POINT
+                    * XAUUSD_CONTRACT_SIZE_OZ
+                    * SWAP_POSITION_UNIT_LOTS
+                ),
+                "swap_short_usd_per_0_01_lot_per_rollover": (
+                    execution_config.swap_short_points
+                    * XAUUSD_POINT
+                    * XAUUSD_CONTRACT_SIZE_OZ
+                    * SWAP_POSITION_UNIT_LOTS
+                ),
                 "rollover_timezone": IC_MARKETS_SWAP_ROLLOVER_TIMEZONE,
                 "rollover_local_time": "17:00 America/New_York, equivalent to 00:00 IC Markets server time",
                 "triple_swap_weekday": "Wednesday",
                 "triple_swap_multiplier": 3,
                 "point_value_usd_per_lot": IC_MARKETS_SWAP_POINT_VALUE_USD_PER_LOT,
                 "point_value_basis": "100 oz contract x 0.01 point = USD 1 per point per lot in this USD-denominated replay",
-                "rate_source": "current XAUUSD symbol properties read from user's connected MT5 terminal",
+                "rate_source": (
+                    "user-provided USD rates per 0.01 lot"
+                    if args.swap_long_usd_per_001_lot is not None
+                    else "current XAUUSD symbol properties read from user's connected MT5 terminal"
+                ),
                 "rates_held_constant_over_full_period": True,
-                "historical_rate_limitation": "Historical daily swap rates were not available; current terminal rates are assumed constant across 2024-09-10 to 2026-09-10.",
+                "historical_rate_limitation": (
+                    "Historical daily swap rates were not available; the configured rates are held constant across "
+                    f"{START.date()} to {END.date()}."
+                ),
                 "holiday_adjustments_modeled": False,
                 "holiday_limitation": "Broker-specific holiday rollovers or non-standard swap multipliers are not reconstructed from historical specifications.",
                 "currency_limitation": "Live MT5 account currency is EUR, while this experiment's capital/PnL is USD. Swap points are converted to the symbol's USD profit currency; this is not a full EUR-account equity simulation.",
@@ -1221,12 +1424,25 @@ def main() -> int:
             "strategies_in_test": list(STRATEGIES),
             "price_action_included": False,
             "trendline_break_included": False,
-            "spread_model": "standard-12-14",
+            "spread_model": spread_model,
+            "spread_min_points": (
+                args.spread_min_points if args.spread_min_points is not None else 12
+            ),
+            "spread_max_points": (
+                args.spread_max_points if args.spread_max_points is not None else 14
+            ),
+            "spread_seed": args.spread_seed if args.spread_min_points is not None else None,
             "entry_slippage_price": ENTRY_SLIPPAGE_PRICE,
-            "commission_rate_override": None,
-            "commission_schedule": "existing historical portfolio schedule",
+            "commission_rate_override": (
+                0.0 if args.no_commissions else None
+            ),
+            "commission_schedule": (
+                "disabled" if args.no_commissions else "existing historical portfolio schedule"
+            ),
             "sizing_basis": "marked equity immediately before each entry; choose the lowest executable tier from 1.0%, 1.5%, ..., 5.0%; skip if 0.01 lot is not executable at 5.0%",
-            "annual_metrics_basis": "closed trades grouped by exit_time; one continuous account across the boundary",
+            "annual_metrics_basis": (
+                "closed trades grouped by exit_time; one continuous account within this independent replay"
+            ),
         },
         "data_coverage": data_coverage,
         "input_counts": {
@@ -1299,18 +1515,44 @@ def main() -> int:
     engine._atomic_json(out_root / "run_manifest.json", manifest)
 
     report = [
-        "# Two-year DP + TFB portfolio experiment ($1,000 capital; adaptive minimum-lot risk 1%-5%; no aggregate open-risk cap; SL active during rollover)",
+        f"# {'Two-year' if START == DEFAULT_START and END == DEFAULT_END else 'Independent-period'} DP + TFB portfolio experiment ($1,000 capital; adaptive minimum-lot risk 1%-5%; no aggregate open-risk cap)",
         "",
         f"- Period: {START.isoformat()} to {END.isoformat()} (end exclusive).",
         f"- Initial capital: USD {INITIAL_CAPITAL:,.2f}.",
         "- Risk policy: start at 1.0%; if the 0.01-lot minimum is not executable within that risk budget, try 1.5%, 2.0%, 2.5%, 3.0%, 3.5%, 4.0%, 4.5%, then 5.0%; skip the setup if it still cannot support 0.01 lot.",
         "- Aggregate open-risk limit: disabled; multiple open positions are not blocked by a portfolio-wide risk cap.",
-        "- Rollover policy: existing plan SL remains active during rollover; TFB trailing stops remain active.",
+        (
+            "- Rollover policy: existing plan SL is removed and restored across rollover; "
+            "TFB trailing stops remain active."
+            if execution_config.remove_stops_during_rollover
+            else "- Rollover policy: existing plan SL remains active during rollover; TFB trailing stops remain active."
+        ),
+        f"- Costs and execution: commissions {'disabled' if args.no_commissions else 'use the historical schedule'}; spread {spread_model}; slippage {ENTRY_SLIPPAGE_PRICE:.2f}.",
+        (
+            f"- High-impact news: force-close {execution_config.news_exit_pre_minutes} minutes before; "
+            f"entries locked {execution_config.pre_news_minutes} minutes before and "
+            f"{execution_config.post_news_minutes} minutes after."
+            if execution_config.force_close_on_high_impact_news
+            else (
+                "- High-impact news: force-close disabled; entries remain locked "
+                f"{execution_config.pre_news_minutes} minutes before and "
+                f"{execution_config.post_news_minutes} minutes after."
+            )
+        ),
+        (
+            "- Weekend force-close enabled."
+            if execution_config.force_close_on_weekend
+            else "- Weekend force-close disabled; normal weekend and session entry restrictions remain."
+        ),
         "- TFB concurrent-position cap: none, matching the prior saved DP + TFB replay.",
         "- Strategies: David Paul Reverse Divergence + Trend Following Breakout only.",
         "- PA and Trendline Break trades are excluded from the measured portfolio.",
-        "- Reuses the previously saved two-year DP plans and TFB signal file; does not rerun 141,724 M5 causal cycles.",
-        "- The account runs continuously across both annual slices; capital is not reset at the year boundary.",
+        "- Reuses the previously saved DP plans and TFB signal file; does not rerun M5 causal signal generation.",
+        (
+            "- The account runs continuously across both annual slices; capital is not reset at the year boundary."
+            if START == DEFAULT_START and END == DEFAULT_END
+            else "- This replay starts independently with USD 1,000 at the beginning of the selected period."
+        ),
         "- Annual summaries assign closed trades by exit time. Full methodology and input hashes are in run_manifest.json.",
         "",
         "## Combined portfolio",
@@ -1329,6 +1571,16 @@ def main() -> int:
         f"| Positive swap credits | USD {replay_result.get('swap_total_credited_usd', 0.0):,.2f} |",
         f"| Position-rollover charges | {replay_result.get('swap_position_charge_count', 0):,} |",
         f"| Skipped by aggregate risk cap | {portfolio_metrics.get('skips_risk_cap', 0):,} |",
+        f"| Skipped because minimum lot exceeds the 5% risk ceiling | {portfolio_metrics.get('skips_minimum_lot', 0):,} |",
+        "",
+        "## Closed-trade exit reasons",
+        "",
+        "| Exit reason | Closed trades |",
+        "|---|---:|",
+        *[
+            f"| {reason} | {count:,} |"
+            for reason, count in sorted(exit_reason_counts.items())
+        ],
         "",
         "",
     ]
@@ -1381,21 +1633,25 @@ def main() -> int:
             "",
             "## Annual slices",
             "",
-            "See yearly_performance.csv. These are exit-time attribution slices of one continuous account, not two independent account resets.",
+            (
+                "See yearly_performance.csv. These are exit-time attribution slices of one continuous account."
+                if START == DEFAULT_START and END == DEFAULT_END
+                else "See yearly_performance.csv for the selected independent period."
+            ),
             "",
             "## Notes",
             "",
             "- The saved plan source contains PA and DP plans; this run filters and passes DP plans only.",
             "- TFB signals are loaded from the exact saved signal file listed in the manifest. Only H4 ATR values needed for trailing-stop management are recalculated from H4 bars.",
             "- Both news datasets from the previous continuous replay are merged and overlapping events are deduplicated before normalization.",
-            "- Spread, slippage, historical commissions, scheduled-news locks/exits, session restrictions, weekend exits, and minimum lot constraints are retained.",
+            f"- Commissions are {'disabled' if args.no_commissions else 'charged by the historical schedule'}; scheduled-news locks and T-{execution_config.news_exit_pre_minutes} exits, session restrictions, weekend exits, slippage, and minimum-lot constraints are retained.",
             "- No aggregate open-risk cap is applied. Risk-tier escalation is only used when the 0.01-lot minimum cannot be executed at the next-lower tier.",
             "- daily_balance_equity_summary.csv reports Europe/Skopje local-day opening balance/equity, closing balance/equity, and M1-close marked changes; partial period days are flagged.",
-            "- Swap is enabled using the current MT5 XAUUSD point rates: long -53.312 points, short +36.608 points per lot per rollover; Wednesday is charged triple.",
-        "- Rollover is modeled at 17:00 America/New_York (IC Markets server midnight), with DST-aware timestamps; swaps are charged only to positions remaining open after the final pre-rollover M1 bar is processed.",
-        "- The captured current rates are held constant over the historical period; this is an approximation, not a historical swap-rate reconstruction, and holiday-specific swap adjustments are not modeled.",
-        "- The connected terminal's account currency is EUR, but the replay remains USD-denominated. Swap conversion uses XAUUSD's USD profit currency and 100 oz contract size, giving USD 1 per point per standard lot; actual EUR account equity/currency conversion is not modeled.",
-        "- Broker margin/stop-out is not modeled by the reused research engine.",
+            f"- Swap is enabled at {execution_config.swap_long_points:g} long and {execution_config.swap_short_points:g} short points per lot per rollover (USD {execution_config.swap_long_points * XAUUSD_POINT * XAUUSD_CONTRACT_SIZE_OZ * SWAP_POSITION_UNIT_LOTS:.5f}/USD {execution_config.swap_short_points * XAUUSD_POINT * XAUUSD_CONTRACT_SIZE_OZ * SWAP_POSITION_UNIT_LOTS:.5f} per 0.01 lot); Wednesday is charged triple.",
+            "- Rollover is modeled at 17:00 America/New_York, with DST-aware timestamps; swaps are charged only to positions remaining open after the final pre-rollover M1 bar is processed.",
+            "- Swap rates are held constant over the historical period; historical daily rates and holiday-specific adjustments are not reconstructed.",
+            "- The replay is USD-denominated and does not model conversion to the connected terminal's EUR account currency.",
+            "- Broker margin/stop-out is not modeled by the reused research engine.",
             "",
             f"Output directory: {out_root.resolve()}",
             "",
@@ -1403,14 +1659,25 @@ def main() -> int:
     )
     (out_root / "report.md").write_text("\n".join(report), encoding="utf-8")
 
-    print("\n=== TWO-YEAR DP + TFB RESULTS ($1,000 CAPITAL; ADAPTIVE 1%-5% RISK LADDER; NO OPEN-RISK CAP; SL ACTIVE DURING ROLLOVER) ===")
+    period_label = (
+        "TWO-YEAR"
+        if START == DEFAULT_START and END == DEFAULT_END
+        else "INDEPENDENT-PERIOD"
+    )
+    print(
+        f"\n=== {period_label} DP + TFB RESULTS "
+        "($1,000 CAPITAL; ADAPTIVE 1%-5% RISK LADDER; NO OPEN-RISK CAP) ==="
+    )
     print(f"PERIOD={START.isoformat()} -> {END.isoformat()} (end-exclusive)")
     print(f"INITIAL_CAPITAL=USD {INITIAL_CAPITAL:,.2f}")
     print(f"RISK_TIERS={[round(tier * 100, 2) for tier in RISK_TIERS]}; AGGREGATE_OPEN_RISK_CAP=None; TFB_CONCURRENT_POSITION_CAP=None")
-    print("ROLLOVER_SL_POLICY=KEEP_ACTIVE")
     print(
-        f"IC_MARKETS_XAUUSD_SWAP=LONG:{IC_MARKETS_SWAP_LONG_POINTS}pt, "
-        f"SHORT:{IC_MARKETS_SWAP_SHORT_POINTS}pt, MODE=POINTS, "
+        "ROLLOVER_SL_POLICY="
+        + ("REMOVE_AND_RESTORE" if execution_config.remove_stops_during_rollover else "KEEP_ACTIVE")
+    )
+    print(
+        f"XAUUSD_SWAP=LONG:{execution_config.swap_long_points}pt, "
+        f"SHORT:{execution_config.swap_short_points}pt, MODE=POINTS, "
         f"ROLLOVER=17:00 America/New_York, TRIPLE=Wednesday, "
         f"TOTAL_SWAP_PNL_USD={replay_result.get('swap_total_pnl_usd', 0.0):.2f}, "
         f"CHARGED_USD={replay_result.get('swap_total_charged_usd', 0.0):.2f}, "
@@ -1418,6 +1685,12 @@ def main() -> int:
         f"POSITION_CHARGES={replay_result.get('swap_position_charge_count', 0)}"
     )
     print(f"SWAP_AUDIT_CSV={out_root / 'swap_rollover_audit.csv'}")
+    print(f"EXIT_REASON_COUNTS={exit_reason_counts}")
+    print(
+        "SKIPPED_MINIMUM_LOT="
+        f"{portfolio_metrics.get('skips_minimum_lot', 0):,}; "
+        f"SKIPPED_OPEN_RISK_CAP={portfolio_metrics.get('skips_risk_cap', 0):,}"
+    )
     print(f"DP_PLANS={len(dp_plans):,}; SAVED_TFB_SIGNALS={len(tfb_signals):,}; NEWS_ROWS={len(news):,}")
     print(
         f"CLOSED_TRADES={portfolio_metrics.get('closed_trades', 0):,}; "

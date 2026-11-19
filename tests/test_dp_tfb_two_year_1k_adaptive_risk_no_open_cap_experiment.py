@@ -3,11 +3,15 @@ import pytest
 from scripts import combined_pa_no_h1_rejection_dp_tfb_experiment as engine
 from scripts.dp_tfb_two_year_1k_adaptive_risk_1_to_5pct_no_open_cap_experiment import (
     AGGREGATE_OPEN_RISK_CAP,
+    DEFAULT_END,
+    DEFAULT_MID,
+    DEFAULT_START,
     BREAKOUT_MAX_POSITIONS,
     INITIAL_CAPITAL,
     RISK_FRACTION,
     RISK_TIERS,
     build_execution_config,
+    yearly_windows,
 )
 
 
@@ -76,3 +80,53 @@ def test_shared_execution_config_has_no_aggregate_open_risk_cap():
     # enforce an aggregate open-risk cap.
     assert config.max_total_open_risk is None
     assert engine_config.max_total_open_risk == 1.0
+
+
+def test_last_test_cost_and_news_rules_can_be_applied_to_the_adaptive_1k_config():
+    config = build_execution_config(
+        news_exit_pre_minutes=7,
+        commission_rate_override=0.0,
+        swap_long_usd_per_001_lot=-0.525,
+        swap_short_usd_per_001_lot=0.36,
+        remove_stops_during_rollover=True,
+    )
+
+    assert config.commission_rate_override == 0.0
+    assert config.news_exit_pre_minutes == 7
+    assert config.pre_news_minutes == 15
+    assert config.post_news_minutes == 15
+    assert config.force_close_on_high_impact_news is True
+    assert config.swap_long_points == -52.5
+    assert config.swap_short_points == 36.0
+    assert config.remove_stops_during_rollover is True
+    assert config.max_total_open_risk is None
+
+
+def test_no_news_or_weekend_force_close_config_preserves_news_entry_lock():
+    config = build_execution_config(
+        news_exit_pre_minutes=7,
+        force_close_on_high_impact_news=False,
+        force_close_on_weekend=False,
+        commission_rate_override=0.0,
+        swap_long_usd_per_001_lot=-0.525,
+        swap_short_usd_per_001_lot=0.36,
+        remove_stops_during_rollover=True,
+    )
+
+    assert config.force_close_on_high_impact_news is False
+    assert config.force_close_on_weekend is False
+    assert config.pre_news_minutes == 15
+    assert config.post_news_minutes == 15
+    assert config.max_total_open_risk is None
+
+
+def test_yearly_windows_support_separate_independent_period_replays():
+    first_year = yearly_windows(DEFAULT_START, DEFAULT_MID)
+    second_year = yearly_windows(DEFAULT_MID, DEFAULT_END)
+
+    assert first_year == [
+        ("period_2024-09-10_to_2025-09-10", DEFAULT_START, DEFAULT_MID)
+    ]
+    assert second_year == [
+        ("period_2025-09-10_to_2026-09-10", DEFAULT_MID, DEFAULT_END)
+    ]

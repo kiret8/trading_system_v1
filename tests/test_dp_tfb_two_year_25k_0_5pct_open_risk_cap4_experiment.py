@@ -13,6 +13,7 @@ from scripts.dp_tfb_two_year_25k_0_5pct_open_risk_cap4_experiment import (
     START,
     build_daily_drawdown_analysis,
     build_execution_config,
+    deterministic_spread_points,
     build_monthly_account_performance,
     summarize_daily_drawdowns,
 )
@@ -58,6 +59,69 @@ def test_execution_config_rejects_invalid_open_risk_limit():
         build_execution_config(open_risk_limit_pct=0.0)
     with pytest.raises(ValueError, match="open_risk_limit_pct"):
         build_execution_config(open_risk_limit_pct=100.1)
+
+
+def test_execution_config_keeps_fifteen_minute_news_lock_with_seven_minute_exit():
+    config = build_execution_config(news_exit_pre_minutes=7)
+
+    assert config.force_close_on_high_impact_news is True
+    assert config.news_exit_pre_minutes == 7
+    assert config.pre_news_minutes == 15
+    assert config.post_news_minutes == 15
+
+
+def test_execution_config_supports_zero_commission_no_news_exit_and_scaled_swap():
+    config = build_execution_config(
+        commission_rate_override=0.0,
+        force_close_on_high_impact_news=False,
+        swap_enabled=True,
+        swap_long_usd_per_001_lot=-0.525,
+        swap_short_usd_per_001_lot=0.36,
+    )
+
+    assert config.engine_config().commission_rate_override == 0.0
+    assert config.force_close_on_high_impact_news is False
+    assert config.pre_news_minutes == 15
+    assert config.post_news_minutes == 15
+    assert config.swap_enabled is True
+    assert config.contract_size == 100.0
+    assert config.swap_long_points == -52.5
+    assert config.swap_short_points == 36.0
+
+
+def test_execution_config_can_disable_weekend_force_close_without_changing_risk_caps():
+    config = build_execution_config(
+        open_risk_limit_pct=4.0,
+        force_close_on_high_impact_news=False,
+        force_close_on_weekend=False,
+        commission_rate_override=0.0,
+        swap_enabled=True,
+        swap_long_usd_per_001_lot=-0.525,
+        swap_short_usd_per_001_lot=0.36,
+    )
+
+    assert config.initial_capital == 25_000.0
+    assert config.risk_fraction == 0.005
+    assert config.max_total_open_risk == 0.04
+    assert config.force_close_on_high_impact_news is False
+    assert config.force_close_on_weekend is False
+    assert config.pre_news_minutes == 15
+    assert config.post_news_minutes == 15
+
+
+def test_seeded_spread_is_reproducible_and_inclusive_of_both_bounds():
+    timestamps = pd.Series(pd.date_range("2025-01-01", periods=100, freq="min"))
+
+    first = deterministic_spread_points(
+        timestamps, minimum=12, maximum=15, seed=20261117
+    )
+    second = deterministic_spread_points(
+        timestamps, minimum=12, maximum=15, seed=20261117
+    )
+
+    assert first.min() == 12
+    assert first.max() == 15
+    pd.testing.assert_series_equal(first, second)
 
 
 def test_daily_drawdown_analysis_detects_five_percent_intraday_and_day_start_losses():

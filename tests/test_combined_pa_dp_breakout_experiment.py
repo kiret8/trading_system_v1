@@ -396,6 +396,111 @@ def test_news_lock_is_scheduled_only_and_t3_exit_applies_to_breakout():
     assert trade["resolution"] == "high_impact_news_force_close_scheduled"
 
 
+def test_scheduled_news_force_close_uses_configured_seven_minute_cutoff():
+    event_time = pd.Timestamp("2026-01-06T12:00:00Z")
+    scheduled = pd.DataFrame(
+        [
+            {
+                "published_at": "2026-01-06T10:30:00Z",
+                "event_at": event_time,
+                "impact": "high",
+                "currency": "USD",
+                "scheduled": True,
+            }
+        ]
+    )
+    start = pd.Timestamp("2026-01-06T11:00:00Z")
+    cutoff = pd.Timestamp("2026-01-06T11:53:00Z")
+    times = pd.date_range(start, cutoff, freq="min")
+    bars = _bars(times, [2000.0] * len(times))
+    config = SharedExecutionConfig(
+        initial_capital=10_000,
+        risk_fraction=0.01,
+        news_exit_pre_minutes=7,
+    )
+
+    _, trades, _ = _run([_plan(time=start)], bars, news=scheduled, config=config)
+    trade = trades.loc[trades["status"].eq("closed")].iloc[0]
+
+    assert trade["exit_time"] == cutoff
+    assert trade["resolution"] == "high_impact_news_force_close_scheduled"
+
+
+def test_news_force_close_can_be_disabled_without_disabling_entry_lock():
+    event_time = pd.Timestamp("2026-01-06T12:00:00Z")
+    scheduled = pd.DataFrame(
+        [
+            {
+                "published_at": "2026-01-06T10:30:00Z",
+                "event_at": event_time,
+                "impact": "high",
+                "currency": "USD",
+                "scheduled": True,
+            }
+        ]
+    )
+    start = pd.Timestamp("2026-01-06T11:00:00Z")
+    end = pd.Timestamp("2026-01-06T12:16:00Z")
+    times = pd.date_range(start, end, freq="min")
+    bars = _bars(times, [2000.0] * len(times))
+    plans = [
+        _plan("before-lock", time=start),
+        _plan("inside-lock", time=pd.Timestamp("2026-01-06T11:57:00Z")),
+        _plan("after-lock", time=end),
+    ]
+    config = SharedExecutionConfig(
+        initial_capital=10_000,
+        risk_fraction=0.01,
+        force_close_on_high_impact_news=False,
+    )
+
+    _, trades, _ = _run(plans, bars, news=scheduled, config=config)
+    trades_by_id = trades.set_index("setup_id")
+
+    assert trades_by_id.loc["before-lock", "status"] == "open_at_end"
+    assert trades_by_id.loc["inside-lock", "status"] == "skipped_news_entry_lock"
+    assert trades_by_id.loc["after-lock", "status"] == "open_at_end"
+
+
+def test_weekend_force_close_can_be_disabled_for_positions_held_over_weekend():
+    start = pd.Timestamp("2026-01-09T21:40:00Z")
+    boundary = pd.Timestamp("2026-01-09T21:45:00Z")
+    bars = _bars(
+        pd.date_range(start, boundary + pd.Timedelta(minutes=2), freq="min"),
+        [2000.0] * 8,
+    )
+    config = SharedExecutionConfig(
+        initial_capital=10_000,
+        risk_fraction=0.01,
+        force_close_on_weekend=False,
+        remove_stops_during_rollover=False,
+    )
+
+    _, trades, _ = _run([_plan(time=start)], bars, config=config)
+    trade = trades.loc[trades["setup_id"].eq("p1")].iloc[0]
+
+    assert trade["status"] == "open_at_end"
+    assert trade["resolution"] == "end_of_data"
+
+
+def test_zero_commission_override_is_reported_as_disabled():
+    bars = _bars(
+        [T0, T0 + pd.Timedelta(minutes=1)],
+        [2000.0, 2000.0],
+    )
+    config = SharedExecutionConfig(
+        initial_capital=10_000,
+        risk_fraction=0.01,
+        commission_rate_override=0.0,
+    )
+
+    _, _, result = _run([_plan()], bars, config=config)
+
+    assert result["commission_model"] == "disabled"
+    assert result["commission_rate_override"] == 0.0
+    assert result["commission_total_paid_usd"] == 0.0
+
+
 def test_stop_first_when_m1_touches_stop_and_target():
     bars = _bars([T0], [2000.0], highs=[2003.0], lows=[1998.0])
     _, trades, _ = _run([_plan()], bars)

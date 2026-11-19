@@ -362,14 +362,30 @@ def test_tfb_market_order_can_be_submitted_without_fixed_target() -> None:
     assert result.success is True
     assert mt5.requests[-1]["sl"] == 1990.0
     assert mt5.requests[-1]["tp"] == 0.0
-    assert "TFBREAK" in mt5.requests[-1]["comment"]
+    tfb_comment = mt5.requests[-1]["comment"]
+    assert tfb_comment == "TS33|TFBREAK|b-setup-20261026"
+    assert len(tfb_comment) == 29
+
+    dp_result = executor.market_entry(
+        setup_id="dpr-setup-20261026",
+        strategy="david_paul_reverse_divergence",
+        direction="bearish",
+        volume=0.05,
+        stop_price=2010.0,
+        target_price=None,
+    )
+    assert dp_result.success is True
+    dp_comment = mt5.requests[-1]["comment"]
+    assert dp_comment == "TS33|DAVIDPA|r-setup-20261026"
+    assert len(dp_comment) == 29
 
 
-def test_demo_profile_defaults_to_25k_and_half_percent_risk() -> None:
+def test_demo_profile_uses_percentage_risk_without_fixed_initial_balance() -> None:
     from trading_system.live_mt5.runner import LiveConfig, STRATEGY_NAMES
 
     config = LiveConfig()
-    assert config.expected_initial_balance == 25_000.0
+    assert not hasattr(config, "expected_initial_balance")
+    assert not hasattr(config, "balance_tolerance")
     assert config.risk_fraction == 0.005
     assert config.max_total_open_risk == 0.04
     assert STRATEGY_NAMES == {
@@ -399,13 +415,14 @@ def test_demo_runner_uses_extended_live_market_data_counts(tmp_path: Path) -> No
     }
 
 
-def test_demo_guard_rejects_real_account_and_wrong_starting_balance(tmp_path: Path) -> None:
+def test_demo_guard_rejects_real_account_but_accepts_different_balances(tmp_path: Path) -> None:
     from trading_system.live_mt5.runner import LiveConfig, LiveMT5Runner
 
     class AccountMT5:
         ACCOUNT_TRADE_MODE_DEMO = 0
 
         def __init__(self, trade_mode: int, balance: float) -> None:
+            self.account_info_calls = 0
             self._account = SimpleNamespace(
                 trade_mode=trade_mode,
                 balance=balance,
@@ -415,6 +432,7 @@ def test_demo_guard_rejects_real_account_and_wrong_starting_balance(tmp_path: Pa
             )
 
         def account_info(self):
+            self.account_info_calls += 1
             return self._account
 
         def last_error(self):
@@ -432,10 +450,57 @@ def test_demo_guard_rejects_real_account_and_wrong_starting_balance(tmp_path: Pa
     with pytest.raises(RuntimeError, match="DEMO SAFETY STOP"):
         make_runner(AccountMT5(trade_mode=2, balance=25_000.0))._verify_demo_account()
 
-    with pytest.raises(RuntimeError, match="DEMO BALANCE SAFETY STOP"):
-        make_runner(AccountMT5(trade_mode=0, balance=24_998.0))._verify_demo_account()
+    mt5 = AccountMT5(trade_mode=0, balance=24_995.48)
+    runner = make_runner(mt5)
 
-    runner = make_runner(AccountMT5(trade_mode=0, balance=25_000.0))
     runner._verify_demo_account()
-    assert runner.state_store.state.initial_account_balance == 25_000.0
+
     assert runner.state_store.state.account_login == 123456
+    assert runner.state_store.state.account_server == "ICMarketsSC-Demo"
+    assert not hasattr(runner.state_store.state, "initial_account_balance")
+    assert runner._tfb_config().initial_capital == pytest.approx(24_995.48)
+
+    # Changing the account balance/equity does not invalidate the deployment.
+    mt5._account.balance = 18_250.0
+    mt5._account.equity = 18_100.0
+
+    verification_reads_before = mt5.account_info_calls
+    runner._verify_demo_account()
+    assert mt5.account_info_calls == verification_reads_before + 1
+
+    assert runner._tfb_config().initial_capital == pytest.approx(18_100.0)
+
+    # Account identity checks remain active.
+    mt5._account.login = 999999
+    with pytest.raises(RuntimeError, match="login differs"):
+        runner._verify_demo_account()
+
+    # The safety check still runs every cycle, but the unchanged account identity
+    # is written to the audit log only once per runner process.
+    import json
+
+    audit_records = [
+        json.loads(line)
+        for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert sum(record.get("event") == "demo_account_verified" for record in audit_records) == 1
+
+
+def test_live_news_freshness_avoids_datetime_precision_warning(tmp_path: Path) -> None:
+    import warnings
+
+    path = tmp_path / "news_events.parquet"
+    path.write_bytes(b"placeholder")
+    feed = LiveNewsFeed(
+        path=path,
+        max_age_minutes=30,
+        daily_context_path=tmp_path / "gdelt.parquet",
+        marketaux_path=tmp_path / "marketaux.parquet",
+    )
+    feed._valid = True
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert feed.is_fresh(pd.Timestamp.now(tz="UTC")) is True
+
+    assert not any("Discarding nonzero nanoseconds" in str(item.message) for item in caught)

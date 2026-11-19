@@ -19,8 +19,6 @@ def main() -> None:
     parser.add_argument("--password", default=None)
     parser.add_argument("--server", default=None)
     parser.add_argument("--risk-fraction", type=float, default=0.005)
-    parser.add_argument("--expected-initial-balance", type=float, default=25000.0)
-    parser.add_argument("--balance-tolerance", type=float, default=1.0)
     parser.add_argument("--max-total-open-risk", type=float, default=0.04)
     parser.add_argument("--magic", type=int, default=332000)
     parser.add_argument("--deviation-points", type=int, default=50)
@@ -67,8 +65,6 @@ def main() -> None:
         symbol=args.symbol,
         risk_fraction=args.risk_fraction,
         max_total_open_risk=args.max_total_open_risk,
-        expected_initial_balance=args.expected_initial_balance,
-        balance_tolerance=args.balance_tolerance,
         magic=args.magic,
         deviation_points=args.deviation_points,
         poll_seconds=args.poll_seconds,

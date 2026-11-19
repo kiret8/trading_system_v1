@@ -10,7 +10,12 @@ from .utils import make_setup_id, prep, as_bool
 from .feature_fusion import normalize_zone_table
 from .trendline_strategy import build_trendline_origins
 from .price_action_strategy import build_pa_origins
-from .david_paul_reverse import build_reverse_divergence_setups, find_confirmation, find_execution_trigger
+from .david_paul_reverse import (
+    _bar_close_times,
+    build_reverse_divergence_setups,
+    find_confirmation,
+    find_execution_trigger,
+)
 from .smc_rules import generate_smc_setups
 from .context import context_snapshot, context_compatibility
 from ..fundamental.replay import prepare_news_events, setup_reading_allowed, snapshot_at
@@ -426,7 +431,7 @@ class StrategyOrchestratorV33:
             plans.append(TradePlanV33(sid,"price_action",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="m5_recent_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":"D1|H4|H1->M15->M5"}))
         return lifecycles, plans
 
-    def david_paul(self, m15,m5,*,d1=None,h4=None,h1=None,d1_feature=None,h4_feature=None,h1_feature=None,precomputed_origins=None,precomputed_m15=None):
+    def david_paul(self, m15,m5,*,d1=None,h4=None,h1=None,d1_feature=None,h4_feature=None,h1_feature=None,precomputed_origins=None,precomputed_m15=None,diagnostics=None):
         context_enabled = d1 is not None or h4 is not None or h1 is not None
         m15,m5=map(prep,(m15,m5)); d1 = prep(d1) if d1 is not None else m15.copy(); h4 = prep(h4) if h4 is not None else m15.copy(); h1 = prep(h1) if h1 is not None else m15.copy(); lifecycles=[]; plans=[]
         dp_m15 = (
@@ -434,34 +439,176 @@ class StrategyOrchestratorV33:
             if precomputed_m15 is not None
             else __import__("trading_system.strategy_v33.david_paul_reverse", fromlist=["stochastic_1433"]).stochastic_1433(m15)
         )
+        origin_diagnostics = []
+
         # David Paul reverse divergence is formed on H4/H1, then confirmed on M15 and executed on M5.
         if precomputed_origins is not None:
-            setups = precomputed_origins
+            setups = precomputed_origins.copy()
         else:
             origins=[]
             for tf,frame in (("H4",h4),("H1",h1)):
-                s=build_reverse_divergence_setups(frame,timeframe=tf,max_gap=24)
-                if not s.empty: origins.append(s)
-            if not origins: return lifecycles, plans
+                frame_diagnostics = []
+                s=build_reverse_divergence_setups(
+                    frame,
+                    timeframe=tf,
+                    max_gap=24,
+                    diagnostics=frame_diagnostics,
+                )
+                origin_diagnostics.extend(
+                    item for item in frame_diagnostics
+                    if item.get("stage") == "origin_scan_summary"
+                )
+                if not s.empty:
+                    origins.append(s)
+
+            if not origins:
+                if diagnostics is not None:
+                    diagnostics.extend(origin_diagnostics)
+                    diagnostics.append({
+                        "stage": "orchestrator_summary",
+                        "raw_origin_candidates": sum(
+                            int(item.get("bullish_divergence_candidates", 0))
+                            + int(item.get("bearish_divergence_candidates", 0))
+                            for item in origin_diagnostics
+                        ),
+                        "ema89_accepted_origins": sum(
+                            int(item.get("ema89_accepted", 0))
+                            for item in origin_diagnostics
+                        ),
+                        "ema89_rejected_origins": sum(
+                            int(item.get("ema89_rejected", 0))
+                            for item in origin_diagnostics
+                        ),
+                        "origin_count": 0,
+                        "lifecycle_count": 0,
+                        "plan_count": 0,
+                        "reason": "no_ema89_valid_h1_h4_origins",
+                    })
+                return lifecycles, plans
             setups=pd.concat(origins,ignore_index=True).sort_values(["timestamp","setup_tf"]).drop_duplicates(["timestamp","direction","setup_tf"]).reset_index(drop=True)
+
+        def _pivot_available_at(origin):
+            # New origin rows carry this directly. Derive it for older externally
+            # supplied precomputed origins; fail closed if the right-hand bars
+            # required to confirm the pivot are not present in the source history.
+            value = origin.get("pivot_confirmation_time") if hasattr(origin, "get") else None
+            if value is not None and not pd.isna(value):
+                return pd.Timestamp(value)
+            timeframe = str(origin.setup_tf).upper()
+            source = h4 if timeframe == "H4" else h1 if timeframe == "H1" else None
+            if source is None or source.empty:
+                return None
+            origin_ts = pd.Timestamp(origin.timestamp)
+            positions = source["timestamp"].searchsorted(origin_ts, side="left")
+            if positions >= len(source) or pd.Timestamp(source["timestamp"].iloc[int(positions)]) != origin_ts:
+                return None
+            right_index = int(positions) + 2
+            if right_index >= len(source):
+                return None
+            return pd.Timestamp(_bar_close_times(source["timestamp"], timeframe).iloc[right_index])
+
         for i,o in setups.iterrows():
             sid=make_setup_id("david_paul_reverse_divergence",o.direction,o.timestamp,o.reference)
-            meta=self._context(ts=o.timestamp,direction=o.direction,d1=d1,h4=h4,h1=h1,d1_feature=d1_feature,h4_feature=h4_feature,h1_feature=h1_feature)
+            pivot_available_at = _pivot_available_at(o)
+            meta_ts = pivot_available_at if pivot_available_at is not None else pd.Timestamp(o.timestamp)
+            meta=self._context(ts=meta_ts,direction=o.direction,d1=d1,h4=h4,h1=h1,d1_feature=d1_feature,h4_feature=h4_feature,h1_feature=h1_feature)
             meta.update({"method":"user_specified_david_paul_baseline","trend_filter":"89EMA","oscillator":"stochastic_14_3_3","reverse_divergence":"price_HL_vs_oscillator_LL" if o.direction=="bullish" else "price_LH_vs_oscillator_HH","ma_value":float(o.ma_value),"setup_tf":str(o.setup_tf),"price_extreme":float(o.price_extreme)})
+            if pivot_available_at is not None:
+                meta["pivot_confirmation_time"] = pivot_available_at.isoformat()
             lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"context",o.timestamp,None,None,"ready","d1_h4_h1_context",meta))
             lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"setup",o.timestamp,None,None,"ready",str(o.event),meta.copy()))
-            conf,creason=find_confirmation(m15,o.timestamp,o.direction,max_bars=16,allow_next_candle=False,prepared=dp_m15)
+            if pivot_available_at is None:
+                lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting","insufficient_pivot_confirmation_history",{"required_right_bars":2}))
+                continue
+
+            conf,creason=find_confirmation(m15,pivot_available_at,o.direction,max_bars=16,allow_next_candle=False,prepared=dp_m15)
             if conf is None:
-                lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting",creason)); continue
-            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf.timestamp,None,"confirmed",creason,{"confirmation_modes":"stochastic|short_term_swing_break|four_bar_fractal_reversal"}))
-            trigger,treason=find_execution_trigger(m5,conf.timestamp,o.direction,max_bars=24,allow_next_candle=False,prepared=m5)
+                lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting",creason,{"pivot_confirmation_time":pivot_available_at.isoformat()})); continue
+
+            conf_open = pd.Timestamp(conf.timestamp)
+            conf_pos = int(dp_m15["timestamp"].searchsorted(conf_open, side="left"))
+            if conf_pos >= len(dp_m15) or pd.Timestamp(dp_m15["timestamp"].iloc[conf_pos]) != conf_open:
+                lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting","confirmation_bar_not_in_prepared_history",{"pivot_confirmation_time":pivot_available_at.isoformat()})); continue
+            conf_available_at = pd.Timestamp(_bar_close_times(dp_m15["timestamp"],"M15").iloc[conf_pos])
+            confirmation_meta = {
+                "confirmation_modes":"stochastic|short_term_swing_break|four_bar_fractal_reversal",
+                "pivot_confirmation_time":pivot_available_at.isoformat(),
+                "m15_confirmation_bar_open_time":conf_open.isoformat(),
+                "m15_confirmation_available_at":conf_available_at.isoformat(),
+            }
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf_available_at,None,"confirmed",creason,confirmation_meta))
+
+            trigger,treason=find_execution_trigger(m5,conf_available_at,o.direction,max_bars=24,allow_next_candle=False,prepared=m5)
             if trigger is None:
-                lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf.timestamp,None,"waiting",treason); continue
+                lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf_available_at,None,"waiting",treason,confirmation_meta); continue
+
+            trigger_open = pd.Timestamp(trigger.timestamp)
+            trigger_pos = int(m5["timestamp"].searchsorted(trigger_open, side="left"))
+            if trigger_pos >= len(m5) or pd.Timestamp(m5["timestamp"].iloc[trigger_pos]) != trigger_open:
+                lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf_available_at,None,"waiting","trigger_bar_not_in_prepared_history",confirmation_meta); continue
+            trigger_available_at = pd.Timestamp(_bar_close_times(m5["timestamp"],"M5").iloc[trigger_pos])
+
             entry=float(trigger.close); stop=float(o.price_extreme); risk=abs(entry-stop)
             if risk<=0: continue
             target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
-            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"execution",o.timestamp,conf.timestamp,trigger.timestamp,"ready",treason,{"stop_basis":"divergence_pivot_extreme"}))
-            plans.append(TradePlanV33(sid,"david_paul_reverse_divergence",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="divergence_pivot_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":f"D1|H4|H1->{str(o.setup_tf)}->M15->M5","entry_confirmation":"short_term_swing_or_4bar_fractal"}))
+            execution_meta={
+                "stop_basis":"divergence_pivot_extreme",
+                "pivot_confirmation_time":pivot_available_at.isoformat(),
+                "m15_confirmation_bar_open_time":conf_open.isoformat(),
+                "m15_confirmation_available_at":conf_available_at.isoformat(),
+                "m5_trigger_bar_open_time":trigger_open.isoformat(),
+                "m5_trigger_available_at":trigger_available_at.isoformat(),
+            }
+            lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"execution",o.timestamp,conf_available_at,trigger_available_at,"ready",treason,execution_meta))
+            plans.append(TradePlanV33(sid,"david_paul_reverse_divergence",o.direction,trigger.timestamp,entry,stop,target,reward_r=self.default_reward_r,stop_basis="divergence_pivot_extreme",target_basis="R_multiple",metadata={"risk_fraction":self.risk_fraction,"mtf":f"D1|H4|H1->{str(o.setup_tf)}->M15->M5","entry_confirmation":"short_term_swing_or_4bar_fractal",**execution_meta}))
+        if diagnostics is not None:
+            diagnostics.extend(origin_diagnostics)
+
+            lifecycle_counts = {}
+            for item in lifecycles:
+                key = (
+                    str(item.setup_tf),
+                    str(item.stage),
+                    str(item.status),
+                    str(item.reason),
+                )
+                lifecycle_counts[key] = lifecycle_counts.get(key, 0) + 1
+
+            diagnostics.append({
+                "stage": "lifecycle_summary",
+                "lifecycle_count": len(lifecycles),
+                "counts": [
+                    {
+                        "setup_tf": key[0],
+                        "lifecycle_stage": key[1],
+                        "status": key[2],
+                        "reason": key[3],
+                        "count": count,
+                    }
+                    for key, count in sorted(lifecycle_counts.items())
+                ],
+            })
+
+            diagnostics.append({
+                "stage": "orchestrator_summary",
+                "raw_origin_candidates": sum(
+                    int(item.get("bullish_divergence_candidates", 0))
+                    + int(item.get("bearish_divergence_candidates", 0))
+                    for item in origin_diagnostics
+                ),
+                "ema89_accepted_origins": sum(
+                    int(item.get("ema89_accepted", 0))
+                    for item in origin_diagnostics
+                ),
+                "ema89_rejected_origins": sum(
+                    int(item.get("ema89_rejected", 0))
+                    for item in origin_diagnostics
+                ),
+                "origin_count": len(setups),
+                "lifecycle_count": len(lifecycles),
+                "plan_count": len(plans),
+            })
+
         return lifecycles, plans
 
     def run(self, *, frames, features=None, fundamental_events=None, daily_context=None, smc_entry_model="fvg_origin", smc_stop_buffer_price=0.25, smc_min_tp1_r=1.0, smc_tp1_fraction=0.60, smc_tp2_fraction=0.25, smc_tp3_fraction=0.15):

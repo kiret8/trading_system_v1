@@ -140,7 +140,7 @@ class MT5Executor:
             strategy_tag = "DAVIDPA"
         else:
             strategy_tag = strategy_name[:8]
-        comment = f"TS33|{strategy_tag}|{str(setup_id)[-18:]}"
+        comment = f"TS33|{strategy_tag[:7]}|{str(setup_id)[-16:]}"
 
         request = {
             "action": int(self.mt5.TRADE_ACTION_DEAL),

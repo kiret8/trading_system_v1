@@ -23,6 +23,7 @@ from trading_system.strategy_v33.trend_following_breakout import (
 )
 
 from .audit import AuditLog
+from .broker_clock import BrokerClock, BrokerClockSnapshot
 from .connection import MT5Connection
 from .execution import MT5Executor
 from .market_data import DEFAULT_LIVE_COUNTS, MT5MarketData, MarketDataConfig
@@ -43,8 +44,6 @@ class LiveConfig:
     risk_fraction: float = 0.005
     max_risk_fraction: float = 0.01
     max_total_open_risk: float = 0.04
-    expected_initial_balance: float = 25_000.0
-    balance_tolerance: float = 1.0
     magic: int = 332000
     deviation_points: int = 50
     poll_seconds: float = 2.0
@@ -66,8 +65,6 @@ class LiveConfig:
             raise ValueError("risk_fraction must be positive and no greater than the 1% hard cap")
         if self.max_total_open_risk < self.risk_fraction or self.max_total_open_risk > 1.0:
             raise ValueError("max_total_open_risk must be >= per-trade risk and <= 100%")
-        if self.expected_initial_balance <= 0 or self.balance_tolerance < 0:
-            raise ValueError("expected initial balance must be positive and tolerance non-negative")
         if self.tfb_max_open_positions < 1:
             raise ValueError("tfb_max_open_positions must be at least one")
 
@@ -92,6 +89,9 @@ class LiveMT5Runner:
             self.config.daily_context_path,
         )
         self._last_news_refresh: pd.Timestamp | None = None
+        self._broker_clock: BrokerClock | None = None
+        self._last_broker_clock_status: tuple[bool, bool, str | None] | None = None
+        self._last_demo_account_audit_identity: tuple[int, str] | None = None
         self._started = False
         self._seen_external_tickets: set[int] = set()
 
@@ -132,56 +132,93 @@ class LiveMT5Runner:
                 "No strategy evaluation or order submission is allowed."
             )
 
-        balance = float(getattr(account, "balance", 0.0) or 0.0)
-        if balance <= 0:
-            raise RuntimeError("DEMO SAFETY STOP: account balance is unavailable or non-positive.")
-
         login_raw = getattr(account, "login", None)
         login = int(login_raw) if login_raw is not None else None
         server_raw = getattr(account, "server", None)
         server = str(server_raw) if server_raw else None
 
         stored = self.state_store.state
-        if stored.initial_account_balance is None:
-            if abs(balance - self.config.expected_initial_balance) > self.config.balance_tolerance:
-                raise RuntimeError(
-                    "DEMO BALANCE SAFETY STOP: expected an initial demo balance of "
-                    f"${self.config.expected_initial_balance:,.2f} (tolerance "
-                    f"${self.config.balance_tolerance:,.2f}), but MT5 reports "
-                    f"${balance:,.2f}. Reset/create the demo account with the broker first."
-                )
-            stored.initial_account_balance = balance
-            stored.account_login = login
-            stored.account_server = server
-            self.state_store.save()
-        else:
-            if abs(float(stored.initial_account_balance) - self.config.expected_initial_balance) > self.config.balance_tolerance:
-                raise RuntimeError(
-                    "Stored deployment baseline does not match the configured $25,000 demo profile."
-                )
-            if stored.account_login is not None and login != stored.account_login:
-                raise RuntimeError("DEMO ACCOUNT SAFETY STOP: the MT5 login differs from the saved deployment account.")
-            if stored.account_server is not None and server != stored.account_server:
-                raise RuntimeError("DEMO ACCOUNT SAFETY STOP: the MT5 server differs from the saved deployment account.")
 
+        if login is None or not server:
+            raise RuntimeError(
+                "DEMO SAFETY STOP: MT5 account identity is unavailable."
+            )
+
+        if stored.account_login is not None and login != stored.account_login:
+            raise RuntimeError(
+                "DEMO ACCOUNT SAFETY STOP: the MT5 login differs from the saved deployment account."
+            )
+
+        if stored.account_server is not None and server != stored.account_server:
+            raise RuntimeError(
+                "DEMO ACCOUNT SAFETY STOP: the MT5 server differs from the saved deployment account."
+            )
+
+        identity_changed = False
+
+        if stored.account_login is None:
+            stored.account_login = login
+            identity_changed = True
+
+        if stored.account_server is None:
+            stored.account_server = server
+            identity_changed = True
+
+        if identity_changed:
+            self.state_store.save()
+
+        verified_identity = (login, server)
+        if self._last_demo_account_audit_identity != verified_identity:
+            self.audit.write(
+                "demo_account_verified",
+                account_mode=int(actual_mode),
+                login=login,
+                server=server,
+                current_equity=float(getattr(account, "equity", 0.0) or 0.0),
+            )
+            self._last_demo_account_audit_identity = verified_identity
+
+    def _ensure_broker_clock(self) -> BrokerClock:
+        if self._broker_clock is None:
+            self._broker_clock = BrokerClock(
+                self.connection.mt5,
+                symbol=self.config.symbol,
+                server_timezone=self.config.mt5_server_timezone,
+            )
+        return self._broker_clock
+
+    def _record_broker_clock_status(self, snapshot: BrokerClockSnapshot) -> None:
+        status = (snapshot.ready, snapshot.fresh, snapshot.reason)
+        if status == self._last_broker_clock_status:
+            return
+        self._last_broker_clock_status = status
         self.audit.write(
-            "demo_account_verified",
-            account_mode=int(actual_mode),
-            login=login,
-            server=server,
-            initial_balance=stored.initial_account_balance,
-            current_balance=balance,
-            current_equity=float(getattr(account, "equity", balance)),
+            "broker_clock_status",
+            ready=snapshot.ready,
+            fresh=snapshot.fresh,
+            now_utc=snapshot.now_utc,
+            last_tick_utc=snapshot.last_tick_utc,
+            tick_age_seconds=snapshot.tick_age_seconds,
+            reason=snapshot.reason,
         )
+
+    def _prime_broker_clock(self) -> BrokerClockSnapshot:
+        snapshot = self._ensure_broker_clock().prime()
+        self._record_broker_clock_status(snapshot)
+        return snapshot
+
+    def _poll_broker_clock(self) -> BrokerClockSnapshot:
+        snapshot = self._ensure_broker_clock().poll()
+        self._record_broker_clock_status(snapshot)
+        return snapshot
 
     def start(self) -> None:
         self.connection.ensure()
         self.state_store.load()
         self._verify_demo_account()
-
-        now = self._now_utc()
-        self.news.refresh(now)
-        self._last_news_refresh = now
+        # Establish a broker tick baseline. The first tick is intentionally not
+        # trusted as current time until MT5 reports a strictly newer tick.
+        self._prime_broker_clock()
         self._reconcile_positions()
 
         market_data = self._market_data()
@@ -195,12 +232,7 @@ class LiveMT5Runner:
         if self.state_store.state.last_processed_tfb_h4 is None:
             h4 = market_data.fetch_completed("H4", count=300)
             if not h4.empty:
-                table = h4_breakout_table(h4, TrendFollowingBreakoutConfig(
-                    initial_capital=self.config.expected_initial_balance,
-                    risk_fraction=self.config.risk_fraction,
-                    max_total_open_risk=self.config.max_total_open_risk,
-                    max_open_positions=self.config.tfb_max_open_positions,
-                ))
+                table = h4_breakout_table(h4, self._tfb_config())
                 latest_close = pd.Timestamp(table["close_time"].iloc[-1])
                 self.state_store.state.last_processed_tfb_h4 = latest_close.isoformat()
                 self.audit.write(
@@ -215,15 +247,16 @@ class LiveMT5Runner:
             strategies=sorted(STRATEGY_NAMES),
             risk_fraction=self.config.risk_fraction,
             max_total_open_risk=self.config.max_total_open_risk,
-            expected_initial_balance=self.config.expected_initial_balance,
             rollover_stop_policy="keep_existing_stop",
             weekend_policy="close_bot_managed_positions_before_weekend",
         )
         self._started = True
 
-    @staticmethod
-    def _now_utc() -> pd.Timestamp:
-        return pd.Timestamp.now(tz="UTC")
+    def _now_utc(self) -> pd.Timestamp:
+        """Return broker-derived UTC; never fall back to the Windows wall clock."""
+        if self._broker_clock is None:
+            raise RuntimeError("Broker clock has not been initialized")
+        return self._broker_clock.now_utc()
 
     def _is_our_position(self, position: Any) -> bool:
         return (
@@ -370,9 +403,26 @@ class LiveMT5Runner:
                     )
                     break
 
+    def _current_equity(self) -> float:
+        account = self.connection.mt5.account_info()
+        if account is None:
+            raise RuntimeError(
+                f"Cannot read MT5 account equity: {self.connection.last_error()}"
+            )
+
+        equity = float(getattr(account, "equity", 0.0) or 0.0)
+        if equity <= 0:
+            raise RuntimeError(
+                "LIVE RISK SAFETY STOP: current account equity must be positive."
+            )
+        return equity
+
     def _tfb_config(self) -> TrendFollowingBreakoutConfig:
+        # The TFB config requires initial_capital for its research/backtest API.
+        # The live path supplies current equity; actual live sizing is performed
+        # by LiveRiskManager using current MT5 equity on every trade decision.
         return TrendFollowingBreakoutConfig(
-            initial_capital=self.config.expected_initial_balance,
+            initial_capital=self._current_equity(),
             risk_fraction=self.config.risk_fraction,
             max_total_open_risk=self.config.max_total_open_risk,
             max_open_positions=self.config.tfb_max_open_positions,
@@ -545,7 +595,7 @@ class LiveMT5Runner:
         order_ticket: int | None,
     ) -> None:
         positions = [p for p in self._positions() if self._is_our_position(p)]
-        suffix = str(setup_id)[-18:]
+        suffix = str(setup_id)[-16:]
         expected_tag = "TFBREAK" if strategy == "trend_following_breakout" else "DAVIDPA"
         matched = next(
             (
@@ -780,7 +830,7 @@ class LiveMT5Runner:
             order_ticket=result.order_ticket,
         )
 
-    def _manage_tfb_trailing(self, now: pd.Timestamp) -> None:
+    def _manage_tfb_trailing(self, now: pd.Timestamp | None) -> None:
         positions = [
             p for p in self._positions()
             if self._is_our_position(p) and self._tag(p) == "TFBREAK"
@@ -874,6 +924,7 @@ class LiveMT5Runner:
         self,
         frames: dict[str, pd.DataFrame],
         latest_m5: pd.Timestamp,
+        diagnostics: list[dict] | None = None,
     ) -> list[TradePlanV33]:
         orchestrator = StrategyOrchestratorV33(
             risk_fraction=self.config.risk_fraction,
@@ -885,13 +936,25 @@ class LiveMT5Runner:
             d1=frames["D1"],
             h4=frames["H4"],
             h1=frames["H1"],
+            diagnostics=diagnostics,
         )
+
+        eligible = [
+            plan for plan in plans
+            if plan.strategy == "david_paul_reverse_divergence"
+            and pd.Timestamp(plan.entry_time) == latest_m5
+        ]
+
+        if diagnostics is not None:
+            diagnostics.append({
+                "stage": "live_plan_filter_summary",
+                "orchestrator_plans": len(plans),
+                "latest_m5_eligible_plans": len(eligible),
+                "plans_not_for_latest_m5": len(plans) - len(eligible),
+            })
+
         return sorted(
-            [
-                plan for plan in plans
-                if plan.strategy == "david_paul_reverse_divergence"
-                and pd.Timestamp(plan.entry_time) == latest_m5
-            ],
+            eligible,
             key=lambda plan: (pd.Timestamp(plan.entry_time), plan.setup_id),
         )
 
@@ -899,19 +962,41 @@ class LiveMT5Runner:
         self.connection.ensure()
         # Re-check on every cycle as a reconnect must never silently switch the bot to a real account.
         self._verify_demo_account()
-        now = self._now_utc()
+        clock_snapshot = self._poll_broker_clock()
+        now = self._now_utc() if clock_snapshot.ready else None
 
-        if self._last_news_refresh is None or (now - self._last_news_refresh).total_seconds() >= self.config.news_refresh_seconds:
-            self.news.refresh(now)
-            self._last_news_refresh = now
-        news_events = self.news.events(now)
+        if now is not None:
+            if self._last_news_refresh is None or (now - self._last_news_refresh).total_seconds() >= self.config.news_refresh_seconds:
+                self.news.refresh(now)
+                self._last_news_refresh = now
+            news_events = self.news.events(now)
+        else:
+            news_events = pd.DataFrame()
 
+        # Position reconciliation and server-side trailing management continue
+        # even while the clock is synchronizing or a quote is stale. Time-based
+        # exits require a synchronized broker-time estimate.
         self._reconcile_positions()
-        # Existing broker-side SL stays in place at daily rollover; there is
-        # deliberately no SL removal/restore routine in this deployment.
-        self._weekend_force_close(now)
-        self._news_force_close(now, news_events)
+        if now is not None:
+            # Existing broker-side SL stays in place at daily rollover; there is
+            # deliberately no SL removal/restore routine in this deployment.
+            self._weekend_force_close(now)
+            self._news_force_close(now, news_events)
         self._manage_tfb_trailing(now)
+
+        if not clock_snapshot.ready:
+            self.audit.write(
+                "entry_evaluation_blocked_broker_clock_not_ready",
+                reason=clock_snapshot.reason,
+            )
+            return
+        if not clock_snapshot.fresh:
+            self.audit.write(
+                "entry_evaluation_blocked_broker_tick_not_fresh",
+                reason=clock_snapshot.reason,
+                tick_age_seconds=clock_snapshot.tick_age_seconds,
+            )
+            return
 
         market_data = self._market_data()
         m1_probe = market_data.fetch_completed("M1", count=2)
@@ -958,7 +1043,17 @@ class LiveMT5Runner:
                 self.state_store.save()
                 return
 
-            plans = self._new_dp_plans(frames, latest_m5)
+            dp_diagnostics = []
+            plans = self._new_dp_plans(
+                frames,
+                latest_m5,
+                diagnostics=dp_diagnostics,
+            )
+            self.audit.write(
+                "dp_pipeline_diagnostics",
+                m5_bar=latest_m5,
+                diagnostics=dp_diagnostics,
+            )
             self.audit.write(
                 "strategy_cycle",
                 m5_bar=latest_m5,

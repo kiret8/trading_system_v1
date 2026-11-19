@@ -189,7 +189,7 @@ class LiveNewsFeed:
     def is_fresh(self, now: pd.Timestamp) -> bool:
         if not self.path.exists() or not self._valid:
             return False
-        age = max(0.0, now.to_pydatetime().timestamp() - self.path.stat().st_mtime)
+        age = max(0.0, now.timestamp() - self.path.stat().st_mtime)
         return age <= max(1, self.max_age_minutes) * 60
 
     def is_ready(self, now: pd.Timestamp) -> bool:

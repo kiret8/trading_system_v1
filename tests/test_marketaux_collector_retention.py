@@ -50,7 +50,7 @@ def test_marketaux_log_preserves_unparseable_lines_and_removes_old_rows(tmp_path
 
 
 def test_marketaux_log_append_runs_automatic_30_day_cleanup(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
     path = tmp_path / "collector.jsonl"
     old = {
@@ -60,11 +60,6 @@ def test_marketaux_log_append_runs_automatic_30_day_cleanup(
         "status": "OLD",
     }
     path.write_text(json.dumps(old) + "\n", encoding="utf-8)
-    monkeypatch.setattr(
-        "scripts.realtime_news_collector_marketaux_v2.DEFAULT_LOG_RETENTION_DAYS",
-        30,
-    )
-
     log_jsonl(
         path,
         {"timestamp_utc": pd.Timestamp.now(tz="UTC").isoformat(), "status": "NEW"},

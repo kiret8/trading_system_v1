@@ -63,6 +63,7 @@ DEFAULT_INTERVAL_MINUTES = 20
 DEFAULT_MAX_REQUESTS_PER_DAY = 90
 DEFAULT_ARTICLE_LIMIT = 3  # Marketaux Free plan maximum.
 DEFAULT_RETENTION_DAYS = 30
+DEFAULT_LOG_RETENTION_DAYS = 30
 DEFAULT_OVERLAP_SECONDS = 600
 DEFAULT_BOOTSTRAP_MINUTES = 60
 
@@ -436,8 +437,81 @@ def start_or_resume_window(state: dict[str, Any], now: pd.Timestamp, bootstrap_m
     return active
 
 
+def _log_record_timestamp(record: Any) -> pd.Timestamp | None:
+    """Return the UTC timestamp from a collector log record, if available."""
+    if not isinstance(record, dict):
+        return None
+    for key in ("cycle_utc", "timestamp_utc"):
+        value = record.get(key)
+        if value:
+            stamp = pd.to_datetime(value, utc=True, errors="coerce")
+            if not pd.isna(stamp):
+                return pd.Timestamp(stamp)
+    return None
+
+
+def prune_jsonl_log(
+    path: Path,
+    *,
+    retention_days: int = DEFAULT_LOG_RETENTION_DAYS,
+    now: pd.Timestamp | None = None,
+) -> int:
+    """Physically remove timestamped JSONL records older than the retention window.
+
+    Invalid or un-timestamped lines are preserved rather than silently deleted.
+    The replacement is atomic so an interrupted cleanup cannot leave a partial log.
+    """
+    if retention_days < 1:
+        raise ValueError("retention_days must be at least 1")
+
+    path = Path(path)
+    if not path.is_file():
+        return 0
+
+    current = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    if current.tzinfo is None:
+        current = current.tz_localize("UTC")
+    else:
+        current = current.tz_convert("UTC")
+    cutoff = current - pd.Timedelta(days=int(retention_days))
+
+    kept_lines: list[str] = []
+    removed = 0
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                kept_lines.append(line if line.endswith("\n") else line + "\n")
+                continue
+
+            timestamp = _log_record_timestamp(record)
+            if timestamp is None or timestamp >= cutoff:
+                kept_lines.append(line if line.endswith("\n") else line + "\n")
+            else:
+                removed += 1
+
+    if removed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = path.with_suffix(path.suffix + ".tmp")
+        try:
+            with temp_path.open("w", encoding="utf-8") as handle:
+                handle.writelines(kept_lines)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink()
+
+    return removed
+
+
 def log_jsonl(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    prune_jsonl_log(path)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
 

@@ -59,7 +59,7 @@ def test_marketaux_log_append_runs_automatic_30_day_cleanup(
         ).isoformat(),
         "status": "OLD",
     }
-    path.write_text(json.dumps(old) + "\n", encoding="utf-8)
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
     log_jsonl(
         path,
         {"timestamp_utc": pd.Timestamp.now(tz="UTC").isoformat(), "status": "NEW"},

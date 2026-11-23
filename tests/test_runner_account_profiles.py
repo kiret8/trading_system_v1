@@ -102,6 +102,7 @@ def test_runner_rejects_profile_switch_for_same_pinned_account(tmp_path):
     store.save()
 
     runner = _runner(tmp_path, mode=2, profile="live")
+    runner.state_store.load()
 
     with pytest.raises(RuntimeError, match="differs from the state-pinned profile"):
         runner._verify_account_profile()
@@ -115,6 +116,7 @@ def test_runner_rejects_account_login_or_server_change(tmp_path):
     store.save()
 
     login_runner = _runner(tmp_path, mode=0, profile="demo", login=999999)
+    login_runner.state_store.load()
     with pytest.raises(RuntimeError, match="login differs"):
         login_runner._verify_account_profile()
 
@@ -124,6 +126,7 @@ def test_runner_rejects_account_login_or_server_change(tmp_path):
         profile="demo",
         server="Different-Demo-Server",
     )
+    server_runner.state_store.load()
     with pytest.raises(RuntimeError, match="server differs"):
         server_runner._verify_account_profile()
 

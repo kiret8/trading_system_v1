@@ -316,6 +316,7 @@ def test_state_store_round_trip(tmp_path: Path) -> None:
     store = StateStore(path)
     store.state.last_processed_m5 = "2026-09-30T10:00:00+00:00"
     store.state.resolved_symbol = "XAUUSD.a"
+    store.state.account_profile = "demo"
     store.register_position(
         ManagedPositionState(
             ticket=123,
@@ -342,6 +343,7 @@ def test_state_store_round_trip(tmp_path: Path) -> None:
         == "2026-09-30T10:00:00+00:00"
     )
     assert restored.state.resolved_symbol == "XAUUSD.a"
+    assert restored.state.account_profile == "demo"
     assert restored.state.positions["123"].setup_id == "setup-1"
     assert (
         restored.state.executed_setups["setup-1"]["order_ticket"]
@@ -391,6 +393,7 @@ def test_demo_profile_uses_percentage_risk_without_fixed_initial_balance() -> No
     assert config.risk_fraction == 0.005
     assert config.max_total_open_risk == 0.04
     assert config.auto_resolve_gold_symbol is False
+    assert config.account_profile == "demo"
     assert STRATEGY_NAMES == {
         "trend_following_breakout",
         "david_paul_reverse_divergence",

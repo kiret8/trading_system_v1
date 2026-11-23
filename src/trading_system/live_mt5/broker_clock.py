@@ -7,7 +7,11 @@ from typing import Any, Callable
 
 import pandas as pd
 
-from .market_data import ICMARKETS_TIMEZONE_NAME, MT5MarketData
+from .market_data import (
+    ICMARKETS_TIMEZONE_NAME,
+    MT5MarketData,
+    validate_server_timezone,
+)
 
 
 @dataclass(frozen=True)
@@ -50,12 +54,16 @@ class BrokerClock:
 
         self.mt5 = mt5
         self.symbol = str(symbol)
-        self.server_timezone = str(server_timezone)
+        self.server_timezone = validate_server_timezone(str(server_timezone))
         self.max_tick_age_seconds = float(max_tick_age_seconds)
         self._monotonic = monotonic_fn
         self._uses_default_icmarkets_converter = (
             timestamp_converter is None
             and self.server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold()
+        )
+        self._uses_default_iana_converter = (
+            timestamp_converter is None
+            and not self._uses_default_icmarkets_converter
         )
         self._convert_timestamp = timestamp_converter or (
             lambda seconds: MT5MarketData.mt5_time_to_utc(
@@ -114,56 +122,73 @@ class BrokerClock:
         return first + timedelta(days=(6 - first.weekday()) % 7)
 
     def _is_ambiguous_fallback_hour(self, wall_time: pd.Timestamp) -> bool:
-        return (
-            self._uses_default_icmarkets_converter
-            and wall_time.month == 11
-            and wall_time.date() == self._first_sunday_in_november(wall_time.year)
-            and wall_time.hour == 2
-        )
+        if self._uses_default_icmarkets_converter:
+            return (
+                wall_time.month == 11
+                and wall_time.date() == self._first_sunday_in_november(wall_time.year)
+                and wall_time.hour == 2
+            )
+        if self._uses_default_iana_converter:
+            return (
+                MT5MarketData.ambiguous_utc_candidates(
+                    wall_time, self.server_timezone
+                )
+                is not None
+            )
+        return False
 
     def _resolve_ambiguous_fold(
         self,
         wall_time: pd.Timestamp,
         now_monotonic: float,
     ) -> tuple[int | None, bool]:
-        """Resolve the repeated IC Markets November hour from ordered ticks.
+        """Resolve a repeated local hour from ordered ticks and monotonic time.
 
-        The difference between monotonic elapsed time and broker wall-clock
-        advance reveals the one-hour rollback, including across quote gaps.
-        If startup occurs mid-hour without enough context, remain unresolved.
+        When a quote gap spans the rollback, the elapsed-minus-wall delta
+        reveals which fold is active. Starting inside the ambiguous hour
+        without enough context remains unresolved until the clock exits it.
         """
-        if not self._is_ambiguous_fallback_hour(wall_time):
-            if (
-                self._ambiguous_fallback_date is not None
-                and (
-                    wall_time.date() != self._ambiguous_fallback_date
-                    or wall_time.hour != 2
-                )
-            ):
+        ambiguous = self._is_ambiguous_fallback_hour(wall_time)
+        if not ambiguous:
+            if self._ambiguous_fallback_date is not None:
                 self._ambiguous_fallback_date = None
                 self._ambiguous_fallback_fold = None
             return None, False
 
-        previous = self._last_tick_wall_time
-        if previous is not None and previous.date() == wall_time.date():
-            elapsed = (
-                max(0.0, now_monotonic - self._last_tick_seen_monotonic)
-                if self._last_tick_seen_monotonic is not None
-                else 0.0
+        if self._uses_default_icmarkets_converter:
+            rollback_seconds = float(self._FALLBACK_SECONDS)
+        else:
+            candidates = MT5MarketData.ambiguous_utc_candidates(
+                wall_time, self.server_timezone
             )
+            if candidates is None:
+                return None, False
+            rollback_seconds = abs(
+                (candidates[0] - candidates[1]).total_seconds()
+            )
+
+        previous = self._last_tick_wall_time
+        if previous is not None and self._last_tick_seen_monotonic is not None:
+            elapsed = max(0.0, now_monotonic - self._last_tick_seen_monotonic)
             wall_delta = (wall_time - previous).total_seconds()
             inferred_offset = elapsed - wall_delta
 
-            # Across fallback, real elapsed time exceeds the broker wall-clock
-            # delta by one hour. This also handles a quote gap spanning rollback.
-            if abs(inferred_offset - self._FALLBACK_SECONDS) <= self._FALLBACK_TOLERANCE_SECONDS:
+            # A rollback can be observed directly (wall time moves backward)
+            # or across a quote gap (the wall time advances less than monotonic).
+            if (
+                abs(inferred_offset - rollback_seconds)
+                <= self._FALLBACK_TOLERANCE_SECONDS
+            ):
                 self._ambiguous_fallback_date = wall_time.date()
                 self._ambiguous_fallback_fold = 1
                 return 1, wall_time < previous
 
-            # Matching monotonic and wall-clock advances identifies the first
-            # occurrence when entering 02:00 from an earlier server hour.
-            if previous < wall_time and previous.hour < 2:
+            previous_is_ambiguous = self._is_ambiguous_fallback_hour(previous)
+            if (
+                previous < wall_time
+                and not previous_is_ambiguous
+                and abs(inferred_offset) <= self._FALLBACK_TOLERANCE_SECONDS
+            ):
                 self._ambiguous_fallback_date = wall_time.date()
                 self._ambiguous_fallback_fold = 0
                 return 0, False
@@ -180,8 +205,8 @@ class BrokerClock:
     ) -> pd.Timestamp:
         if self._uses_default_icmarkets_converter:
             if ambiguous_fold in (0, 1):
-                # Resolve this one ambiguous hour from ordered live ticks.
-                # Keep the stateless historical converter fail-closed.
+                # IC Markets uses its own DST calendar, distinct from IANA
+                # European profiles. Use the fold resolved from ordered ticks.
                 wall_as_utc = pd.Timestamp(
                     pd.to_datetime(seconds, unit="s", utc=True)
                 )
@@ -193,6 +218,16 @@ class BrokerClock:
                 timestamp = MT5MarketData.mt5_time_to_utc(
                     seconds, self.server_timezone
                 )
+        elif self._uses_default_iana_converter and ambiguous_fold in (0, 1):
+            wall_time = pd.Timestamp(pd.to_datetime(seconds, unit="s"))
+            candidates = MT5MarketData.ambiguous_utc_candidates(
+                wall_time, self.server_timezone
+            )
+            if candidates is None:
+                raise ValueError(
+                    "The broker wall-clock time is not an ambiguous IANA timestamp."
+                )
+            timestamp = candidates[0] if ambiguous_fold == 0 else candidates[1]
         else:
             timestamp = self._convert_timestamp(seconds)
 

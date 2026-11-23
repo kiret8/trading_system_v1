@@ -54,6 +54,8 @@ def _symbol(name: str, *, base="XAU", profit="USD", description="Gold vs US Doll
 def _info(*, visible=True, **overrides):
     values = {
         "visible": visible,
+        "currency_base": "XAU",
+        "currency_profit": "USD",
         "trade_mode": 4,
         "digits": 2,
         "point": 0.01,
@@ -148,6 +150,17 @@ def test_resolver_rejects_invalid_or_unsupported_symbol_contract(override, messa
     mt5 = FakeMT5([symbol], {"XAUUSD": _info(**override)})
 
     with pytest.raises(GoldSymbolResolutionError, match=message):
+        resolve_gold_usd_symbol(mt5)
+
+
+def test_resolver_rechecks_selected_contract_currency_metadata():
+    symbol = _symbol("XAUUSD")
+    mt5 = FakeMT5(
+        [symbol],
+        {"XAUUSD": _info(currency_base="USD", currency_profit="USD")},
+    )
+
+    with pytest.raises(GoldSymbolResolutionError, match="selected symbol contract"):
         resolve_gold_usd_symbol(mt5)
 
 

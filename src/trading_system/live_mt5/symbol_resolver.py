@@ -113,6 +113,7 @@ def _validate_contract(mt5: Any, symbol: str, info: Any) -> None:
     for field in (
         "point",
         "trade_tick_size",
+        "trade_tick_value",
         "trade_contract_size",
         "volume_min",
         "volume_max",

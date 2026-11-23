@@ -122,6 +122,14 @@ def test_resolver_rejects_symbols_with_contradictory_currency_metadata():
         resolve_gold_usd_symbol(mt5)
 
 
+def test_resolver_requires_currency_metadata_even_for_xauusd_name():
+    incomplete = _symbol("XAUUSD.a", base="", profit="USD")
+    mt5 = FakeMT5([incomplete], {"XAUUSD.a": _info()})
+
+    with pytest.raises(GoldSymbolResolutionError, match="No unambiguous"):
+        resolve_gold_usd_symbol(mt5)
+
+
 @pytest.mark.parametrize(
     ("override", "message"),
     [

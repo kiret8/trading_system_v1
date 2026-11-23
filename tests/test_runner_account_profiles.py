@@ -22,6 +22,8 @@ class AccountMT5:
             server=server,
             equity=10_000.0,
             balance=10_000.0,
+            trade_allowed=True,
+            trade_expert=True,
         )
 
     def account_info(self):
@@ -29,6 +31,13 @@ class AccountMT5:
 
     def last_error(self):
         return (0, "ok")
+
+    def terminal_info(self):
+        return SimpleNamespace(
+            connected=True,
+            trade_allowed=True,
+            tradeapi_disabled=False,
+        )
 
 
 def _runner(

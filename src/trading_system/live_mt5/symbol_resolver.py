@@ -85,6 +85,14 @@ def _positive_number(info: Any, field: str, symbol: str) -> float:
 
 
 def _validate_contract(mt5: Any, symbol: str, info: Any) -> None:
+    base = str(_attr(info, "currency_base", "") or "").strip().upper()
+    profit = str(_attr(info, "currency_profit", "") or "").strip().upper()
+    if base != "XAU" or profit != "USD":
+        raise GoldSymbolResolutionError(
+            f"{symbol}: selected symbol contract does not confirm "
+            f"currency_base=XAU and currency_profit=USD (got {base!r}/{profit!r})."
+        )
+
     full_mode = int(_attr(mt5, "SYMBOL_TRADE_MODE_FULL", 4))
     trade_mode = _attr(info, "trade_mode", None)
     if trade_mode is None or int(trade_mode) != full_mode:

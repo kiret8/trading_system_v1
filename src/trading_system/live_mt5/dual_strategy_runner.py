@@ -255,7 +255,8 @@ class LiveMT5Runner:
                     {
                         str(getattr(item, "symbol", ""))
                         for item in existing
-                        if str(getattr(item, "symbol", "")) != resolution.symbol
+                        if str(getattr(item, "symbol", "")) == self.config.symbol
+                        and str(getattr(item, "symbol", "")) != resolution.symbol
                     }
                 )
                 if other_symbols:

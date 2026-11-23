@@ -22,7 +22,7 @@ from trading_system.strategy_v33.trend_following_breakout import (
     trail_stop,
 )
 
-from .account_profiles import validate_account_profile
+from .account_profiles import AccountProfileError, validate_account_profile
 from .audit import AuditLog
 from .broker_clock import BrokerClock, BrokerClockSnapshot
 from .connection import MT5Connection
@@ -138,7 +138,7 @@ class LiveMT5Runner:
                 mt5,
                 dry_run=self.config.dry_run,
             )
-        except Exception as exc:
+        except AccountProfileError as exc:
             prefix = (
                 "DEMO SAFETY STOP"
                 if selected_profile == "demo"

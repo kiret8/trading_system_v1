@@ -76,7 +76,7 @@ class LiveConfig:
 
 
 class LiveMT5Runner:
-    """Demo-only live bridge for TrendFollowingBreakout + David Paul Reverse.
+    """MT5 live bridge for TrendFollowingBreakout + David Paul Reverse.
 
     Strategy rules are reused from the research implementation. The live wrapper
     adds broker-aware sizing/execution, durable state, news/session guards,

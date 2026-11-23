@@ -35,6 +35,8 @@ class LiveState:
     account_server: str | None = None
     account_profile: str | None = None
     resolved_symbol: str | None = None
+    broker_timestamp_mode: str | None = None
+    broker_server_timezone: str | None = None
     executed_setups: dict[str, dict[str, Any]] = field(default_factory=dict)
     positions: dict[str, ManagedPositionState] = field(default_factory=dict)
 
@@ -62,6 +64,14 @@ class StateStore:
             account_server=(str(raw["account_server"]) if raw.get("account_server") is not None else None),
             account_profile=(str(raw["account_profile"]).casefold() if raw.get("account_profile") is not None else None),
             resolved_symbol=(str(raw["resolved_symbol"]) if raw.get("resolved_symbol") is not None else None),
+            broker_timestamp_mode=(
+                str(raw["broker_timestamp_mode"]).casefold()
+                if raw.get("broker_timestamp_mode") is not None else None
+            ),
+            broker_server_timezone=(
+                str(raw["broker_server_timezone"])
+                if raw.get("broker_server_timezone") is not None else None
+            ),
             executed_setups=dict(raw.get("executed_setups", {})),
             positions={
                 str(key): ManagedPositionState(**value)

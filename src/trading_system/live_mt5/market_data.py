@@ -33,6 +33,27 @@ DEFAULT_LIVE_COUNTS = {
 }
 
 ICMARKETS_TIMEZONE_NAME = "ICMarkets"
+MT5_TIMESTAMP_MODE_UTC_EPOCH = "utc_epoch"
+MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK = "broker_wall_clock"
+SUPPORTED_MT5_TIMESTAMP_MODES = frozenset({
+    MT5_TIMESTAMP_MODE_UTC_EPOCH,
+    MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK,
+})
+
+
+def validate_timestamp_mode(timestamp_mode: str) -> str:
+    """Validate how numeric MT5 timestamps are interpreted."""
+    if not isinstance(timestamp_mode, str) or not timestamp_mode.strip():
+        raise ValueError(
+            "timestamp_mode must be 'utc_epoch' or 'broker_wall_clock'."
+        )
+    normalized = timestamp_mode.strip().casefold()
+    if normalized not in SUPPORTED_MT5_TIMESTAMP_MODES:
+        allowed = ", ".join(sorted(SUPPORTED_MT5_TIMESTAMP_MODES))
+        raise ValueError(
+            f"Unknown MT5 timestamp mode {timestamp_mode!r}; expected one of: {allowed}."
+        )
+    return normalized
 
 
 def validate_server_timezone(server_timezone: str) -> str:
@@ -165,13 +186,19 @@ def _icmarkets_server_times_to_utc(
 @dataclass(frozen=True)
 class MarketDataConfig:
     counts: dict[str, int] | None = None
-    # The ICMarkets profile follows the broker's GMT+2/GMT+3 DST schedule.
-    # Other IANA timezone names remain supported for terminals with a different
-    # server-time convention.
+    # Used only when timestamp_mode is broker_wall_clock.
     server_timezone: str = ICMARKETS_TIMEZONE_NAME
+    # Preserve the established IC Markets behavior unless a broker has been
+    # independently validated as returning true UTC epoch timestamps.
+    timestamp_mode: str = MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK
 
     def __post_init__(self) -> None:
-        validate_server_timezone(self.server_timezone)
+        object.__setattr__(
+            self, "timestamp_mode", validate_timestamp_mode(self.timestamp_mode)
+        )
+        object.__setattr__(
+            self, "server_timezone", validate_server_timezone(self.server_timezone)
+        )
 
     def resolved_counts(self) -> dict[str, int]:
         return {
@@ -209,9 +236,11 @@ class MT5MarketData:
         return info
 
     def _server_epoch_to_utc(self, values: Any) -> pd.DatetimeIndex:
-        # The observed IC Markets feed represents server-local wall-clock
-        # values in the MT5 time field. Its GMT+2/GMT+3 calendar differs from
-        # Europe/Athens by one week at each DST transition in 2026.
+        if self.config.timestamp_mode == MT5_TIMESTAMP_MODE_UTC_EPOCH:
+            return pd.DatetimeIndex(pd.to_datetime(values, unit="s", utc=True))
+
+        # In broker_wall_clock mode, the numeric epoch decodes to naive broker
+        # clock fields. Apply the separately configured broker timezone/DST rule.
         naive = pd.DatetimeIndex(pd.to_datetime(values, unit="s"))
         if self.config.server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
             return _icmarkets_server_times_to_utc(naive)
@@ -318,14 +347,20 @@ class MT5MarketData:
     def mt5_time_to_utc(
         value: int | float,
         server_timezone: str = ICMARKETS_TIMEZONE_NAME,
+        timestamp_mode: str = MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK,
     ) -> pd.Timestamp:
-        """Convert an MT5 broker-server epoch timestamp to canonical UTC."""
+        """Convert an MT5 numeric timestamp to canonical, timezone-aware UTC."""
+        mode = validate_timestamp_mode(timestamp_mode)
+        if mode == MT5_TIMESTAMP_MODE_UTC_EPOCH:
+            return pd.Timestamp(pd.to_datetime(value, unit="s", utc=True))
+
+        profile = validate_server_timezone(server_timezone)
         naive = pd.DatetimeIndex([pd.Timestamp(pd.to_datetime(value, unit="s"))])
-        if server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
+        if profile.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
             return _icmarkets_server_times_to_utc(naive)[0]
         localized = _localize_iana_wall_times(
             naive,
-            server_timezone,
+            profile,
             ambiguous="raise",
         )
         return localized[0]

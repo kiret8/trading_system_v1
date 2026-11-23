@@ -66,12 +66,18 @@ def _describe_gold_candidates(mt5: Any) -> list[dict[str, Any]]:
     return candidates
 
 
-def _show_timestamp_comparison(mt5: Any, symbol: str) -> None:
+def _show_timestamp_comparison(
+    mt5: Any,
+    symbol: str,
+    server_timezone: str,
+) -> None:
     from trading_system.live_mt5.market_data import MT5MarketData
 
     now = datetime.now(timezone.utc)
     print("\n[TIMESTAMP DIAGNOSTIC]")
-    print(f"Current UTC: {now.isoformat()}")
+    print(f"Host UTC at capture (verify clock sync separately): {now.isoformat()}")
+    print(f"Host local timezone: {datetime.now().astimezone().tzinfo}")
+    print(f"Wall-clock conversion profile under inspection: {server_timezone}")
 
     tick = mt5.symbol_info_tick(symbol)
     if tick is None:
@@ -88,10 +94,20 @@ def _show_timestamp_comparison(mt5: Any, symbol: str) -> None:
         print(f"Raw tick epoch interpreted as UTC: {raw_utc.isoformat()}")
         print(f"Tick age if API timestamp is UTC: {age:.1f} seconds")
         try:
-            legacy_utc = MT5MarketData.mt5_time_to_utc(time_seconds, "ICMarkets")
-            legacy_age = (now - legacy_utc.to_pydatetime()).total_seconds()
-            print(f"Current ICMarkets converter result: {legacy_utc.isoformat()}")
-            print(f"Tick age after current ICMarkets conversion: {legacy_age:.1f} seconds")
+            wall_clock_utc = MT5MarketData.mt5_time_to_utc(
+                time_seconds,
+                server_timezone,
+                timestamp_mode="broker_wall_clock",
+            )
+            wall_clock_age = (now - wall_clock_utc.to_pydatetime()).total_seconds()
+            print(
+                f"Broker wall-clock conversion ({server_timezone}): "
+                f"{wall_clock_utc.isoformat()}"
+            )
+            print(
+                "Tick age after broker wall-clock conversion: "
+                f"{wall_clock_age:.1f} seconds"
+            )
         except Exception as exc:
             print(f"Current ICMarkets converter raised: {type(exc).__name__}: {exc}")
 
@@ -113,13 +129,17 @@ def _show_timestamp_comparison(mt5: Any, symbol: str) -> None:
         raw_utc = datetime.fromtimestamp(epoch, tz=timezone.utc)
         age = (now - raw_utc).total_seconds()
         try:
-            legacy_utc = MT5MarketData.mt5_time_to_utc(epoch, "ICMarkets")
-            legacy_text = legacy_utc.isoformat()
+            wall_clock_utc = MT5MarketData.mt5_time_to_utc(
+                epoch,
+                server_timezone,
+                timestamp_mode="broker_wall_clock",
+            )
+            wall_clock_text = wall_clock_utc.isoformat()
         except Exception as exc:
-            legacy_text = f"conversion error: {type(exc).__name__}: {exc}"
+            wall_clock_text = f"conversion error: {type(exc).__name__}: {exc}"
         print(
-            f"epoch={epoch} | UTC={raw_utc.isoformat()} "
-            f"| age_if_UTC={age:.1f}s | current_ICMarkets_conversion={legacy_text}"
+            f"epoch={epoch} | utc_epoch={raw_utc.isoformat()} "
+            f"| age_if_UTC={age:.1f}s | wall_clock[{server_timezone}]={wall_clock_text}"
         )
 
 
@@ -139,6 +159,14 @@ def main() -> int:
         "--symbol",
         default="XAUUSD",
         help="Exact currently used Gold symbol in the logged-in terminal.",
+    )
+    parser.add_argument(
+        "--server-timezone",
+        default="ICMarkets",
+        help=(
+            "IANA broker timezone to inspect for wall-clock conversion, "
+            "or the special ICMarkets profile."
+        ),
     )
     args = parser.parse_args()
 
@@ -217,7 +245,7 @@ def main() -> int:
                 "trade_stops_level",
             ):
                 print(f"{key}: {_safe_attr(info, key, 'unavailable')}")
-            _show_timestamp_comparison(mt5, args.symbol)
+            _show_timestamp_comparison(mt5, args.symbol, args.server_timezone)
 
         print("\nDiagnostic completed. No order functions were called.")
         return 0

@@ -68,17 +68,28 @@ Selection rules:
 
 The sizing layer should continue using the broker's `order_calc_profit` and live symbol volume rules, rather than hardcoded contract assumptions.
 
-## Timestamp and broker clock — mandatory validation before changing conversion
+## Timestamp and broker clock — explicit policy, mandatory broker validation
 
 Do **not** generalize the IC Markets conversion by guessing another broker's UTC offset.
 
-The official MetaTrader Python documentation says tick and bar timestamps received from the Python integration are UTC. However, the current deployed implementation intentionally applies an IC Markets server-wall-clock conversion based on prior observations and has DST-specific tests. These two facts must be reconciled with a read-only diagnostic against the actual running IC Markets terminal before changing production timestamp behavior.
+Keep two independent settings:
+
+1. **Timestamp mode** (`--mt5-timestamp-mode`):
+   - `utc_epoch`: interpret the numeric MT5 timestamp directly as a Unix UTC epoch.
+   - `broker_wall_clock`: interpret the decoded epoch fields as naive broker clock time, then localize them using the server timezone.
+2. **Broker server timezone** (`--mt5-server-timezone`):
+   - `ICMarkets`: the existing compatibility profile with its tested GMT+2/GMT+3 DST calendar.
+   - An IANA timezone such as `Europe/Athens`, only when the broker wall-clock convention has been independently confirmed.
+
+The official MetaTrader Python documentation specifies UTC for returned tick/bar data. Recent community reports also describe feeds where raw values appear aligned to broker server time. A host-clock comparison is diagnostic evidence, not automatic proof. Therefore, do not silently auto-detect or guess a timestamp mode. Verify the host clock independently, run the read-only diagnostic, inspect consecutive tick and M5 samples, and explicitly select the matching mode for each broker.
+
+The existing default remains `broker_wall_clock + ICMarkets` solely for backward compatibility with the validated IC Markets deployment behavior. Other broker profiles must be set explicitly after validation. Both settings are pinned in the runner state; changing either requires an explicit, reviewed state/configuration migration.
 
 The diagnostic script `scripts/diagnose_mt5_broker_profile.py`:
 - reads account/terminal metadata and symbol specifications;
 - reads a tick and recent M5 bars;
-- displays raw epoch values interpreted as UTC alongside the currently deployed IC Markets conversion;
-- reports freshness deltas against current UTC;
+- displays raw epoch values as UTC alongside a wall-clock conversion using the requested `--server-timezone`;
+- reports freshness deltas against the host's UTC clock (which must be verified independently);
 - sends no orders and changes no trading configuration.
 
 After the diagnostic, choose an explicit timestamp policy based on observed evidence:
@@ -115,5 +126,6 @@ This phase supports MT5 brokers. Other platforms (cTrader, DXtrade, etc.) requir
 - Wrong account login/server is still rejected.
 - Demo, Live, and Funded profiles are represented independently of MT5's Demo/Contest/Real enum.
 - Ambiguous symbol detection never silently selects an instrument.
-- Timestamp handling is covered by UTC, DST, stale-tick, and broker compatibility tests.
+- Timestamp handling is covered by explicit UTC-epoch and broker-wall-clock modes, DST, stale-tick, and broker compatibility tests.
+- The timestamp mode and broker server timezone are pinned in state and cannot silently change across restarts.
 - The current IC Markets demo deployment stays unchanged until explicit promotion and controlled restart.

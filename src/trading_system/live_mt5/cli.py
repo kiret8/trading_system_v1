@@ -46,7 +46,19 @@ def main() -> None:
     parser.add_argument(
         "--mt5-server-timezone",
         default="ICMarkets",
-        help="Broker server timezone profile (ICMarkets follows broker GMT+2/GMT+3 DST).",
+        help=(
+            "Broker timezone used only with broker_wall_clock timestamps; "
+            "use ICMarkets or an IANA name such as Europe/Athens."
+        ),
+    )
+    parser.add_argument(
+        "--mt5-timestamp-mode",
+        choices=("broker_wall_clock", "utc_epoch"),
+        default="broker_wall_clock",
+        help=(
+            "How MT5 numeric tick/bar/position timestamps are interpreted. "
+            "The default preserves the established IC Markets behavior."
+        ),
     )
     parser.add_argument("--state-path", type=Path, default=Path(
         "data/live_mt5/state.json"
@@ -85,6 +97,7 @@ def main() -> None:
         news_max_age_minutes=args.news_max_age_minutes,
         daily_context_path=args.daily_context,
         mt5_server_timezone=args.mt5_server_timezone,
+        mt5_timestamp_mode=args.mt5_timestamp_mode,
         state_path=args.state_path,
         audit_path=args.audit_path,
         dry_run=not args.live,

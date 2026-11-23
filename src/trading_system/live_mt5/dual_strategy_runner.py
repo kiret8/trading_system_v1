@@ -31,7 +31,14 @@ from .audit import AuditLog
 from .broker_clock import BrokerClock, BrokerClockSnapshot
 from .connection import MT5Connection
 from .execution import MT5Executor
-from .market_data import DEFAULT_LIVE_COUNTS, MT5MarketData, MarketDataConfig
+from .market_data import (
+    DEFAULT_LIVE_COUNTS,
+    MT5MarketData,
+    MarketDataConfig,
+    MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK,
+    validate_server_timezone,
+    validate_timestamp_mode,
+)
 from .news import LiveNewsFeed
 from .risk import LiveRiskManager
 from .state import LiveState, ManagedPositionState, StateStore
@@ -67,8 +74,15 @@ class LiveConfig:
     market_timestamp_tolerance_seconds: int = 60
     tfb_max_open_positions: int = 1
     auto_resolve_gold_symbol: bool = False
+    mt5_timestamp_mode: str = MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "mt5_timestamp_mode", validate_timestamp_mode(self.mt5_timestamp_mode)
+        )
+        object.__setattr__(
+            self, "mt5_server_timezone", validate_server_timezone(self.mt5_server_timezone)
+        )
         if str(self.account_profile).strip().casefold() not in {"demo", "live", "funded"}:
             raise ValueError("account_profile must be one of: demo, live, funded")
         if not 0 < self.risk_fraction <= self.max_risk_fraction <= 0.01:
@@ -116,6 +130,7 @@ class LiveMT5Runner:
             config=MarketDataConfig(
                 counts,
                 server_timezone=self.config.mt5_server_timezone,
+                timestamp_mode=self.config.mt5_timestamp_mode,
             ),
         )
 
@@ -232,6 +247,7 @@ class LiveMT5Runner:
                 self.connection.mt5,
                 symbol=self.config.symbol,
                 server_timezone=self.config.mt5_server_timezone,
+                timestamp_mode=self.config.mt5_timestamp_mode,
             )
         return self._broker_clock
 
@@ -260,10 +276,53 @@ class LiveMT5Runner:
         self._record_broker_clock_status(snapshot)
         return snapshot
 
+    def _verify_broker_time_profile(self) -> None:
+        """Pin timestamp interpretation and broker timezone to the account state."""
+        selected_mode = self.config.mt5_timestamp_mode
+        selected_timezone = self.config.mt5_server_timezone
+        stored = self.state_store.state
+
+        if (
+            stored.broker_timestamp_mode is not None
+            and stored.broker_timestamp_mode != selected_mode
+        ):
+            raise RuntimeError(
+                "BROKER TIME SAFETY STOP: selected timestamp mode "
+                f"{selected_mode!r} differs from state-pinned mode "
+                f"{stored.broker_timestamp_mode!r}. Review and migrate state explicitly."
+            )
+        if (
+            stored.broker_server_timezone is not None
+            and stored.broker_server_timezone != selected_timezone
+        ):
+            raise RuntimeError(
+                "BROKER TIME SAFETY STOP: selected server timezone "
+                f"{selected_timezone!r} differs from state-pinned timezone "
+                f"{stored.broker_server_timezone!r}. Review and migrate state explicitly."
+            )
+
+        changed = False
+        if stored.broker_timestamp_mode is None:
+            stored.broker_timestamp_mode = selected_mode
+            changed = True
+        if stored.broker_server_timezone is None:
+            stored.broker_server_timezone = selected_timezone
+            changed = True
+        if changed:
+            self.state_store.save()
+
+        self.audit.write(
+            "broker_time_profile_verified",
+            timestamp_mode=selected_mode,
+            server_timezone=selected_timezone,
+            canonical_timezone="UTC",
+        )
+
     def start(self) -> None:
         self.connection.ensure()
         self.state_store.load()
         self._verify_demo_account()
+        self._verify_broker_time_profile()
 
         # Automatic symbol selection is explicitly opt-in. Keep the resolved
         # symbol pinned to this account state so a later broker catalogue change
@@ -383,6 +442,7 @@ class LiveMT5Runner:
         return MT5MarketData.mt5_time_to_utc(
             int(position.time),
             self.config.mt5_server_timezone,
+            self.config.mt5_timestamp_mode,
         )
 
     @staticmethod

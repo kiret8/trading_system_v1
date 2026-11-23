@@ -10,7 +10,10 @@ import pandas as pd
 from .market_data import (
     ICMARKETS_TIMEZONE_NAME,
     MT5MarketData,
+    MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK,
+    MT5_TIMESTAMP_MODE_UTC_EPOCH,
     validate_server_timezone,
+    validate_timestamp_mode,
 )
 
 
@@ -45,6 +48,7 @@ class BrokerClock:
         *,
         symbol: str = "XAUUSD",
         server_timezone: str = ICMARKETS_TIMEZONE_NAME,
+        timestamp_mode: str = MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK,
         max_tick_age_seconds: float = 30.0,
         monotonic_fn: Callable[[], float] = monotonic,
         timestamp_converter: Callable[[float], pd.Timestamp] | None = None,
@@ -54,15 +58,22 @@ class BrokerClock:
 
         self.mt5 = mt5
         self.symbol = str(symbol)
+        self.timestamp_mode = validate_timestamp_mode(timestamp_mode)
         self.server_timezone = validate_server_timezone(str(server_timezone))
         self.max_tick_age_seconds = float(max_tick_age_seconds)
         self._monotonic = monotonic_fn
+        self._uses_default_utc_converter = (
+            timestamp_converter is None
+            and self.timestamp_mode == MT5_TIMESTAMP_MODE_UTC_EPOCH
+        )
         self._uses_default_icmarkets_converter = (
             timestamp_converter is None
+            and self.timestamp_mode == MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK
             and self.server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold()
         )
         self._uses_default_iana_converter = (
             timestamp_converter is None
+            and self.timestamp_mode == MT5_TIMESTAMP_MODE_BROKER_WALL_CLOCK
             and not self._uses_default_icmarkets_converter
         )
         self._convert_timestamp = timestamp_converter or (
@@ -105,8 +116,8 @@ class BrokerClock:
             seconds = float(raw_seconds)
             tick_msc = int(round(seconds * 1000.0))
 
-        # MT5's encoded epoch decodes to the broker wall-clock fields. Keep
-        # those fields naive for ordered DST-transition detection.
+        # Keep the decoded fields naive only for ordered DST-transition
+        # detection when broker_wall_clock mode is selected.
         wall_time = pd.Timestamp(pd.to_datetime(tick_msc, unit="ms"))
         return tick_msc, seconds, wall_time
 
@@ -122,6 +133,8 @@ class BrokerClock:
         return first + timedelta(days=(6 - first.weekday()) % 7)
 
     def _is_ambiguous_fallback_hour(self, wall_time: pd.Timestamp) -> bool:
+        if self._uses_default_utc_converter:
+            return False
         if self._uses_default_icmarkets_converter:
             return (
                 wall_time.month == 11
@@ -203,7 +216,9 @@ class BrokerClock:
         *,
         ambiguous_fold: int | None,
     ) -> pd.Timestamp:
-        if self._uses_default_icmarkets_converter:
+        if self._uses_default_utc_converter:
+            timestamp = pd.Timestamp(pd.to_datetime(seconds, unit="s", utc=True))
+        elif self._uses_default_icmarkets_converter:
             if ambiguous_fold in (0, 1):
                 # IC Markets uses its own DST calendar, distinct from IANA
                 # European profiles. Use the fold resolved from ordered ticks.

@@ -12,8 +12,17 @@ This work is isolated on `feature/broker-independence`. It must not be merged in
 - In one live snapshot, the raw tick epoch interpreted as UTC was approximately two hours ahead of current UTC, while the existing IC Markets converter produced a timestamp within about one second of current UTC. This is useful evidence for the existing IC Markets-specific conversion, but it is only one snapshot; it does not settle the UTC-vs-server-wall-clock question for other brokers or all DST boundaries.
 - An opt-in Gold/USD symbol resolver is being implemented on this branch. It rejects contradictory base/profit currency metadata, requires a unique highest-confidence candidate, validates tradability and contract/filling metadata, selects hidden symbols in Market Watch, and pins the chosen symbol in state/audit. It refuses an automatic switch when the persisted symbol differs or existing positions/orders use another symbol.
 - The CLI option is `--auto-gold-symbol`. Without this option, the existing explicit `--symbol XAUUSD` behavior remains unchanged.
-- Resolver and runner integration tests have been added; they still need to be executed in the laptop worktree before this phase can be considered validated.
+- Resolver and runner integration tests passed in the laptop Python 3.12.10 environment on 2026-11-23: 57 passed, 32 warnings. Compilation and `git diff --check` also passed. The warnings are existing Pandas deprecations in analysis feature modules.
 - No Broker Independence code has been merged into the active deployment branch. The desktop demo bot continues to run from `demo-mt5-two-strategy-deployment`.
+
+## Account profile implementation progress — 2026-11-23
+
+- Added `--account-profile demo|live|funded`, defaulting to `demo` for backward compatibility.
+- The selected profile is stored separately from MT5's observed `ACCOUNT_TRADE_MODE`. Demo requires MT5 Demo; Live requires MT5 Real; Funded may be represented by MT5 Demo or Real. Contest is not accepted.
+- Account login, server, and selected profile are pinned in the state file. A change requires an explicit, reviewed state/configuration migration rather than silently switching profiles.
+- The existing `--live` flag remains the separate, explicit order-submission switch. Live profile can be validated in dry-run or enabled with the explicit switch after broker validation.
+- Funded profile is currently dry-run only. It refuses `--live` until firm/program-specific daily-loss and overall-drawdown controls are implemented, configured from verified programme rules, and tested.
+- New account-profile unit and runner tests have been added; these tests still require execution in the laptop worktree.
 
 ## Existing behavior confirmed in the deployment code
 

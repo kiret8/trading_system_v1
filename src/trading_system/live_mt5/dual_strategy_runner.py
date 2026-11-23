@@ -65,7 +65,7 @@ class LiveConfig:
     auto_resolve_gold_symbol: bool = False
 
     def __post_init__(self) -> None:
-        if str(self.account_profile).casefold() not in {"demo", "live", "funded"}:
+        if str(self.account_profile).strip().casefold() not in {"demo", "live", "funded"}:
             raise ValueError("account_profile must be one of: demo, live, funded")
         if not 0 < self.risk_fraction <= self.max_risk_fraction <= 0.01:
             raise ValueError("risk_fraction must be positive and no greater than the 1% hard cap")
@@ -1055,7 +1055,7 @@ class LiveMT5Runner:
 
     def run_once(self) -> None:
         self.connection.ensure()
-        # Re-check on every cycle as a reconnect must never silently switch the bot to a real account.
+        # Re-check the selected profile and pinned identity on every cycle after reconnect.
         self._verify_demo_account()
         clock_snapshot = self._poll_broker_clock()
         now = self._now_utc() if clock_snapshot.ready else None

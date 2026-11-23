@@ -224,13 +224,46 @@ class LiveMT5Runner:
         # cannot silently redirect a running deployment to another instrument.
         pinned_symbol = self.state_store.state.resolved_symbol
         if self.config.auto_resolve_gold_symbol:
-            resolution = resolve_gold_usd_symbol(self.connection.mt5)
+            mt5 = self.connection.mt5
+            resolution = resolve_gold_usd_symbol(mt5)
             if pinned_symbol is not None and pinned_symbol != resolution.symbol:
                 raise RuntimeError(
                     "GOLD SYMBOL SAFETY STOP: automatic resolution selected "
                     f"{resolution.symbol}, but state pins {pinned_symbol}. "
                     "Review the account/symbol change and use an explicit symbol override."
                 )
+            if self.state_store.state.positions and resolution.symbol != self.config.symbol:
+                raise RuntimeError(
+                    "GOLD SYMBOL SAFETY STOP: managed positions exist while automatic "
+                    "resolution would change the configured symbol. Reconcile/close the "
+                    "existing positions or keep the current explicit symbol."
+                )
+            for accessor_name in ("positions_get", "orders_get"):
+                accessor = getattr(mt5, accessor_name, None)
+                if not callable(accessor):
+                    raise RuntimeError(
+                        "GOLD SYMBOL SAFETY STOP: MT5 cannot verify existing "
+                        f"positions/orders through {accessor_name}()."
+                    )
+                existing = accessor()
+                if existing is None:
+                    raise RuntimeError(
+                        "GOLD SYMBOL SAFETY STOP: unable to inspect existing "
+                        f"positions/orders through {accessor_name}(): {mt5.last_error()}"
+                    )
+                other_symbols = sorted(
+                    {
+                        str(getattr(item, "symbol", ""))
+                        for item in existing
+                        if str(getattr(item, "symbol", "")) != resolution.symbol
+                    }
+                )
+                if other_symbols:
+                    raise RuntimeError(
+                        "GOLD SYMBOL SAFETY STOP: existing positions/orders use "
+                        f"other symbols {other_symbols}; refusing to switch to "
+                        f"{resolution.symbol}."
+                    )
             self.config = replace(self.config, symbol=resolution.symbol)
             self.state_store.state.resolved_symbol = resolution.symbol
             self.state_store.save()

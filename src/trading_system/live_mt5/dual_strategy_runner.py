@@ -337,6 +337,7 @@ class LiveMT5Runner:
         self.audit.write(
             "startup",
             dry_run=self.config.dry_run,
+            account_profile=self.config.account_profile,
             symbol=self.config.symbol,
             strategies=sorted(STRATEGY_NAMES),
             risk_fraction=self.config.risk_fraction,

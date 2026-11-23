@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import sleep
 from typing import Any
@@ -30,6 +30,7 @@ from .market_data import DEFAULT_LIVE_COUNTS, MT5MarketData, MarketDataConfig
 from .news import LiveNewsFeed
 from .risk import LiveRiskManager
 from .state import LiveState, ManagedPositionState, StateStore
+from .symbol_resolver import resolve_gold_usd_symbol
 
 
 STRATEGY_NAMES = {
@@ -59,6 +60,7 @@ class LiveConfig:
     market_data_counts: dict[str, int] | None = None
     market_timestamp_tolerance_seconds: int = 60
     tfb_max_open_positions: int = 1
+    auto_resolve_gold_symbol: bool = False
 
     def __post_init__(self) -> None:
         if not 0 < self.risk_fraction <= self.max_risk_fraction <= 0.01:
@@ -216,6 +218,35 @@ class LiveMT5Runner:
         self.connection.ensure()
         self.state_store.load()
         self._verify_demo_account()
+
+        # Automatic symbol selection is explicitly opt-in. Keep the resolved
+        # symbol pinned to this account state so a later broker catalogue change
+        # cannot silently redirect a running deployment to another instrument.
+        pinned_symbol = self.state_store.state.resolved_symbol
+        if self.config.auto_resolve_gold_symbol:
+            resolution = resolve_gold_usd_symbol(self.connection.mt5)
+            if pinned_symbol is not None and pinned_symbol != resolution.symbol:
+                raise RuntimeError(
+                    "GOLD SYMBOL SAFETY STOP: automatic resolution selected "
+                    f"{resolution.symbol}, but state pins {pinned_symbol}. "
+                    "Review the account/symbol change and use an explicit symbol override."
+                )
+            self.config = replace(self.config, symbol=resolution.symbol)
+            self.state_store.state.resolved_symbol = resolution.symbol
+            self.state_store.save()
+            self.audit.write(
+                "gold_symbol_resolved",
+                symbol=resolution.symbol,
+                score=resolution.score,
+                reasons=resolution.reasons,
+                metadata_confirmed=resolution.metadata_confirmed,
+            )
+        elif pinned_symbol is not None and pinned_symbol != self.config.symbol:
+            raise RuntimeError(
+                "GOLD SYMBOL SAFETY STOP: configured symbol "
+                f"{self.config.symbol} differs from state-pinned symbol {pinned_symbol}."
+            )
+
         # Establish a broker tick baseline. The first tick is intentionally not
         # trusted as current time until MT5 reports a strictly newer tick.
         self._prime_broker_clock()

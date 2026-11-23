@@ -78,6 +78,31 @@ def test_auto_resolution_is_opt_in_and_pins_resolved_symbol(tmp_path, monkeypatc
     assert startup[-1]["symbol"] == "GOLD#"
 
 
+@pytest.mark.parametrize("accessor_name", ["positions_get", "orders_get"])
+def test_auto_resolution_stops_before_switching_away_from_current_symbol_with_live_exposure(
+    tmp_path, monkeypatch, accessor_name
+):
+    monkeypatch.setattr(
+        runner_module,
+        "resolve_gold_usd_symbol",
+        lambda _mt5: GoldSymbolResolution(
+            symbol="GOLD#",
+            score=1000,
+            reasons=("metadata",),
+            metadata_confirmed=True,
+        ),
+    )
+    runner = _runner(tmp_path, auto=True)
+    setattr(
+        runner.connection.mt5,
+        accessor_name,
+        lambda: [SimpleNamespace(symbol="XAUUSD")],
+    )
+
+    with pytest.raises(RuntimeError, match="existing positions/orders use other symbols"):
+        runner.start()
+
+
 def test_auto_resolution_stops_if_broker_candidate_differs_from_pinned_symbol(
     tmp_path, monkeypatch
 ):

@@ -33,6 +33,7 @@ class LiveState:
     last_processed_tfb_h4: str | None = None
     account_login: int | None = None
     account_server: str | None = None
+    resolved_symbol: str | None = None
     executed_setups: dict[str, dict[str, Any]] = field(default_factory=dict)
     positions: dict[str, ManagedPositionState] = field(default_factory=dict)
 
@@ -58,6 +59,7 @@ class StateStore:
             last_processed_tfb_h4=raw.get("last_processed_tfb_h4"),
             account_login=(int(raw["account_login"]) if raw.get("account_login") is not None else None),
             account_server=(str(raw["account_server"]) if raw.get("account_server") is not None else None),
+            resolved_symbol=(str(raw["resolved_symbol"]) if raw.get("resolved_symbol") is not None else None),
             executed_setups=dict(raw.get("executed_setups", {})),
             positions={
                 str(key): ManagedPositionState(**value)

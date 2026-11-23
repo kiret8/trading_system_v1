@@ -22,7 +22,11 @@ from trading_system.strategy_v33.trend_following_breakout import (
     trail_stop,
 )
 
-from .account_profiles import AccountProfileError, validate_account_profile
+from .account_profiles import (
+    AccountProfileError,
+    validate_account_profile,
+    validate_order_permissions,
+)
 from .audit import AuditLog
 from .broker_clock import BrokerClock, BrokerClockSnapshot
 from .connection import MT5Connection
@@ -145,6 +149,19 @@ class LiveMT5Runner:
                 else "ACCOUNT PROFILE SAFETY STOP"
             )
             raise RuntimeError(f"{prefix}: {exc}") from exc
+
+        # The --live switch is the explicit order-submission opt-in. Before
+        # accepting it, verify both account-level EA permissions and terminal
+        # AutoTrading/Python API permissions. Dry-run profile validation stays
+        # read-only and does not require these switches to be enabled.
+        if not self.config.dry_run:
+            try:
+                terminal = mt5.terminal_info()
+                validate_order_permissions(account, terminal)
+            except AccountProfileError as exc:
+                raise RuntimeError(
+                    f"ORDER SUBMISSION SAFETY STOP: {exc}"
+                ) from exc
 
         login_raw = getattr(account, "login", None)
         login = int(login_raw) if login_raw is not None else None

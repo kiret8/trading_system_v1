@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dateutil import tz
 from dateutil.relativedelta import SU, relativedelta
@@ -32,6 +33,54 @@ DEFAULT_LIVE_COUNTS = {
 }
 
 ICMARKETS_TIMEZONE_NAME = "ICMarkets"
+
+
+def validate_server_timezone(server_timezone: str) -> str:
+    """Validate the explicit broker server-time profile.
+
+    ICMarkets is a narrowly scoped legacy/vendor profile. Other profiles must
+    be valid IANA timezone identifiers (for example, Europe/Athens).
+    """
+    if not isinstance(server_timezone, str) or not server_timezone.strip():
+        raise ValueError("server_timezone must be a non-empty IANA name or 'ICMarkets'.")
+    normalized = server_timezone.strip()
+    if normalized.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
+        return ICMARKETS_TIMEZONE_NAME
+    try:
+        ZoneInfo(normalized)
+    except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+        raise ValueError(
+            f"Unknown broker server timezone {normalized!r}; use an IANA timezone "
+            "such as 'Europe/Athens' or the explicit 'ICMarkets' profile."
+        ) from exc
+    return normalized
+
+
+def _localize_iana_wall_times(
+    naive: pd.DatetimeIndex,
+    server_timezone: str,
+    *,
+    ambiguous: str | bool,
+) -> pd.DatetimeIndex:
+    """Localize broker wall-clock values without shifting nonexistent times."""
+    profile = validate_server_timezone(server_timezone)
+    if profile.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
+        raise ValueError("ICMarkets timestamps must use the dedicated broker converter.")
+    try:
+        return naive.tz_localize(
+            profile,
+            ambiguous=ambiguous,
+            nonexistent="raise",
+        ).tz_convert("UTC")
+    except Exception as exc:
+        raise ValueError(
+            f"Cannot safely normalize broker wall-clock timestamps for "
+            f"{profile!r}: {exc}. Ambiguous fall-back data must include enough "
+            "ordered bars to infer the DST fold; nonexistent spring-forward "
+            "times cannot be normalized."
+        ) from exc
+
+
 # IC Markets server time uses GMT+2 in standard time and GMT+3 during its
 # broker DST season. Its DST dates follow the second Sunday in March through
 # the first Sunday in November, not the Europe/Athens DST transition dates.
@@ -121,6 +170,9 @@ class MarketDataConfig:
     # server-time convention.
     server_timezone: str = ICMARKETS_TIMEZONE_NAME
 
+    def __post_init__(self) -> None:
+        validate_server_timezone(self.server_timezone)
+
     def resolved_counts(self) -> dict[str, int]:
         return {
             **DEFAULT_COUNTS,
@@ -163,12 +215,11 @@ class MT5MarketData:
         naive = pd.DatetimeIndex(pd.to_datetime(values, unit="s"))
         if self.config.server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
             return _icmarkets_server_times_to_utc(naive)
-        localized = naive.tz_localize(
+        return _localize_iana_wall_times(
+            naive,
             self.config.server_timezone,
             ambiguous="infer",
-            nonexistent="shift_forward",
         )
-        return localized.tz_convert("UTC")
 
     def fetch(self, timeframe: str, count: int | None = None) -> pd.DataFrame:
         self.ensure_symbol()
@@ -272,7 +323,37 @@ class MT5MarketData:
         naive = pd.DatetimeIndex([pd.Timestamp(pd.to_datetime(value, unit="s"))])
         if server_timezone.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
             return _icmarkets_server_times_to_utc(naive)[0]
-        return naive.tz_localize(server_timezone).tz_convert("UTC")[0]
+        localized = _localize_iana_wall_times(
+            naive,
+            server_timezone,
+            ambiguous="raise",
+        )
+        return localized[0]
+
+    @staticmethod
+    def ambiguous_utc_candidates(
+        value: Any,
+        server_timezone: str,
+    ) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+        """Return the two possible UTC instants for an ambiguous IANA wall time."""
+        profile = validate_server_timezone(server_timezone)
+        if profile.casefold() == ICMARKETS_TIMEZONE_NAME.casefold():
+            return None
+        naive = pd.DatetimeIndex([pd.Timestamp(value)])
+        try:
+            first = _localize_iana_wall_times(
+                naive, profile, ambiguous=True
+            )[0]
+            second = _localize_iana_wall_times(
+                naive, profile, ambiguous=False
+            )[0]
+        except ValueError:
+            # Nonexistent spring-forward values are rejected by the real
+            # conversion path; they are not treated as ambiguous fall-back time.
+            return None
+        if first == second:
+            return None
+        return first, second
 
     @staticmethod
     def latest_timestamp(frame: pd.DataFrame):

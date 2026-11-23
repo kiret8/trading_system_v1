@@ -8,6 +8,7 @@ from trading_system.live_mt5.account_profiles import (
     AccountProfileError,
     account_trade_mode_name,
     validate_account_profile,
+    validate_order_permissions,
 )
 
 
@@ -68,3 +69,62 @@ def test_invalid_account_profiles_fail_closed(profile, mode, dry_run, message):
 
 def test_mode_name_reports_unknown_mt5_mode():
     assert account_trade_mode_name(FakeMT5(), 99) == "UNKNOWN(99)"
+
+
+
+@pytest.mark.parametrize(
+    ("account", "terminal", "message"),
+    [
+        (
+            SimpleNamespace(trade_allowed=False, trade_expert=True),
+            SimpleNamespace(connected=True, trade_allowed=True, tradeapi_disabled=False),
+            "account trade_allowed",
+        ),
+        (
+            SimpleNamespace(trade_allowed=True, trade_expert=False),
+            SimpleNamespace(connected=True, trade_allowed=True, tradeapi_disabled=False),
+            "trade_expert",
+        ),
+        (
+            SimpleNamespace(trade_allowed=True, trade_expert=True),
+            SimpleNamespace(connected=False, trade_allowed=True, tradeapi_disabled=False),
+            "not confirmed connected",
+        ),
+        (
+            SimpleNamespace(trade_allowed=True, trade_expert=True),
+            SimpleNamespace(connected=True, trade_allowed=False, tradeapi_disabled=False),
+            "terminal trade_allowed",
+        ),
+        (
+            SimpleNamespace(trade_allowed=True, trade_expert=True),
+            SimpleNamespace(connected=True, trade_allowed=True, tradeapi_disabled=True),
+            "tradeapi_disabled",
+        ),
+        (
+            SimpleNamespace(trade_allowed=True),
+            SimpleNamespace(connected=True, trade_allowed=True, tradeapi_disabled=False),
+            "trade_expert",
+        ),
+        (
+            SimpleNamespace(trade_allowed=True, trade_expert=True),
+            None,
+            "terminal information is unavailable",
+        ),
+    ],
+)
+def test_order_permissions_fail_closed_when_account_or_terminal_disables_trading(
+    account, terminal, message
+):
+    with pytest.raises(AccountProfileError, match=message):
+        validate_order_permissions(account, terminal)
+
+
+def test_order_permissions_accept_enabled_account_and_terminal():
+    validate_order_permissions(
+        SimpleNamespace(trade_allowed=True, trade_expert=True),
+        SimpleNamespace(
+            connected=True,
+            trade_allowed=True,
+            tradeapi_disabled=False,
+        ),
+    )

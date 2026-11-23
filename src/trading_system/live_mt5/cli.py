@@ -15,6 +15,12 @@ def main() -> None:
     )
     parser.add_argument("--symbol", default="XAUUSD")
     parser.add_argument(
+        "--account-profile",
+        choices=("demo", "live", "funded"),
+        default="demo",
+        help="Operator-selected account profile; defaults to demo for compatibility.",
+    )
+    parser.add_argument(
         "--auto-gold-symbol",
         action="store_true",
         help="Resolve one unambiguous, metadata-confirmed tradable XAU/USD symbol.",
@@ -68,6 +74,7 @@ def main() -> None:
     )
     config = LiveConfig(
         symbol=args.symbol,
+        account_profile=args.account_profile,
         auto_resolve_gold_symbol=args.auto_gold_symbol,
         risk_fraction=args.risk_fraction,
         max_total_open_risk=args.max_total_open_risk,

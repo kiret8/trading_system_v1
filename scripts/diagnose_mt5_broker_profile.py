@@ -109,7 +109,7 @@ def _show_timestamp_comparison(
                 f"{wall_clock_age:.1f} seconds"
             )
         except Exception as exc:
-            print(f"Current ICMarkets converter raised: {type(exc).__name__}: {exc}")
+            print(f"Broker wall-clock conversion raised: {type(exc).__name__}: {exc}")
 
     timeframe = getattr(mt5, "TIMEFRAME_M5", None)
     if timeframe is None:

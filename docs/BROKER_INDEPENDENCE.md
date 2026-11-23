@@ -27,7 +27,7 @@ This work is isolated on `feature/broker-independence`. It must not be merged in
 ## Existing behavior confirmed in the deployment code
 
 - The live risk manager already reads current account equity for each sizing decision. Risk amount is `equity * risk_fraction`; volume is then calculated through the connected terminal's `order_calc_profit` and symbol volume rules.
-- Startup currently calls `_verify_demo_account()`, which rejects terminal account modes other than Demo.
+- The deployment baseline currently verifies Demo mode only. This feature branch adds a manually selected Demo/Live/Funded profile check while keeping MT5's observed Demo/Contest/Real mode separate.
 - The state file pins the account login and server. Keep this protection; extend it with the selected account profile and broker configuration rather than removing identity checks.
 - The configured trade symbol defaults to `XAUUSD`. `ensure_symbol()` selects that exact name if it is not visible; it does not search broker symbols.
 - The default timestamp profile is `ICMarkets`. The bar and tick conversion paths use an IC Markets-specific server-wall-clock conversion, with DST handling.

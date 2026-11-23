@@ -30,11 +30,11 @@ def _candidate(item: Any) -> tuple[str, int, tuple[str, ...], bool] | None:
     base = str(_attr(item, "currency_base", "") or "").strip().upper()
     profit = str(_attr(item, "currency_profit", "") or "").strip().upper()
 
-    # Metadata that contradicts XAU/USD is authoritative: do not let a
-    # marketing name such as "XAUUSD-24_7" override USD/USD metadata.
-    if base and base != "XAU":
-        return None
-    if profit and profit != "USD":
+    # Automatic selection requires explicit XAU/USD currency metadata.
+    # Names and descriptions are supporting evidence, never a substitute for
+    # contract metadata. This deliberately falls back to --symbol when a
+    # broker does not populate the currency fields.
+    if base != "XAU" or profit != "USD":
         return None
 
     description = " ".join(
@@ -52,17 +52,11 @@ def _candidate(item: Any) -> tuple[str, int, tuple[str, ...], bool] | None:
     )
     xauusd_path = "xauusd" in path.replace("/", "").replace("\\", "")
 
-    metadata_confirmed = base == "XAU" and profit == "USD"
-    if not metadata_confirmed and not (
-        canonical_name or gold_usd_description or xauusd_path
-    ):
-        return None
-
-    reasons: list[str] = []
-    score = 1000 if metadata_confirmed else 0
-
-    if metadata_confirmed:
-        reasons.append("currency_base=XAU and currency_profit=USD")
+    metadata_confirmed = True
+    reasons: list[str] = [
+        "currency_base=XAU and currency_profit=USD"
+    ]
+    score = 1000
     if canonical_name:
         score += 150
         reasons.append("symbol name matches XAUUSD with optional broker suffix")
@@ -72,13 +66,6 @@ def _candidate(item: Any) -> tuple[str, int, tuple[str, ...], bool] | None:
     if xauusd_path:
         score += 30
         reasons.append("symbol path contains XAUUSD")
-    if base == "XAU" and not metadata_confirmed:
-        score += 80
-        reasons.append("currency_base=XAU")
-    if profit == "USD" and not metadata_confirmed:
-        score += 40
-        reasons.append("currency_profit=USD")
-
     return name, score, tuple(reasons), metadata_confirmed
 
 

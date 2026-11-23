@@ -49,7 +49,7 @@ Support both:
 - an explicit symbol override, e.g. `--symbol XAUUSD.a`;
 - an opt-in automatic Gold/USD resolver.
 
-Automatic resolution should inspect `symbols_get()` metadata and rank candidates using `currency_base`, `currency_profit`, `description`, `path`, and name. It must not blindly strip suffixes or simply choose the first string containing GOLD/XAU.
+Automatic resolution should inspect `symbols_get()` metadata and rank candidates using `currency_base`, `currency_profit`, `description`, `path`, and name. It must not blindly strip suffixes or simply choose the first string containing GOLD/XAU. Automatic selection requires explicit `currency_base=XAU` and `currency_profit=USD`; missing or contradictory currency metadata requires an operator-supplied `--symbol`.
 
 Selection rules:
 - prefer a unique exact/metadata-confirmed XAU/USD instrument;

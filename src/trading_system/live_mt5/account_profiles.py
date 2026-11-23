@@ -31,6 +31,39 @@ def account_trade_mode_name(mt5: Any, value: Any) -> str:
     return modes.get(normalized, f"UNKNOWN({normalized})")
 
 
+def validate_order_permissions(account: Any, terminal: Any) -> None:
+    """Fail closed unless both the account and terminal permit EA order submission."""
+    if account is None:
+        raise AccountProfileError(
+            "MT5 account information is unavailable; cannot verify order permissions."
+        )
+    if terminal is None:
+        raise AccountProfileError(
+            "MT5 terminal information is unavailable; cannot verify order permissions."
+        )
+
+    if getattr(account, "trade_allowed", None) is not True:
+        raise AccountProfileError(
+            "MT5 account trade_allowed is not True; order submission is disabled."
+        )
+    if getattr(account, "trade_expert", None) is not True:
+        raise AccountProfileError(
+            "MT5 account trade_expert is not True; Expert Advisor trading is disabled."
+        )
+    if getattr(terminal, "connected", None) is not True:
+        raise AccountProfileError(
+            "MT5 terminal is not confirmed connected; order submission is disabled."
+        )
+    if getattr(terminal, "trade_allowed", None) is not True:
+        raise AccountProfileError(
+            "MT5 terminal trade_allowed is not True; AutoTrading is disabled."
+        )
+    if getattr(terminal, "tradeapi_disabled", None) is not False:
+        raise AccountProfileError(
+            "MT5 terminal tradeapi_disabled is not False; Python trading API is disabled."
+        )
+
+
 def validate_account_profile(
     profile: str,
     observed_mode: Any,

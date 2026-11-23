@@ -130,7 +130,7 @@ class LiveMT5Runner:
         if account is None:
             raise RuntimeError(f"Cannot verify MT5 account: {mt5.last_error()}")
 
-        selected_profile = str(self.config.account_profile).casefold()
+        selected_profile = str(self.config.account_profile).strip().casefold()
         try:
             assessment = validate_account_profile(
                 selected_profile,

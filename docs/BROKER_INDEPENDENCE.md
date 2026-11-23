@@ -1,0 +1,101 @@
+# Broker Independence — implementation plan
+
+## Goal
+
+Make the existing two-strategy MT5 deployment usable across supported MT5 brokers and account profiles without changing the Trend Following Breakout or David Paul Reverse strategy rules.
+
+This work is isolated on `feature/broker-independence`. It must not be merged into the deployment branch until the complete test suite and a controlled multi-broker validation pass.
+
+## Existing behavior confirmed in the deployment code
+
+- The live risk manager already reads current account equity for each sizing decision. Risk amount is `equity * risk_fraction`; volume is then calculated through the connected terminal's `order_calc_profit` and symbol volume rules.
+- Startup currently calls `_verify_demo_account()`, which rejects terminal account modes other than Demo.
+- The state file pins the account login and server. Keep this protection; extend it with the selected account profile and broker configuration rather than removing identity checks.
+- The configured trade symbol defaults to `XAUUSD`. `ensure_symbol()` selects that exact name if it is not visible; it does not search broker symbols.
+- The default timestamp profile is `ICMarkets`. The bar and tick conversion paths use an IC Markets-specific server-wall-clock conversion, with DST handling.
+- The execution layer reads symbol digits, filling mode, and broker-calculated P/L, but it still receives one configured symbol name.
+
+## Target account model
+
+Keep two concepts separate:
+
+1. **Observed MT5 account mode** — what the terminal reports (Demo, Contest, or Real).
+2. **Operator-selected account profile** — Demo, Live, or Funded.
+
+Funded is an operator/business profile, not a dependable MT5 `trade_mode` value. A funded account may be surfaced through different terminal modes depending on the firm's infrastructure. The profile must therefore be selected during account registration and stored with the pinned login/server identity.
+
+The account profile may choose additional guardrails, but must never disable core safety checks:
+- account identity must match the saved login/server;
+- account and terminal must allow trading when order submission is enabled;
+- symbol must be tradable and its contract/volume rules must be valid;
+- risk is calculated from current equity;
+- existing stop-loss and aggregate open-risk checks remain active;
+- Live/Funded order submission remains an explicit operator action (the existing `--live` switch is not silently enabled).
+
+The selected Funded profile should later carry firm/program-specific limits (daily loss, overall drawdown, weekend/news restrictions, and any other verified rules). These values must be configured from the actual program rules, not guessed from the firm name.
+
+## Target instrument model
+
+Support both:
+- an explicit symbol override, e.g. `--symbol XAUUSD.a`;
+- an opt-in automatic Gold/USD resolver.
+
+Automatic resolution should inspect `symbols_get()` metadata and rank candidates using `currency_base`, `currency_profit`, `description`, `path`, and name. It must not blindly strip suffixes or simply choose the first string containing GOLD/XAU.
+
+Selection rules:
+- prefer a unique exact/metadata-confirmed XAU/USD instrument;
+- if no candidate or multiple equally plausible candidates remain, stop and require an explicit symbol;
+- after selection, validate trade mode, digits/point, tick size, contract size, volume min/max/step, and supported filling mode;
+- select the resolved instrument in Market Watch and persist the resolved symbol in the account configuration/audit.
+
+The sizing layer should continue using the broker's `order_calc_profit` and live symbol volume rules, rather than hardcoded contract assumptions.
+
+## Timestamp and broker clock — mandatory validation before changing conversion
+
+Do **not** generalize the IC Markets conversion by guessing another broker's UTC offset.
+
+The official MetaTrader Python documentation says tick and bar timestamps received from the Python integration are UTC. However, the current deployed implementation intentionally applies an IC Markets server-wall-clock conversion based on prior observations and has DST-specific tests. These two facts must be reconciled with a read-only diagnostic against the actual running IC Markets terminal before changing production timestamp behavior.
+
+The diagnostic script `scripts/diagnose_mt5_broker_profile.py`:
+- reads account/terminal metadata and symbol specifications;
+- reads a tick and recent M5 bars;
+- displays raw epoch values interpreted as UTC alongside the currently deployed IC Markets conversion;
+- reports freshness deltas against current UTC;
+- sends no orders and changes no trading configuration.
+
+After the diagnostic, choose an explicit timestamp policy based on observed evidence:
+- documented UTC timestamps (no broker offset conversion), or
+- a narrowly scoped legacy/vendor compatibility converter, with a pinned DST rule and tests.
+
+If timestamp interpretation is uncertain or the feed is stale, the runner must fail closed for new entries. Position management and attached broker-side stops must not be disturbed by this research change.
+
+## Broker capability profile
+
+Read broker facts from MT5 whenever possible:
+- company/server and account metadata;
+- symbol contract size, tick size/value, digits, volume limits/step;
+- trade mode, order/filling capabilities;
+- current quotes and broker-calculated profit.
+
+Keep only genuinely non-discoverable behavior in a broker profile. Do not treat the Market Watch display clock as proof of the timestamp semantics returned by the Python API.
+
+This phase supports MT5 brokers. Other platforms (cTrader, DXtrade, etc.) require separate execution adapters and are out of scope.
+
+## Rollout sequence
+
+1. Run the read-only broker/time diagnostic on the existing IC Markets demo terminal.
+2. Implement and test automatic Gold/USD symbol resolution.
+3. Refactor account verification to use the manually selected profile while preserving pinned account identity and live-order safeguards.
+4. Define explicit timestamp policy only after diagnostic evidence is reviewed.
+5. Run unit tests, then controlled demo tests on a second MT5 broker/account.
+6. Promote changes by reviewed PR. Never update the currently running demo process in place.
+
+## Acceptance criteria
+
+- No changes to strategy signals, SL/TP rules, or trailing calculations.
+- Equity-based risk and order-calc-profit sizing remain intact.
+- Wrong account login/server is still rejected.
+- Demo, Live, and Funded profiles are represented independently of MT5's Demo/Contest/Real enum.
+- Ambiguous symbol detection never silently selects an instrument.
+- Timestamp handling is covered by UTC, DST, stale-tick, and broker compatibility tests.
+- The current IC Markets demo deployment stays unchanged until explicit promotion and controlled restart.

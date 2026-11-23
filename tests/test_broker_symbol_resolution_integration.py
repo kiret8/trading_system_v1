@@ -20,7 +20,11 @@ class EmptyMarketData:
 
 def _runner(tmp_path: Path, *, auto: bool, symbol: str = "XAUUSD") -> LiveMT5Runner:
     connection = SimpleNamespace(
-        mt5=SimpleNamespace(),
+        mt5=SimpleNamespace(
+            positions_get=lambda: [],
+            orders_get=lambda: [],
+            last_error=lambda: (0, "ok"),
+        ),
         ensure=lambda: None,
     )
     runner = LiveMT5Runner(

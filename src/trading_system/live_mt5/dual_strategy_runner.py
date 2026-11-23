@@ -22,6 +22,7 @@ from trading_system.strategy_v33.trend_following_breakout import (
     trail_stop,
 )
 
+from .account_profiles import validate_account_profile
 from .audit import AuditLog
 from .broker_clock import BrokerClock, BrokerClockSnapshot
 from .connection import MT5Connection
@@ -42,6 +43,7 @@ STRATEGY_NAMES = {
 @dataclass(frozen=True)
 class LiveConfig:
     symbol: str = "XAUUSD"
+    account_profile: str = "demo"
     risk_fraction: float = 0.005
     max_risk_fraction: float = 0.01
     max_total_open_risk: float = 0.04
@@ -63,6 +65,8 @@ class LiveConfig:
     auto_resolve_gold_symbol: bool = False
 
     def __post_init__(self) -> None:
+        if str(self.account_profile).casefold() not in {"demo", "live", "funded"}:
+            raise ValueError("account_profile must be one of: demo, live, funded")
         if not 0 < self.risk_fraction <= self.max_risk_fraction <= 0.01:
             raise ValueError("risk_fraction must be positive and no greater than the 1% hard cap")
         if self.max_total_open_risk < self.risk_fraction or self.max_total_open_risk > 1.0:
@@ -93,7 +97,7 @@ class LiveMT5Runner:
         self._last_news_refresh: pd.Timestamp | None = None
         self._broker_clock: BrokerClock | None = None
         self._last_broker_clock_status: tuple[bool, bool, str | None] | None = None
-        self._last_demo_account_audit_identity: tuple[int, str] | None = None
+        self._last_account_audit_identity: tuple[int, str, str] | None = None
         self._started = False
         self._seen_external_tickets: set[int] = set()
 
@@ -120,65 +124,85 @@ class LiveMT5Runner:
             dry_run=self.config.dry_run,
         )
 
-    def _verify_demo_account(self) -> None:
+    def _verify_account_profile(self) -> None:
         mt5 = self.connection.mt5
         account = mt5.account_info()
         if account is None:
             raise RuntimeError(f"Cannot verify MT5 account: {mt5.last_error()}")
 
-        actual_mode = getattr(account, "trade_mode", None)
-        demo_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)
-        if actual_mode is None or int(actual_mode) != int(demo_mode):
-            raise RuntimeError(
-                "DEMO SAFETY STOP: the connected MT5 account is not verified as a demo account. "
-                "No strategy evaluation or order submission is allowed."
+        selected_profile = str(self.config.account_profile).casefold()
+        try:
+            assessment = validate_account_profile(
+                selected_profile,
+                getattr(account, "trade_mode", None),
+                mt5,
+                dry_run=self.config.dry_run,
             )
+        except Exception as exc:
+            raise RuntimeError(f"ACCOUNT PROFILE SAFETY STOP: {exc}") from exc
 
         login_raw = getattr(account, "login", None)
         login = int(login_raw) if login_raw is not None else None
         server_raw = getattr(account, "server", None)
         server = str(server_raw) if server_raw else None
-
         stored = self.state_store.state
 
         if login is None or not server:
-            raise RuntimeError(
-                "DEMO SAFETY STOP: MT5 account identity is unavailable."
-            )
+            raise RuntimeError("ACCOUNT PROFILE SAFETY STOP: MT5 account identity is unavailable.")
 
         if stored.account_login is not None and login != stored.account_login:
             raise RuntimeError(
-                "DEMO ACCOUNT SAFETY STOP: the MT5 login differs from the saved deployment account."
+                "ACCOUNT IDENTITY SAFETY STOP: the MT5 login differs from the saved account."
             )
-
         if stored.account_server is not None and server != stored.account_server:
             raise RuntimeError(
-                "DEMO ACCOUNT SAFETY STOP: the MT5 server differs from the saved deployment account."
+                "ACCOUNT IDENTITY SAFETY STOP: the MT5 server differs from the saved account."
+            )
+        if (
+            stored.account_profile is not None
+            and selected_profile != stored.account_profile
+        ):
+            raise RuntimeError(
+                "ACCOUNT PROFILE SAFETY STOP: selected profile "
+                f"{selected_profile!r} differs from the state-pinned profile "
+                f"{stored.account_profile!r}."
             )
 
         identity_changed = False
-
         if stored.account_login is None:
             stored.account_login = login
             identity_changed = True
-
         if stored.account_server is None:
             stored.account_server = server
             identity_changed = True
-
+        if stored.account_profile is None:
+            stored.account_profile = selected_profile
+            identity_changed = True
         if identity_changed:
             self.state_store.save()
 
-        verified_identity = (login, server)
-        if self._last_demo_account_audit_identity != verified_identity:
+        verified_identity = (login, server, selected_profile)
+        if self._last_account_audit_identity != verified_identity:
+            event_name = (
+                "demo_account_verified"
+                if selected_profile == "demo"
+                else "account_profile_verified"
+            )
             self.audit.write(
-                "demo_account_verified",
-                account_mode=int(actual_mode),
+                event_name,
+                account_profile=selected_profile,
+                observed_mt5_mode=assessment.observed_mode_name,
+                account_mode=assessment.observed_mode,
                 login=login,
                 server=server,
                 current_equity=float(getattr(account, "equity", 0.0) or 0.0),
+                dry_run=self.config.dry_run,
             )
-            self._last_demo_account_audit_identity = verified_identity
+            self._last_account_audit_identity = verified_identity
+
+    def _verify_demo_account(self) -> None:
+        """Backward-compatible private hook; verification follows configured profile."""
+        self._verify_account_profile()
 
     def _ensure_broker_clock(self) -> BrokerClock:
         if self._broker_clock is None:

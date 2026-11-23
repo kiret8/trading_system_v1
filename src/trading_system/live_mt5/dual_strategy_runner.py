@@ -139,7 +139,12 @@ class LiveMT5Runner:
                 dry_run=self.config.dry_run,
             )
         except Exception as exc:
-            raise RuntimeError(f"ACCOUNT PROFILE SAFETY STOP: {exc}") from exc
+            prefix = (
+                "DEMO SAFETY STOP"
+                if selected_profile == "demo"
+                else "ACCOUNT PROFILE SAFETY STOP"
+            )
+            raise RuntimeError(f"{prefix}: {exc}") from exc
 
         login_raw = getattr(account, "login", None)
         login = int(login_raw) if login_raw is not None else None

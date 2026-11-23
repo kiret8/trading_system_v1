@@ -6,6 +6,15 @@ Make the existing two-strategy MT5 deployment usable across supported MT5 broker
 
 This work is isolated on `feature/broker-independence`. It must not be merged into the deployment branch until the complete test suite and a controlled multi-broker validation pass.
 
+## Implementation progress — 2026-11-23
+
+- The read-only diagnostic was run against the existing IC Markets demo terminal (account login suffix `6991`, server `ICMarketsSC-Demo`). It confirmed the observed MT5 account mode is Demo and that the active instrument is `XAUUSD`, with `currency_base=XAU`, `currency_profit=USD`, full trade mode, 2 digits, 0.01 tick size/value USD 1.00, contract size 100, and volume step 0.01.
+- In one live snapshot, the raw tick epoch interpreted as UTC was approximately two hours ahead of current UTC, while the existing IC Markets converter produced a timestamp within about one second of current UTC. This is useful evidence for the existing IC Markets-specific conversion, but it is only one snapshot; it does not settle the UTC-vs-server-wall-clock question for other brokers or all DST boundaries.
+- An opt-in Gold/USD symbol resolver is being implemented on this branch. It rejects contradictory base/profit currency metadata, requires a unique highest-confidence candidate, validates tradability and contract/filling metadata, selects hidden symbols in Market Watch, and pins the chosen symbol in state/audit. It refuses an automatic switch when the persisted symbol differs or existing positions/orders use another symbol.
+- The CLI option is `--auto-gold-symbol`. Without this option, the existing explicit `--symbol XAUUSD` behavior remains unchanged.
+- Resolver and runner integration tests have been added; they still need to be executed in the laptop worktree before this phase can be considered validated.
+- No Broker Independence code has been merged into the active deployment branch. The desktop demo bot continues to run from `demo-mt5-two-strategy-deployment`.
+
 ## Existing behavior confirmed in the deployment code
 
 - The live risk manager already reads current account equity for each sizing decision. Risk amount is `equity * risk_fraction`; volume is then calculated through the connected terminal's `order_calc_profit` and symbol volume rules.

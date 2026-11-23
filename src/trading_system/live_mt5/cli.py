@@ -14,6 +14,11 @@ def main() -> None:
         )
     )
     parser.add_argument("--symbol", default="XAUUSD")
+    parser.add_argument(
+        "--auto-gold-symbol",
+        action="store_true",
+        help="Resolve one unambiguous, metadata-confirmed tradable XAU/USD symbol.",
+    )
     parser.add_argument("--mt5-path", default=None)
     parser.add_argument("--login", type=int, default=None)
     parser.add_argument("--password", default=None)
@@ -63,6 +68,7 @@ def main() -> None:
     )
     config = LiveConfig(
         symbol=args.symbol,
+        auto_resolve_gold_symbol=args.auto_gold_symbol,
         risk_fraction=args.risk_fraction,
         max_total_open_risk=args.max_total_open_risk,
         magic=args.magic,

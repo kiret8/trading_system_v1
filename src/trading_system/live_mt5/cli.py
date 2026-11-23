@@ -10,7 +10,7 @@ from .runner import LiveConfig, LiveMT5Runner
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Demo-only MT5 bridge for TrendFollowingBreakout and David Paul Reverse."
+            "MT5 bridge for TrendFollowingBreakout and David Paul Reverse."
         )
     )
     parser.add_argument("--symbol", default="XAUUSD")

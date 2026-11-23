@@ -20,9 +20,9 @@ This work is isolated on `feature/broker-independence`. It must not be merged in
 - Added `--account-profile demo|live|funded`, defaulting to `demo` for backward compatibility.
 - The selected profile is stored separately from MT5's observed `ACCOUNT_TRADE_MODE`. Demo requires MT5 Demo; Live requires MT5 Real; Funded may be represented by MT5 Demo or Real. Contest is not accepted.
 - Account login, server, and selected profile are pinned in the state file. A change requires an explicit, reviewed state/configuration migration rather than silently switching profiles.
-- The existing `--live` flag remains the separate, explicit order-submission switch. Live profile can be validated in dry-run or enabled with the explicit switch after broker validation.
+- The existing `--live` flag remains the separate, explicit order-submission switch. When enabled, the runner now requires MT5 account `trade_allowed=True`, `trade_expert=True`, terminal `connected=True`, terminal `trade_allowed=True`, and `tradeapi_disabled=False`. Live profile can be validated in dry-run or enabled with the explicit switch after broker validation.
 - Funded profile is currently dry-run only. It refuses `--live` until firm/program-specific daily-loss and overall-drawdown controls are implemented, configured from verified programme rules, and tested.
-- New account-profile unit and runner tests have been added; these tests still require execution in the laptop worktree.
+- New account-profile, runner-pinning, and MT5 trade-permission tests have been added; these tests still require execution in the laptop worktree.
 
 ## Existing behavior confirmed in the deployment code
 

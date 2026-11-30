@@ -111,7 +111,7 @@ class MT5Executor:
         direction: str,
         volume: float,
         stop_price: float,
-        target_price: float,
+        target_price: float | None,
         executable_entry_price: float | None = None,
     ) -> ExecutionResult:
         info = self.mt5.symbol_info(self.symbol)
@@ -147,7 +147,7 @@ class MT5Executor:
 
         digits = int(getattr(info, "digits", 2))
         sl = round(float(stop_price), digits)
-        tp = round(float(target_price), digits)
+        tp = 0.0 if target_price is None else round(float(target_price), digits)
         comment = f"TS33|{str(strategy)[:8]}|{str(setup_id)[-18:]}"
 
         request = {

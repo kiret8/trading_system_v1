@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from trading_system.fundamental.replay import setup_reading_allowed
-from trading_system.live_mt5.features import build_live_feature_layers
 from trading_system.live_mt5.execution import MT5Executor
-from trading_system.live_mt5.market_data import MT5MarketData, MarketDataConfig
+from trading_system.live_mt5.features import build_live_feature_layers
+from trading_system.live_mt5.market_data import MarketDataConfig, MT5MarketData
 from trading_system.live_mt5.news import LiveNewsFeed
 from trading_system.live_mt5.risk import LiveRiskManager
+from trading_system.live_mt5.runner import (
+    STRATEGY_NAMES,
+    TFB_D1_HISTORY_BARS,
+    LiveConfig,
+    LiveMT5Runner,
+)
 from trading_system.live_mt5.state import ManagedPositionState, StateStore
 
 
@@ -38,14 +46,14 @@ def _bars(n: int = 140) -> pd.DataFrame:
 
 
 def test_live_news_feed_refresh_uses_existing_forexfactory_provider(tmp_path, monkeypatch) -> None:
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from trading_system.fundamental.schema import NewsEvent
 
     event = NewsEvent(
         event_id="ff-test",
-        published_at=datetime(2026, 10, 1, 12, 30, tzinfo=timezone.utc),
-        event_at=datetime(2026, 10, 1, 12, 30, tzinfo=timezone.utc),
+        published_at=datetime(2026, 10, 1, 12, 30, tzinfo=UTC),
+        event_at=datetime(2026, 10, 1, 12, 30, tzinfo=UTC),
         source="ForexFactory",
         title="US Unemployment Claims",
         event_type="economic_calendar",
@@ -111,16 +119,20 @@ def test_server_epoch_series_conversion_uses_configured_server_timezone() -> Non
 
 
 def test_live_strategy_diagnostics_contract_names_only_production_strategies() -> None:
-    production = {
+    assert STRATEGY_NAMES == {
         "price_action",
-        "trendline_break",
         "david_paul_reverse_divergence",
+        "TrendFollowingBreakoutStrategy",
     }
-    assert production == {
-        "price_action",
-        "trendline_break",
-        "david_paul_reverse_divergence",
-    }
+
+
+def test_live_defaults_use_one_percent_risk_without_aggregate_cap() -> None:
+    config = LiveConfig()
+    assert config.risk_fraction == 0.01
+    assert config.max_risk_fraction == 0.01
+    assert config.max_total_open_risk is None
+    assert MarketDataConfig().resolved_counts()["D1"] == 120
+    assert TFB_D1_HISTORY_BARS >= 220
 
 
 def test_live_feature_builder_uses_only_event_layers_for_smc() -> None:
@@ -263,6 +275,89 @@ def test_risk_sizes_from_live_symbol_profit_model() -> None:
     assert decision.estimated_total_open_risk == 0.005
 
 
+def test_risk_allows_new_one_percent_trade_without_aggregate_cap() -> None:
+    mt5 = FakeMT5()
+    open_position = SimpleNamespace(
+        sl=1900.0,
+        type=mt5.POSITION_TYPE_BUY,
+        price_open=2000.0,
+        volume=1.0,
+    )
+    risk = LiveRiskManager(
+        mt5,
+        "XAUUSD",
+        risk_fraction=0.01,
+        max_total_open_risk=None,
+    )
+    decision = risk.decide(
+        entry_price=2000.0,
+        stop_price=1990.0,
+        target_price=None,
+        direction="bullish",
+        positions=[open_position],
+    )
+
+    assert decision.allowed is True
+    assert decision.risk_amount == 100.0
+    assert decision.estimated_total_open_risk == 1.01
+    assert decision.execution_target_price is None
+
+
+def test_tfb_live_plan_uses_causal_d1_regime_and_h4_breakout() -> None:
+    runner = object.__new__(LiveMT5Runner)
+    runner.config = LiveConfig(risk_fraction=0.01)
+    d1_times = pd.date_range(
+        "2024-12-01",
+        periods=260,
+        freq="D",
+        tz="UTC",
+    )
+    d1_close = pd.Series(range(1000, 1260), dtype=float)
+    d1 = pd.DataFrame(
+        {
+            "timestamp": d1_times,
+            "open": d1_close - 0.2,
+            "high": d1_close + 1.0,
+            "low": d1_close - 1.0,
+            "close": d1_close,
+        }
+    )
+    h4_times = pd.date_range(
+        "2025-08-20",
+        periods=50,
+        freq="4h",
+        tz="UTC",
+    )
+    h4_close = pd.Series(range(1300, 1350), dtype=float)
+    h4 = pd.DataFrame(
+        {
+            "timestamp": h4_times,
+            "open": h4_close - 0.2,
+            "high": h4_close + 0.5,
+            "low": h4_close - 0.5,
+            "close": h4_close,
+        }
+    )
+    end_at = h4_times[-1] + pd.Timedelta(hours=4)
+
+    plans, stats = runner._new_tfb_plans(
+        d1,
+        h4,
+        start_after=h4_times[20],
+        end_at=end_at,
+    )
+
+    assert plans
+    assert stats["long_signals"] > 0
+    assert all(plan.strategy == "TrendFollowingBreakoutStrategy" for plan in plans)
+    assert all(plan.target_price is None for plan in plans)
+    assert all(
+        plan.entry_price - plan.stop_price
+        == pytest.approx(2.0 * plan.metadata["atr"])
+        for plan in plans
+    )
+
+
 def test_execution_runs_check_then_send_and_records_tickets() -> None:
     mt5 = FakeMT5()
     executor = MT5Executor(
@@ -290,10 +385,164 @@ def test_execution_runs_check_then_send_and_records_tickets() -> None:
     assert mt5.requests[1]["tp"] == 2020.0
 
 
+def test_execution_supports_tfb_without_fixed_take_profit() -> None:
+    mt5 = FakeMT5()
+    executor = MT5Executor(mt5, symbol="XAUUSD", dry_run=False)
+    result = executor.market_entry(
+        setup_id="tfb-setup",
+        strategy="TrendFollowingBreakoutStrategy",
+        direction="bullish",
+        volume=0.01,
+        stop_price=1990.0,
+        target_price=None,
+    )
+
+    assert result.success is True
+    assert mt5.requests[0]["tp"] == 0.0
+
+
+def test_tfb_trailing_stop_ratchets_from_completed_m1_extremes(tmp_path: Path) -> None:
+    mt5 = FakeMT5()
+    timestamp = pd.Timestamp("2026-10-01T10:00:00Z")
+    mt5._position = SimpleNamespace(
+        ticket=123,
+        symbol="XAUUSD",
+        magic=332000,
+        sl=100.0,
+        tp=0.0,
+        volume=0.01,
+        type=mt5.POSITION_TYPE_BUY,
+        price_open=100.0,
+    )
+    runner = LiveMT5Runner(
+        SimpleNamespace(mt5=mt5),
+        LiveConfig(
+            state_path=tmp_path / "state.json",
+            audit_path=tmp_path / "audit.jsonl",
+            dry_run=False,
+        ),
+    )
+    runner.state_store.register_position(
+        ManagedPositionState(
+            ticket=123,
+            setup_id="tfb-setup",
+            strategy="TrendFollowingBreakoutStrategy",
+            direction="bullish",
+            entry_time=timestamp.isoformat(),
+            entry_price=100.0,
+            volume=0.01,
+            stop_price=100.0,
+            target_price=0.0,
+            trailing_extreme=105.0,
+            last_seen_sl=100.0,
+        )
+    )
+
+    runner._manage_tfb_trailing_stops(
+        pd.Series(
+            {
+                "timestamp": timestamp,
+                "high": 110.0,
+                "low": 106.0,
+            }
+        ),
+        pd.DataFrame(
+            {
+                "close_time": [timestamp - pd.Timedelta(hours=1)],
+                "atr": [2.0],
+            }
+        ),
+    )
+
+    assert mt5.requests[-1]["sl"] == 104.0
+    tracked = runner.state_store.state.positions["123"]
+    assert tracked.stop_price == 104.0
+    assert tracked.trailing_extreme == 110.0
+
+
+def test_tfb_m1_empty_catchup_range_waits_for_next_cycle(tmp_path: Path) -> None:
+    mt5 = FakeMT5()
+    runner = LiveMT5Runner(
+        SimpleNamespace(mt5=mt5),
+        LiveConfig(
+            state_path=tmp_path / "state.json",
+            audit_path=tmp_path / "audit.jsonl",
+        ),
+    )
+    last_processed = pd.Timestamp("2026-10-01T10:00:00Z")
+    runner.state_store.state.last_processed_m1 = last_processed.isoformat()
+
+    class EmptyRangeMarketData:
+        def fetch_completed(self, timeframe: str, count: int | None = None):
+            assert timeframe == "M1"
+            return pd.DataFrame(
+                {
+                    "timestamp": pd.date_range(
+                        "2026-10-01T10:05:00Z", periods=3, freq="min"
+                    )
+                }
+            )
+
+        def fetch_range(self, timeframe: str, start, end) -> pd.DataFrame:
+            assert timeframe == "M1"
+            return pd.DataFrame()
+
+    runner._process_tfb_m1_cycle(
+        EmptyRangeMarketData(),
+        pd.Timestamp("2026-10-01T10:08:00Z"),
+        pd.DataFrame(),
+    )
+
+    assert runner.state_store.state.last_processed_m1 == last_processed.isoformat()
+
+
+def test_weekend_close_includes_tfb_managed_positions(tmp_path: Path) -> None:
+    mt5 = FakeMT5()
+    mt5._position = SimpleNamespace(
+        ticket=321,
+        symbol="XAUUSD",
+        magic=332000,
+        comment="TS33|TrendFol|tfb-setup",
+        volume=0.01,
+        sl=100.0,
+        tp=0.0,
+        type=mt5.POSITION_TYPE_BUY,
+    )
+    runner = LiveMT5Runner(
+        SimpleNamespace(mt5=mt5),
+        LiveConfig(
+            state_path=tmp_path / "state.json",
+            audit_path=tmp_path / "audit.jsonl",
+        ),
+    )
+
+    class CloseRecorder:
+        def __init__(self) -> None:
+            self.tickets: list[int] = []
+
+        def close_position(self, *, ticket: int):
+            self.tickets.append(ticket)
+            return SimpleNamespace(
+                success=True,
+                retcode=10009,
+                comment="closed",
+            )
+
+    recorder = CloseRecorder()
+    runner._executor = lambda: recorder
+    runner._weekend_force_close(
+        pd.Timestamp("2026-10-02 21:00:00+00:00")
+    )
+
+    assert recorder.tickets == [321]
+
+
 def test_state_store_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     store = StateStore(path)
     store.state.last_processed_m5 = "2026-09-30T10:00:00+00:00"
+    store.state.last_processed_m1 = "2026-09-30T10:04:00+00:00"
+    store.state.last_processed_tfb_h4_close = "2026-09-30T08:00:00+00:00"
     store.register_position(
         ManagedPositionState(
             ticket=123,
@@ -318,6 +567,14 @@ def test_state_store_round_trip(tmp_path: Path) -> None:
     assert (
         restored.state.last_processed_m5
         == "2026-09-30T10:00:00+00:00"
+    )
+    assert (
+        restored.state.last_processed_m1
+        == "2026-09-30T10:04:00+00:00"
+    )
+    assert (
+        restored.state.last_processed_tfb_h4_close
+        == "2026-09-30T08:00:00+00:00"
     )
     assert restored.state.positions["123"].setup_id == "setup-1"
     assert (

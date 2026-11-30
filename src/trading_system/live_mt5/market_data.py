@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
+
 import pandas as pd
 
-
 TIMEFRAME_NAMES = ("D1", "H4", "H1", "M15", "M5")
+SUPPORTED_TIMEFRAME_NAMES = (*TIMEFRAME_NAMES, "M1")
 
 
 @dataclass(frozen=True)
@@ -71,7 +72,7 @@ class MT5MarketData:
     def fetch(self, timeframe: str, count: int | None = None) -> pd.DataFrame:
         self.ensure_symbol()
         name = str(timeframe).upper()
-        if name not in TIMEFRAME_NAMES:
+        if name not in SUPPORTED_TIMEFRAME_NAMES:
             raise ValueError(f"Unsupported timeframe: {timeframe}")
 
         tf = getattr(self.mt5, f"TIMEFRAME_{name}")
@@ -124,8 +125,8 @@ class MT5MarketData:
             raise ValueError(f"Unsupported timeframe: {timeframe}")
         if start_utc.tzinfo is None or end_utc.tzinfo is None:
             raise ValueError("start_utc and end_utc must be timezone-aware")
-        start = start_utc.astimezone(timezone.utc)
-        end = end_utc.astimezone(timezone.utc)
+        start = start_utc.astimezone(UTC)
+        end = end_utc.astimezone(UTC)
         if start >= end:
             raise ValueError("start_utc must be before end_utc")
 
@@ -157,7 +158,7 @@ class MT5MarketData:
 
     @staticmethod
     def mt5_time_to_utc(
-        value: int | float,
+        value: float,
         server_timezone: str = "Europe/Athens",
     ) -> pd.Timestamp:
         """Convert an MT5 broker-server epoch timestamp to canonical UTC."""

@@ -23,16 +23,19 @@ class RiskDecision:
 class LiveRiskManager:
     mt5: Any
     symbol: str
-    risk_fraction: float = 0.005
+    risk_fraction: float = 0.01
     max_risk_fraction: float = 0.01
-    max_total_open_risk: float = 0.04
+    max_total_open_risk: float | None = None
 
     def __post_init__(self) -> None:
         if not 0 < float(self.risk_fraction) <= float(self.max_risk_fraction):
             raise ValueError("risk_fraction must be > 0 and <= max_risk_fraction")
         if float(self.max_risk_fraction) > 0.01:
             raise ValueError("max_risk_fraction must not exceed the repository 1% hard cap")
-        if self.max_total_open_risk <= 0:
+        if (
+            self.max_total_open_risk is not None
+            and self.max_total_open_risk <= 0
+        ):
             raise ValueError("max_total_open_risk must be positive")
 
     def _account_equity(self) -> float:
@@ -195,7 +198,11 @@ class LiveRiskManager:
             )
 
         requested = float(self.risk_fraction)
-        if open_fraction + requested > float(self.max_total_open_risk) + 1e-12:
+        if (
+            self.max_total_open_risk is not None
+            and open_fraction + requested
+            > float(self.max_total_open_risk) + 1e-12
+        ):
             return RiskDecision(
                 False,
                 0.0,

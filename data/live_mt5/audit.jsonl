@@ -1,0 +1,24 @@
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T10:51:23.883037+00:00"}
+{"event": "startup_baseline_seeded", "last_processed_m5": "2026-10-01 13:45:00+00:00", "timestamp": "2026-10-01T10:51:24.341124+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T10:52:02.600346+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T10:54:00.682499+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T11:47:13.367395+00:00"}
+{"event": "startup_baseline_seeded", "last_processed_m5": "2026-10-01 11:40:00+00:00", "timestamp": "2026-10-01T11:47:13.393726+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T11:49:47.697822+00:00"}
+{"event": "news_data_not_ready", "max_age_minutes": 30, "path": "data\\processed\\fundamental\\news_events.parquet", "timestamp": "2026-10-01T11:49:47.912127+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T12:54:12.038092+00:00"}
+{"event": "strategy_cycle", "m5_bar": "2026-10-01 12:45:00+00:00", "plans_found": 0, "strategies": [], "timestamp": "2026-10-01T12:54:25.789968+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T19:24:26.785467+00:00"}
+{"event": "strategy_cycle", "m5_bar": "2026-10-01 22:15:00+00:00", "plans_found": 0, "strategies": [], "timestamp": "2026-10-01T19:24:39.361603+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T19:25:17.156583+00:00"}
+{"event": "strategy_cycle", "m5_bar": "2026-10-01 22:20:00+00:00", "plans_found": 0, "strategies": [], "timestamp": "2026-10-01T19:25:29.638192+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T19:48:51.688176+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T19:50:30.760043+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T19:57:35.165648+00:00"}
+{"delta_seconds": 9000.0, "event": "state_ahead_of_market_data", "latest_m5": "2026-10-01 19:50:00+00:00", "state_last_processed_m5": "2026-10-01 22:20:00+00:00", "timestamp": "2026-10-01T19:57:35.370699+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T20:01:41.318381+00:00"}
+{"event": "strategy_cycle", "m5_bar": "2026-10-01 19:55:00+00:00", "plans_found": 0, "strategies": [], "timestamp": "2026-10-01T20:01:53.792501+00:00"}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T20:07:09.564910+00:00"}
+{"david_paul_reverse_divergence_generated": 21, "david_paul_reverse_divergence_latest": 0, "event": "strategy_cycle", "m5_bar": "2026-10-01 20:00:00+00:00", "plans_found": 0, "price_action_generated": 130, "price_action_latest": 0, "strategies": [], "timestamp": "2026-10-01T20:07:22.302044+00:00", "total_generated": 221, "total_latest": 0, "trendline_break_generated": 70, "trendline_break_latest": 0}
+{"dry_run": true, "event": "startup", "risk_fraction": 0.005, "symbol": "XAUUSD", "timestamp": "2026-10-01T20:12:00.975199+00:00"}
+{"david_paul_reverse_divergence_generated": 21, "david_paul_reverse_divergence_latest": 0, "david_paul_reverse_divergence_most_recent_entry": "2026-09-30 10:10:00+00:00", "event": "strategy_cycle", "m5_bar": "2026-10-01 20:05:00+00:00", "plans_found": 0, "price_action_generated": 130, "price_action_latest": 0, "price_action_most_recent_entry": "2026-10-01 17:25:00+00:00", "strategies": [], "timestamp": "2026-10-01T20:12:14.258690+00:00", "total_generated": 221, "total_latest": 0, "trendline_break_generated": 70, "trendline_break_latest": 0, "trendline_break_most_recent_entry": "2026-10-01 19:05:00+00:00"}

@@ -7,6 +7,7 @@ STRATEGIES = (
     "smc",
     "supply_demand",
     "trendline_break",
+    "TrendFollowingBreakoutStrategy",
     "price_action",
     "regular_divergence_reversal",
     "david_paul_reverse_divergence",
@@ -51,7 +52,7 @@ class TradePlanV33:
     entry_time: Any
     entry_price: float
     stop_price: float
-    target_price: float
+    target_price: float | None
     risk_r: float = 1.0
     reward_r: float = 2.0
     stop_basis: str = "strategy_specific"

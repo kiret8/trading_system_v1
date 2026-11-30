@@ -9,36 +9,45 @@ import pandas as pd
 
 from trading_system.fundamental.replay import (
     high_impact_exit_cutoffs,
-    prepare_news_events,
     setup_reading_allowed,
     weekend_close_due,
 )
 from trading_system.strategy_v33.orchestrator import StrategyOrchestratorV33
 from trading_system.strategy_v33.schema import TradePlanV33
+from trading_system.strategy_v33.trend_following_breakout import (
+    STRATEGY_NAME as TREND_FOLLOWING_BREAKOUT,
+)
+from trading_system.strategy_v33.trend_following_breakout import (
+    TrendFollowingBreakoutConfig,
+    d1_regime_table,
+    generate_signals,
+    h4_breakout_table,
+    trail_stop,
+)
 
 from .audit import AuditLog
 from .connection import MT5Connection
 from .execution import MT5Executor
 from .features import build_live_feature_layers
-from .market_data import MT5MarketData, MarketDataConfig
+from .market_data import MarketDataConfig, MT5MarketData
 from .news import LiveNewsFeed
 from .risk import LiveRiskManager
-from .state import LiveState, ManagedPositionState, StateStore
-
+from .state import ManagedPositionState, StateStore
 
 STRATEGY_NAMES = {
     "price_action",
-    "trendline_break",
     "david_paul_reverse_divergence",
+    TREND_FOLLOWING_BREAKOUT,
 }
+TFB_D1_HISTORY_BARS = 260
 
 
 @dataclass(frozen=True)
 class LiveConfig:
     symbol: str = "XAUUSD"
-    risk_fraction: float = 0.005
+    risk_fraction: float = 0.01
     max_risk_fraction: float = 0.01
-    max_total_open_risk: float = 0.04
+    max_total_open_risk: float | None = None
     magic: int = 332000
     deviation_points: int = 50
     poll_seconds: float = 2.0
@@ -129,6 +138,32 @@ class LiveMT5Runner:
                 )
             else:
                 self.audit.write("startup_baseline_unavailable")
+
+        market_data = self._market_data()
+        if self.state_store.state.last_processed_m1 is None:
+            m1 = market_data.fetch_completed("M1", count=2)
+            if not m1.empty:
+                latest = MT5MarketData.latest_timestamp(m1)
+                self.state_store.state.last_processed_m1 = latest.isoformat()
+                self.state_store.save()
+                self.audit.write(
+                    "startup_m1_baseline_seeded",
+                    last_processed_m1=latest,
+                )
+
+        if self.state_store.state.last_processed_tfb_h4_close is None:
+            h4 = market_data.fetch_completed("H4")
+            if not h4.empty:
+                h4_table = h4_breakout_table(h4)
+                latest = pd.Timestamp(h4_table["close_time"].iloc[-1])
+                self.state_store.state.last_processed_tfb_h4_close = (
+                    latest.isoformat()
+                )
+                self.state_store.save()
+                self.audit.write(
+                    "startup_tfb_baseline_seeded",
+                    last_processed_tfb_h4_close=latest,
+                )
 
         self._started = True
 
@@ -407,24 +442,6 @@ class LiveMT5Runner:
         plans.extend(pa_plans)
         diag["price_action_generated"] = len(pa_plans)
 
-        _, tl_plans = orchestrator.trendline_break(
-            frames["H1"],
-            frames["M15"],
-            frames["M5"],
-            d1=frames["D1"],
-            h4=frames["H4"],
-            trend_h1=features.get("trendlines_H1"),
-            trend_m15=features.get("trendlines_M15"),
-            pa_m15=features.get("price_action_M15"),
-            pa_m5=features.get("price_action_M5"),
-            smc_m15=features.get("smc_M15"),
-            smc_m5=features.get("smc_M5"),
-            structure_m15=features.get("structure_M15"),
-            structure_m5=features.get("structure_M5"),
-        )
-        plans.extend(tl_plans)
-        diag["trendline_break_generated"] = len(tl_plans)
-
         _, dp_plans = orchestrator.david_paul(
             frames["M15"],
             frames["M5"],
@@ -443,9 +460,6 @@ class LiveMT5Runner:
         ]
         diag["price_action_latest"] = sum(
             p.strategy == "price_action" for p in filtered
-        )
-        diag["trendline_break_latest"] = sum(
-            p.strategy == "trendline_break" for p in filtered
         )
         diag["david_paul_reverse_divergence_latest"] = sum(
             p.strategy == "david_paul_reverse_divergence" for p in filtered
@@ -476,6 +490,276 @@ class LiveMT5Runner:
             ),
         )
 
+    def _new_tfb_plans(
+        self,
+        d1: pd.DataFrame,
+        h4: pd.DataFrame,
+        *,
+        start_after: pd.Timestamp,
+        end_at: pd.Timestamp,
+    ) -> tuple[list[TradePlanV33], dict[str, int]]:
+        config = TrendFollowingBreakoutConfig(
+            risk_fraction=self.config.risk_fraction,
+            max_total_open_risk=None,
+            max_open_positions=None,
+            entry_locks_enabled=False,
+        )
+        d1_table = d1_regime_table(d1, config)
+        h4_table = h4_breakout_table(h4, config)
+        signals, stats = generate_signals(
+            d1_table,
+            h4_table,
+            start=start_after + pd.Timedelta(1, unit="ns"),
+            end=end_at + pd.Timedelta(1, unit="ns"),
+        )
+
+        plans: list[TradePlanV33] = []
+        for signal in signals.to_dict("records"):
+            direction = (
+                "bullish" if str(signal["direction"]) == "long" else "bearish"
+            )
+            entry = float(signal["signal_close"])
+            atr = float(signal["atr"])
+            stop_distance = config.initial_stop_atr * atr
+            stop = entry - stop_distance if direction == "bullish" else entry + stop_distance
+            signal_time = pd.Timestamp(signal["signal_time"])
+            plans.append(
+                TradePlanV33(
+                    setup_id=str(signal["signal_id"]),
+                    strategy=TREND_FOLLOWING_BREAKOUT,
+                    direction=direction,
+                    entry_time=signal_time,
+                    entry_price=entry,
+                    stop_price=stop,
+                    target_price=None,
+                    reward_r=0.0,
+                    stop_basis="two_h4_atr",
+                    target_basis="atr_trailing_stop",
+                    metadata={
+                        "atr": atr,
+                        "signal_available_time": signal_time.isoformat(),
+                        "trailing_extreme": entry,
+                        "d1_regime": signal["d1_regime"],
+                        "h4_open_time": pd.Timestamp(
+                            signal["h4_open_time"]
+                        ).isoformat(),
+                    },
+                )
+            )
+        return plans, stats
+
+    def _manage_tfb_trailing_stops(
+        self,
+        bar: pd.Series,
+        h4_atr: pd.DataFrame,
+    ) -> None:
+        timestamp = pd.Timestamp(bar["timestamp"])
+        usable_atr = h4_atr[
+            (h4_atr["close_time"] <= timestamp) & h4_atr["atr"].notna()
+        ]
+        if usable_atr.empty:
+            return
+        atr = float(usable_atr.iloc[-1]["atr"])
+        if not (atr > 0):
+            return
+
+        positions = {
+            str(int(position.ticket)): position
+            for position in self._positions()
+        }
+        executor = self._executor()
+        changed = False
+        for ticket_key, tracked in self.state_store.state.positions.items():
+            if tracked.strategy != TREND_FOLLOWING_BREAKOUT:
+                continue
+            position = positions.get(ticket_key)
+            if position is None:
+                continue
+            current_sl = float(getattr(position, "sl", 0.0) or 0.0)
+            if current_sl <= 0:
+                continue
+
+            direction = (
+                "long" if tracked.direction == "bullish" else "short"
+            )
+            extreme = tracked.trailing_extreme
+            if extreme is None:
+                extreme = float(tracked.entry_price)
+            extreme = (
+                max(float(extreme), float(bar["high"]))
+                if direction == "long"
+                else min(float(extreme), float(bar["low"]))
+            )
+            candidate = trail_stop(
+                direction,
+                current_sl,
+                extreme,
+                atr,
+                TrendFollowingBreakoutConfig().trail_atr,
+            )
+            improves = (
+                candidate > current_sl
+                if direction == "long"
+                else candidate < current_sl
+            )
+            tracked.trailing_extreme = extreme
+            if improves:
+                result = executor.modify_position(
+                    ticket=int(ticket_key),
+                    sl=candidate,
+                    tp=float(getattr(position, "tp", 0.0) or 0.0),
+                )
+                self.audit.write(
+                    "tfb_trailing_stop_update",
+                    ticket=int(ticket_key),
+                    setup_id=tracked.setup_id,
+                    previous_sl=current_sl,
+                    candidate_sl=candidate,
+                    atr=atr,
+                    extreme=extreme,
+                    success=result.success,
+                    retcode=result.retcode,
+                    comment=result.comment,
+                )
+                if result.success:
+                    tracked.stop_price = candidate
+                    tracked.last_seen_sl = candidate
+            changed = True
+        if changed:
+            self.state_store.save()
+
+    def _process_tfb_m1_cycle(
+        self,
+        market_data: MT5MarketData,
+        now: pd.Timestamp,
+        news_events: pd.DataFrame,
+    ) -> None:
+        recent_m1 = market_data.fetch_completed("M1", count=3)
+        if recent_m1.empty:
+            self.audit.write("tfb_m1_data_unavailable")
+            return
+
+        latest_m1 = MT5MarketData.latest_timestamp(recent_m1)
+        if latest_m1 > now + pd.Timedelta(
+            seconds=max(0, int(self.config.market_timestamp_tolerance_seconds))
+        ):
+            self.audit.write(
+                "tfb_market_timestamp_in_future",
+                m1_bar=latest_m1,
+                now_utc=now,
+            )
+            return
+        last_m1_raw = self.state_store.state.last_processed_m1
+        if last_m1_raw is None:
+            self.state_store.state.last_processed_m1 = latest_m1.isoformat()
+            self.state_store.save()
+            self.audit.write(
+                "tfb_m1_baseline_seeded",
+                last_processed_m1=latest_m1,
+            )
+            return
+
+        last_m1 = pd.Timestamp(last_m1_raw)
+        if latest_m1 <= last_m1:
+            return
+
+        bars = recent_m1[recent_m1["timestamp"] > last_m1].copy()
+        if not bars.empty and (
+            pd.Timestamp(bars["timestamp"].iloc[0])
+            > last_m1 + pd.Timedelta(minutes=1)
+        ):
+            bars = market_data.fetch_range(
+                "M1",
+                (last_m1 + pd.Timedelta(minutes=1)).to_pydatetime(),
+                now.to_pydatetime(),
+            )
+            if bars.empty:
+                return
+            bars = bars[bars["timestamp"] > last_m1]
+        bars = bars[
+            pd.to_datetime(bars["timestamp"], utc=True)
+            + pd.Timedelta(minutes=1)
+            <= now
+        ].copy()
+        if bars.empty:
+            return
+
+        d1_count = max(
+            TFB_D1_HISTORY_BARS,
+            int((self.config.market_data_counts or {}).get("D1", 120)),
+        )
+        d1 = market_data.fetch_completed("D1", count=d1_count)
+        h4 = market_data.fetch_completed("H4")
+        if d1.empty or h4.empty:
+            self.audit.write(
+                "tfb_context_data_unavailable",
+                d1_rows=len(d1),
+                h4_rows=len(h4),
+            )
+            return
+
+        config = TrendFollowingBreakoutConfig(
+            risk_fraction=self.config.risk_fraction,
+            max_total_open_risk=None,
+            max_open_positions=None,
+            entry_locks_enabled=False,
+        )
+        h4_table = h4_breakout_table(h4, config)
+        h4_atr = h4_table[["close_time", "atr"]]
+        for _, bar in bars.iterrows():
+            self._manage_tfb_trailing_stops(bar, h4_atr)
+            self.state_store.state.last_processed_m1 = pd.Timestamp(
+                bar["timestamp"]
+            ).isoformat()
+            self.state_store.save()
+
+        latest_h4_close = pd.Timestamp(h4_table["close_time"].iloc[-1])
+        last_h4_raw = self.state_store.state.last_processed_tfb_h4_close
+        if last_h4_raw is None:
+            self.state_store.state.last_processed_tfb_h4_close = (
+                latest_h4_close.isoformat()
+            )
+            self.state_store.save()
+            self.audit.write(
+                "tfb_h4_baseline_seeded",
+                last_processed_tfb_h4_close=latest_h4_close,
+            )
+            return
+
+        last_h4_close = pd.Timestamp(last_h4_raw)
+        if latest_h4_close <= last_h4_close:
+            return
+        if not self.news.is_ready(now):
+            self.audit.write(
+                "tfb_entries_skipped_news_data_not_ready",
+                path=str(self.news.path),
+                max_age_minutes=self.news.max_age_minutes,
+            )
+            return
+
+        d1_table = d1_regime_table(d1, config)
+        plans, stats = self._new_tfb_plans(
+            d1,
+            h4,
+            start_after=last_h4_close,
+            end_at=latest_h4_close,
+        )
+        self.audit.write(
+            "tfb_signal_cycle",
+            latest_h4_close=latest_h4_close,
+            d1_bars=len(d1_table),
+            h4_bars=len(h4_table),
+            plans_found=len(plans),
+            **stats,
+        )
+        for plan in plans:
+            self._execute_plan(plan, now, news_events)
+
+        self.state_store.state.last_processed_tfb_h4_close = (
+            latest_h4_close.isoformat()
+        )
+        self.state_store.save()
+
     def _execute_plan(
         self,
         plan: TradePlanV33,
@@ -490,8 +774,12 @@ class LiveMT5Runner:
             )
             return
 
-        signal_available_time = (
-            pd.Timestamp(plan.entry_time) + pd.Timedelta(minutes=5)
+        plan_metadata = getattr(plan, "metadata", {})
+        signal_available_time = pd.Timestamp(
+            plan_metadata.get(
+                "signal_available_time",
+                pd.Timestamp(plan.entry_time) + pd.Timedelta(minutes=5),
+            )
         )
         signal_allowed, signal_reason = setup_reading_allowed(
             signal_available_time,
@@ -538,7 +826,11 @@ class LiveMT5Runner:
         decision = risk.decide(
             entry_price=float(plan.entry_price),
             stop_price=float(plan.stop_price),
-            target_price=float(plan.target_price),
+            target_price=(
+                None
+                if plan.target_price is None
+                else float(plan.target_price)
+            ),
             direction=plan.direction,
             positions=self._positions(),
         )
@@ -554,7 +846,7 @@ class LiveMT5Runner:
             execution_entry=decision.execution_entry_price,
             logical_sl=float(plan.stop_price),
             execution_sl=decision.execution_stop_price,
-            logical_tp=float(plan.target_price),
+            logical_tp=plan.target_price,
             execution_tp=decision.execution_target_price,
             spread_points=decision.spread_points,
             risk_before_execution=decision.risk_before_execution,
@@ -583,7 +875,7 @@ class LiveMT5Runner:
             direction=plan.direction,
             volume=decision.volume,
             stop_price=float(decision.execution_stop_price),
-            target_price=float(decision.execution_target_price),
+            target_price=decision.execution_target_price,
             executable_entry_price=float(decision.execution_entry_price),
         )
         self.audit.write(
@@ -599,7 +891,7 @@ class LiveMT5Runner:
             requested_execution_entry=decision.execution_entry_price,
             logical_sl=float(plan.stop_price),
             execution_sl=decision.execution_stop_price,
-            logical_tp=float(plan.target_price),
+            logical_tp=plan.target_price,
             execution_tp=decision.execution_target_price,
             spread_points=decision.spread_points,
             slippage_price=(
@@ -622,7 +914,7 @@ class LiveMT5Runner:
                 "execution_entry": decision.execution_entry_price,
                 "logical_sl": float(plan.stop_price),
                 "execution_sl": decision.execution_stop_price,
-                "logical_tp": float(plan.target_price),
+                "logical_tp": plan.target_price,
                 "execution_tp": decision.execution_target_price,
                 "spread_points": decision.spread_points,
                 "risk_before_execution": decision.risk_before_execution,
@@ -673,7 +965,14 @@ class LiveMT5Runner:
                             entry_price=float(position.price_open),
                             volume=float(position.volume),
                             stop_price=float(decision.execution_stop_price),
-                            target_price=float(decision.execution_target_price),
+                            target_price=float(
+                                decision.execution_target_price or 0.0
+                            ),
+                            trailing_extreme=(
+                                float(position.price_open)
+                                if plan.strategy == TREND_FOLLOWING_BREAKOUT
+                                else None
+                            ),
                             last_seen_sl=float(position.sl),
                             last_seen_tp=float(position.tp),
                         )
@@ -748,6 +1047,12 @@ class LiveMT5Runner:
                 )
                 self.state_store.save()
                 return
+
+        self._process_tfb_m1_cycle(
+            market_data,
+            now,
+            news_events,
+        )
 
         if (
             self.state_store.state.last_processed_m5
@@ -835,7 +1140,7 @@ class LiveMT5Runner:
 
 
 __all__ = [
+    "STRATEGY_NAMES",
     "LiveConfig",
     "LiveMT5Runner",
-    "STRATEGY_NAMES",
 ]

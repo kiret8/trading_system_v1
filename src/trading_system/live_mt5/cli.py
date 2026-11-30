@@ -19,8 +19,16 @@ def main() -> None:
     parser.add_argument("--login", type=int, default=None)
     parser.add_argument("--password", default=None)
     parser.add_argument("--server", default=None)
-    parser.add_argument("--risk-fraction", type=float, default=0.005)
-    parser.add_argument("--max-total-open-risk", type=float, default=0.04)
+    parser.add_argument("--risk-fraction", type=float, default=0.01)
+    parser.add_argument(
+        "--max-total-open-risk",
+        type=lambda value: (
+            None if value.strip().lower() in {"none", "unlimited"}
+            else float(value)
+        ),
+        default=None,
+        help="Aggregate open-risk cap; use 'none' for no cap (default: none).",
+    )
     parser.add_argument("--magic", type=int, default=332000)
     parser.add_argument("--deviation-points", type=int, default=50)
     parser.add_argument("--poll-seconds", type=float, default=2.0)

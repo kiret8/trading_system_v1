@@ -50,7 +50,6 @@ class LiveConfig:
     news_refresh_seconds: float = 30.0
     news_events_path: Path = Path("data/processed/fundamental/news_events.parquet")
     news_max_age_minutes: int = 30
-    daily_context_path: Path = Path("data/processed/fundamental/gdelt_daily_context.parquet")
     mt5_server_timezone: str = "ICMarkets"
     state_path: Path = Path("data/live_mt5/state.json")
     audit_path: Path = Path("data/live_mt5/audit.jsonl")
@@ -84,9 +83,8 @@ class LiveMT5Runner:
         self.state_store = StateStore(self.config.state_path)
         self.audit = AuditLog(self.config.audit_path)
         self.news = LiveNewsFeed(
-            self.config.news_events_path,
-            self.config.news_max_age_minutes,
-            self.config.daily_context_path,
+            path=self.config.news_events_path,
+            max_age_minutes=self.config.news_max_age_minutes,
         )
         self._last_news_refresh: pd.Timestamp | None = None
         self._broker_clock: BrokerClock | None = None
@@ -687,7 +685,6 @@ class LiveMT5Runner:
             signals = attach_fundamental_context(
                 signals,
                 news_events,
-                daily_context=self.news._daily_context,
             )
             self.audit.write(
                 "tfb_fundamental_signal_context",

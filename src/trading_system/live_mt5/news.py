@@ -3,14 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from trading_system.fundamental.pipeline import events_to_frame
 from trading_system.fundamental.providers import fetch_forexfactory_calendar_range
 from trading_system.fundamental.replay import (
-    prepare_daily_context,
     prepare_news_events,
     setup_reading_allowed,
     snapshot_at,
@@ -28,9 +26,6 @@ class LiveNewsFeed:
 
     path: Path = Path("data/processed/fundamental/news_events.parquet")
     max_age_minutes: int = 30
-    daily_context_path: Path = Path(
-        "data/processed/fundamental/gdelt_daily_context.parquet"
-    )
     marketaux_path: Path = Path(
         "data/processed/fundamental/news_realtime_marketaux_final_v2.parquet"
     )
@@ -43,8 +38,6 @@ class LiveNewsFeed:
         self._marketaux_loaded_mtime_ns: int | None = None
         self._valid = False
         self._marketaux_error: str | None = None
-        self._daily_context = pd.DataFrame()
-        self._daily_loaded_mtime_ns: int | None = None
 
     def refresh(self, now: pd.Timestamp) -> pd.DataFrame:
         now = pd.Timestamp(now)
@@ -126,20 +119,6 @@ class LiveNewsFeed:
         else:
             self._events = pd.DataFrame()
 
-        if self.daily_context_path.exists():
-            daily_stat = self.daily_context_path.stat()
-            if self._daily_loaded_mtime_ns != daily_stat.st_mtime_ns:
-                try:
-                    self._daily_context = prepare_daily_context(
-                        pd.read_parquet(self.daily_context_path)
-                    )
-                except Exception:
-                    self._daily_context = pd.DataFrame()
-                self._daily_loaded_mtime_ns = daily_stat.st_mtime_ns
-        else:
-            self._daily_context = pd.DataFrame()
-            self._daily_loaded_mtime_ns = None
-
         return self._events
 
     def _refresh_marketaux_archive(self) -> None:
@@ -203,11 +182,7 @@ class LiveNewsFeed:
         return setup_reading_allowed(ts, self._events)
 
     def fundamental_snapshot(self, ts: pd.Timestamp):
-        return snapshot_at(
-            self._events,
-            ts,
-            daily_context=self._daily_context,
-        )
+        return snapshot_at(self._events, ts)
 
 
 __all__ = ["LiveNewsFeed"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pandas as pd
 
@@ -71,7 +72,6 @@ def _make_feed(tmp_path, monkeypatch, calendar_events):
     return LiveNewsFeed(
         path=tmp_path / "news_events.parquet",
         max_age_minutes=30,
-        daily_context_path=tmp_path / "gdelt_daily_context.parquet",
         marketaux_path=tmp_path / "news_realtime_marketaux_final_v2.parquet",
     )
 
@@ -125,3 +125,25 @@ def test_marketaux_does_not_weaken_existing_forexfactory_calendar_lock(
     cutoffs = high_impact_exit_cutoffs(events)
     assert len(cutoffs) == 1
     assert cutoffs[0][0] == NOW - pd.Timedelta(minutes=3)
+
+
+def test_live_feed_does_not_load_daily_gdelt_context(tmp_path, monkeypatch):
+    import trading_system.live_mt5.news as news_module
+
+    feed = _make_feed(tmp_path, monkeypatch, calendar_events=[])
+    (tmp_path / "gdelt_daily_context.parquet").write_bytes(b"not parquet")
+    read_paths = []
+    read_parquet = pd.read_parquet
+
+    def track_read(path, *args, **kwargs):
+        read_paths.append(str(path))
+        return read_parquet(path, *args, **kwargs)
+
+    monkeypatch.setattr(news_module.pd, "read_parquet", track_read)
+
+    feed.refresh(NOW)
+
+    assert not any(
+        Path(path).name == "gdelt_daily_context.parquet"
+        for path in read_paths
+    )

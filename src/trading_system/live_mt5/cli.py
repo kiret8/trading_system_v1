@@ -28,11 +28,6 @@ def main() -> None:
     ))
     parser.add_argument("--news-max-age-minutes", type=int, default=30)
     parser.add_argument(
-        "--daily-context",
-        type=Path,
-        default=Path("data/processed/fundamental/gdelt_daily_context.parquet"),
-    )
-    parser.add_argument(
         "--mt5-server-timezone",
         default="ICMarkets",
         help="Broker server timezone profile (ICMarkets follows broker GMT+2/GMT+3 DST).",
@@ -70,7 +65,6 @@ def main() -> None:
         poll_seconds=args.poll_seconds,
         news_events_path=args.news_events,
         news_max_age_minutes=args.news_max_age_minutes,
-        daily_context_path=args.daily_context,
         mt5_server_timezone=args.mt5_server_timezone,
         state_path=args.state_path,
         audit_path=args.audit_path,

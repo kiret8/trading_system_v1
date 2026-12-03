@@ -548,8 +548,41 @@ class StrategyOrchestratorV33:
                 lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf_available_at,None,"waiting","trigger_bar_not_in_prepared_history",confirmation_meta); continue
             trigger_available_at = pd.Timestamp(_bar_close_times(m5["timestamp"],"M5").iloc[trigger_pos])
 
-            entry=float(trigger.close); stop=float(o.price_extreme); risk=abs(entry-stop)
-            if risk<=0: continue
+            entry = float(trigger.close)
+            stop = float(o.price_extreme)
+            prices_are_finite = np.isfinite(entry) and np.isfinite(stop)
+            stop_side_valid = prices_are_finite and (
+                (o.direction == "bullish" and stop < entry)
+                or (o.direction == "bearish" and stop > entry)
+            )
+            if not stop_side_valid:
+                reason = (
+                    "divergence_pivot_not_valid_at_entry"
+                    if prices_are_finite
+                    else "invalid_entry_or_divergence_pivot_price"
+                )
+                lifecycles.append(
+                    SetupLifecycle(
+                        sid,
+                        "david_paul_reverse_divergence",
+                        o.direction,
+                        str(o.setup_tf),
+                        "invalidated",
+                        o.timestamp,
+                        conf_available_at,
+                        trigger_available_at,
+                        "rejected",
+                        reason,
+                        {
+                            "stop_basis": "divergence_pivot_extreme",
+                            "entry_price": entry,
+                            "stop_price": stop,
+                            "stop_side_valid": False,
+                        },
+                    )
+                )
+                continue
+            risk = abs(entry - stop)
             target=entry+self.default_reward_r*risk if o.direction=="bullish" else entry-self.default_reward_r*risk
             execution_meta={
                 "stop_basis":"divergence_pivot_extreme",

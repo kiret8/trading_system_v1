@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import trading_system.strategy_v33.david_paul_reverse as dp
 import trading_system.strategy_v33.orchestrator as orch_module
@@ -225,6 +226,75 @@ def test_orchestrator_passes_stage_close_times_and_preserves_m5_open_label(monke
     assert execution_stage.metadata["pivot_confirmation_time"] == pivot_available.isoformat()
     assert execution_stage.metadata["m15_confirmation_available_at"] == expected_confirmation_available.isoformat()
     assert execution_stage.metadata["m5_trigger_available_at"] == expected_trigger_available.isoformat()
+
+
+@pytest.mark.parametrize(
+    ("direction", "entry_price", "stop_price"),
+    [
+        ("bullish", 102.0, 103.0),
+        ("bearish", 102.0, 101.0),
+    ],
+)
+def test_orchestrator_rejects_dp_plan_with_stop_on_wrong_side(
+    monkeypatch,
+    direction: str,
+    entry_price: float,
+    stop_price: float,
+) -> None:
+    pivot_open = pd.Timestamp("2026-01-01T00:00:00Z")
+    pivot_available = pd.Timestamp("2026-01-01T03:00:00Z")
+    m15_ts = pd.date_range("2026-01-01T03:00:00Z", periods=8, freq="15min")
+    m5_ts = pd.date_range("2026-01-01T04:00:00Z", periods=12, freq="5min")
+    m15 = _ohlc(m15_ts)
+    m5 = _ohlc(m5_ts)
+    origins = pd.DataFrame(
+        [
+            {
+                "timestamp": pivot_open,
+                "pivot_confirmation_time": pivot_available,
+                "direction": direction,
+                "event": f"david_paul_reverse_{direction}",
+                "reference": "H1:invalid-stop",
+                "setup_tf": "H1",
+                "price_extreme": stop_price,
+                "ma_value": 100.0,
+            }
+        ]
+    )
+    conf_open = m15_ts[2]
+    trigger_open = m5_ts[6]
+    monkeypatch.setattr(
+        orch_module,
+        "find_confirmation",
+        lambda *_args, **_kwargs: (
+            pd.Series({"timestamp": conf_open, "close": 101.0}),
+            "test_confirmation",
+        ),
+    )
+    monkeypatch.setattr(
+        orch_module,
+        "find_execution_trigger",
+        lambda *_args, **_kwargs: (
+            pd.Series({"timestamp": trigger_open, "close": entry_price}),
+            "test_trigger",
+        ),
+    )
+
+    lifecycle, plans = StrategyOrchestratorV33().david_paul(
+        m15,
+        m5,
+        precomputed_origins=origins,
+        precomputed_m15=m15.assign(stoch_k=0.0, stoch_d=0.0),
+    )
+
+    assert plans == []
+    invalidation = next(
+        row for row in lifecycle if row.stage == "invalidated"
+    )
+    assert invalidation.status == "rejected"
+    assert invalidation.reason == "divergence_pivot_not_valid_at_entry"
+    assert invalidation.metadata["entry_price"] == entry_price
+    assert invalidation.metadata["stop_price"] == stop_price
 
 
 def test_dp_origin_fails_closed_without_ema89_warmup_history(monkeypatch) -> None:

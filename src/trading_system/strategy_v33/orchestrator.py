@@ -22,6 +22,62 @@ from ..fundamental.replay import prepare_news_events, setup_reading_allowed, sna
 from ..analysis.confluence_score import _family_fundamental
 
 
+def _first_dp_stop_breach(
+    bars: pd.DataFrame,
+    timeframe: str,
+    available_after: pd.Timestamp,
+    direction: str,
+    stop_price: float,
+    *,
+    max_bars: int,
+    through: pd.Timestamp | None = None,
+):
+    if bars.empty or max_bars <= 0:
+        return None
+
+    x = bars.reset_index(drop=True).copy()
+    x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="raise")
+    close_times = _bar_close_times(x["timestamp"], timeframe)
+    threshold = pd.Timestamp(available_after)
+    if threshold.tzinfo is None:
+        threshold = threshold.tz_localize("UTC")
+    else:
+        threshold = threshold.tz_convert("UTC")
+
+    eligible = close_times > threshold
+    if through is not None:
+        end = pd.Timestamp(through)
+        if end.tzinfo is None:
+            end = end.tz_localize("UTC")
+        else:
+            end = end.tz_convert("UTC")
+        eligible &= close_times <= end
+
+    eligible_indices = x.index[eligible][:max_bars]
+    if len(eligible_indices) == 0:
+        return None
+
+    window = x.loc[eligible_indices]
+    if direction == "bearish":
+        breached = window["high"].astype(float) >= float(stop_price)
+        extreme_column = "high"
+    else:
+        breached = window["low"].astype(float) <= float(stop_price)
+        extreme_column = "low"
+    breached_indices = window.index[breached]
+    if len(breached_indices) == 0:
+        return None
+
+    index = int(breached_indices[0])
+    return {
+        "timeframe": timeframe,
+        "bar_open_time": pd.Timestamp(x["timestamp"].iloc[index]).isoformat(),
+        "bar_close_time": pd.Timestamp(close_times.iloc[index]).isoformat(),
+        "observed_extreme": float(x[extreme_column].iloc[index]),
+        "stop_price": float(stop_price),
+    }
+
+
 class _BarIndex:
     """Cached timestamp index for O(log N) causal windows."""
     def __init__(self, df):
@@ -523,6 +579,34 @@ class StrategyOrchestratorV33:
 
             conf,creason=find_confirmation(m15,pivot_available_at,o.direction,max_bars=16,allow_next_candle=False,prepared=dp_m15)
             if conf is None:
+                stop_breach = _first_dp_stop_breach(
+                    m15,
+                    "M15",
+                    pivot_available_at,
+                    o.direction,
+                    float(o.price_extreme),
+                    max_bars=16,
+                )
+                if stop_breach is not None:
+                    lifecycles.append(
+                        SetupLifecycle(
+                            sid,
+                            "david_paul_reverse_divergence",
+                            o.direction,
+                            str(o.setup_tf),
+                            "invalidated",
+                            o.timestamp,
+                            None,
+                            None,
+                            "rejected",
+                            "divergence_pivot_breached_before_confirmation",
+                            {
+                                "stop_basis": "divergence_pivot_extreme",
+                                **stop_breach,
+                            },
+                        )
+                    )
+                    continue
                 lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting",creason,{"pivot_confirmation_time":pivot_available_at.isoformat()})); continue
 
             conf_open = pd.Timestamp(conf.timestamp)
@@ -530,6 +614,35 @@ class StrategyOrchestratorV33:
             if conf_pos >= len(dp_m15) or pd.Timestamp(dp_m15["timestamp"].iloc[conf_pos]) != conf_open:
                 lifecycles.append(SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,None,None,"waiting","confirmation_bar_not_in_prepared_history",{"pivot_confirmation_time":pivot_available_at.isoformat()})); continue
             conf_available_at = pd.Timestamp(_bar_close_times(dp_m15["timestamp"],"M15").iloc[conf_pos])
+            stop_breach = _first_dp_stop_breach(
+                m15,
+                "M15",
+                pivot_available_at,
+                o.direction,
+                float(o.price_extreme),
+                max_bars=16,
+                through=conf_available_at,
+            )
+            if stop_breach is not None:
+                lifecycles.append(
+                    SetupLifecycle(
+                        sid,
+                        "david_paul_reverse_divergence",
+                        o.direction,
+                        str(o.setup_tf),
+                        "invalidated",
+                        o.timestamp,
+                        None,
+                        None,
+                        "rejected",
+                        "divergence_pivot_breached_before_confirmation",
+                        {
+                            "stop_basis": "divergence_pivot_extreme",
+                            **stop_breach,
+                        },
+                    )
+                )
+                continue
             confirmation_meta = {
                 "confirmation_modes":"stochastic|short_term_swing_break|four_bar_fractal_reversal",
                 "pivot_confirmation_time":pivot_available_at.isoformat(),
@@ -540,6 +653,34 @@ class StrategyOrchestratorV33:
 
             trigger,treason=find_execution_trigger(m5,conf_available_at,o.direction,max_bars=24,allow_next_candle=False,prepared=m5)
             if trigger is None:
+                stop_breach = _first_dp_stop_breach(
+                    m5,
+                    "M5",
+                    conf_available_at,
+                    o.direction,
+                    float(o.price_extreme),
+                    max_bars=24,
+                )
+                if stop_breach is not None:
+                    lifecycles.append(
+                        SetupLifecycle(
+                            sid,
+                            "david_paul_reverse_divergence",
+                            o.direction,
+                            str(o.setup_tf),
+                            "invalidated",
+                            o.timestamp,
+                            conf_available_at,
+                            None,
+                            "rejected",
+                            "divergence_pivot_breached_before_execution",
+                            {
+                                "stop_basis": "divergence_pivot_extreme",
+                                **stop_breach,
+                            },
+                        )
+                    )
+                    continue
                 lifecycles[-1]=SetupLifecycle(sid,"david_paul_reverse_divergence",o.direction,str(o.setup_tf),"confirmation",o.timestamp,conf_available_at,None,"waiting",treason,confirmation_meta); continue
 
             trigger_open = pd.Timestamp(trigger.timestamp)
@@ -550,6 +691,35 @@ class StrategyOrchestratorV33:
 
             entry = float(trigger.close)
             stop = float(o.price_extreme)
+            stop_breach = _first_dp_stop_breach(
+                m5,
+                "M5",
+                conf_available_at,
+                o.direction,
+                stop,
+                max_bars=24,
+                through=trigger_available_at,
+            )
+            if stop_breach is not None:
+                lifecycles.append(
+                    SetupLifecycle(
+                        sid,
+                        "david_paul_reverse_divergence",
+                        o.direction,
+                        str(o.setup_tf),
+                        "invalidated",
+                        o.timestamp,
+                        conf_available_at,
+                        trigger_available_at,
+                        "rejected",
+                        "divergence_pivot_breached_before_execution",
+                        {
+                            "stop_basis": "divergence_pivot_extreme",
+                            **stop_breach,
+                        },
+                    )
+                )
+                continue
             prices_are_finite = np.isfinite(entry) and np.isfinite(stop)
             stop_side_valid = prices_are_finite and (
                 (o.direction == "bullish" and stop < entry)

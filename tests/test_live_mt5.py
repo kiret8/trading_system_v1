@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -214,6 +215,9 @@ class FakeMT5:
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self._position = None
+        self.bid = 2000.0
+        self.ask = 2000.0
+        self.quote_time_msc = 1790852400000
 
     def account_info(self):
         return SimpleNamespace(equity=10_000.0)
@@ -229,7 +233,11 @@ class FakeMT5:
         )
 
     def symbol_info_tick(self, symbol):
-        return SimpleNamespace(bid=2000.0, ask=2000.0)
+        return SimpleNamespace(
+            bid=self.bid,
+            ask=self.ask,
+            time_msc=self.quote_time_msc,
+        )
 
     def positions_get(self, symbol=None, ticket=None):
         if ticket is not None:
@@ -281,6 +289,76 @@ def test_risk_sizes_from_live_symbol_profit_model() -> None:
     assert decision.risk_amount == 50.0
     assert decision.volume == 0.05
     assert decision.estimated_total_open_risk == 0.005
+
+
+def test_risk_rejection_records_the_quote_used_for_stop_validation() -> None:
+    mt5 = FakeMT5()
+    mt5.bid = 2002.0
+    mt5.ask = 2002.5
+    risk = LiveRiskManager(mt5, "XAUUSD", risk_fraction=0.005)
+
+    decision = risk.decide(
+        entry_price=2000.0,
+        stop_price=2001.0,
+        direction="bearish",
+        positions=[],
+    )
+
+    assert decision.allowed is False
+    assert decision.reason == "stop_not_above_live_entry"
+    assert decision.executable_entry == 2002.0
+    assert decision.market_bid == 2002.0
+    assert decision.market_ask == 2002.5
+    assert decision.quote_time_msc == 1790852400000
+
+
+def test_dp_risk_audit_distinguishes_plan_geometry_from_live_price(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from trading_system.live_mt5.dual_strategy_runner import (
+        LiveConfig,
+        LiveMT5Runner,
+    )
+    from trading_system.strategy_v33.schema import TradePlanV33
+
+    mt5 = FakeMT5()
+    mt5.bid = 2002.0
+    mt5.ask = 2002.5
+    runner = LiveMT5Runner(
+        SimpleNamespace(mt5=mt5),
+        LiveConfig(
+            state_path=tmp_path / "state.json",
+            audit_path=tmp_path / "audit.jsonl",
+        ),
+    )
+    monkeypatch.setattr(
+        "trading_system.live_mt5.dual_strategy_runner.setup_reading_allowed",
+        lambda *args, **kwargs: (True, "allowed"),
+    )
+    now = pd.Timestamp("2026-10-01 12:00:00+00:00")
+    plan = TradePlanV33(
+        setup_id="dp-audit-test",
+        strategy="david_paul_reverse_divergence",
+        direction="bearish",
+        entry_time=now,
+        entry_price=2000.0,
+        stop_price=2001.0,
+        target_price=1998.0,
+    )
+
+    runner._execute_dp_plan(plan, now, pd.DataFrame())
+
+    record = json.loads((tmp_path / "audit.jsonl").read_text(encoding="utf-8"))
+    assert record["reason"] == "stop_not_above_live_entry"
+    assert record["direction"] == "bearish"
+    assert record["plan_entry_price"] == 2000.0
+    assert record["plan_stop_price"] == 2001.0
+    assert record["stop_side_valid_at_planned_entry"] is True
+    assert record["market_bid"] == 2002.0
+    assert record["market_ask"] == 2002.5
+    assert record["executable_entry"] == 2002.0
+    assert record["quote_time_msc"] == 1790852400000
 
 
 def test_execution_runs_check_then_send_and_records_tickets() -> None:

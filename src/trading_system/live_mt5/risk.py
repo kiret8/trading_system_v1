@@ -12,6 +12,10 @@ class RiskDecision:
     risk_amount: float
     estimated_total_open_risk: float
     reason: str
+    executable_entry: float | None = None
+    market_bid: float | None = None
+    market_ask: float | None = None
+    quote_time_msc: int | None = None
 
 
 @dataclass
@@ -111,49 +115,56 @@ class LiveRiskManager:
                 f"Tick unavailable for {self.symbol}: {self.mt5.last_error()}"
             )
 
+        market_bid = float(tick.bid)
+        market_ask = float(tick.ask)
+        raw_quote_time_msc = getattr(tick, "time_msc", None)
+        quote_time_msc = (
+            None if raw_quote_time_msc is None else int(raw_quote_time_msc)
+        )
+        executable_entry: float | None = None
+
+        def decision(
+            allowed: bool,
+            volume: float,
+            risk_amount: float,
+            estimated_total_open_risk: float,
+            reason: str,
+        ) -> RiskDecision:
+            return RiskDecision(
+                allowed,
+                volume,
+                risk_amount,
+                estimated_total_open_risk,
+                reason,
+                executable_entry=executable_entry,
+                market_bid=market_bid,
+                market_ask=market_ask,
+                quote_time_msc=quote_time_msc,
+            )
+
         side = str(direction).lower()
         if side not in {"bullish", "bearish"}:
-            return RiskDecision(False, 0.0, 0.0, 0.0, "invalid_direction")
+            return decision(False, 0.0, 0.0, 0.0, "invalid_direction")
 
         order_type = (
             self.mt5.ORDER_TYPE_BUY
             if side == "bullish"
             else self.mt5.ORDER_TYPE_SELL
         )
-        executable_entry = float(
-            tick.ask if side == "bullish" else tick.bid
-        )
+        executable_entry = market_ask if side == "bullish" else market_bid
 
         if side == "bullish" and float(stop_price) >= executable_entry:
-            return RiskDecision(
-                False,
-                0.0,
-                0.0,
-                0.0,
-                "stop_not_below_live_entry",
-            )
+            return decision(False, 0.0, 0.0, 0.0, "stop_not_below_live_entry")
         if side == "bearish" and float(stop_price) <= executable_entry:
-            return RiskDecision(
-                False,
-                0.0,
-                0.0,
-                0.0,
-                "stop_not_above_live_entry",
-            )
+            return decision(False, 0.0, 0.0, 0.0, "stop_not_above_live_entry")
 
         open_fraction, risk_error = self.existing_open_risk_fraction(positions)
         if risk_error is not None:
-            return RiskDecision(
-                False,
-                0.0,
-                0.0,
-                open_fraction,
-                risk_error,
-            )
+            return decision(False, 0.0, 0.0, open_fraction, risk_error)
 
         requested = float(self.risk_fraction)
         if open_fraction + requested > float(self.max_total_open_risk) + 1e-12:
-            return RiskDecision(
+            return decision(
                 False,
                 0.0,
                 equity * requested,
@@ -169,7 +180,7 @@ class LiveRiskManager:
             float(stop_price),
         )
         if loss_per_lot <= 0:
-            return RiskDecision(
+            return decision(
                 False,
                 0.0,
                 risk_amount,
@@ -182,7 +193,7 @@ class LiveRiskManager:
         vmin = float(getattr(info, "volume_min", 0.0))
         vmax = float(getattr(info, "volume_max", 0.0))
         if step <= 0 or vmin <= 0 or vmax <= 0:
-            return RiskDecision(
+            return decision(
                 False,
                 0.0,
                 risk_amount,
@@ -193,7 +204,7 @@ class LiveRiskManager:
         volume = floor(min(raw_volume, vmax) / step + 1e-12) * step
         volume = round(volume, 8)
         if volume < vmin:
-            return RiskDecision(
+            return decision(
                 False,
                 0.0,
                 risk_amount,
@@ -201,7 +212,7 @@ class LiveRiskManager:
                 "calculated_volume_below_minimum",
             )
 
-        return RiskDecision(
+        return decision(
             True,
             volume,
             risk_amount,

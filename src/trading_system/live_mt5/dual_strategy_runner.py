@@ -746,9 +746,16 @@ class LiveMT5Runner:
             max_risk_fraction=self.config.max_risk_fraction,
             max_total_open_risk=self.config.max_total_open_risk,
         )
+        plan_entry_price = float(plan.entry_price)
+        plan_stop_price = float(plan.stop_price)
+        plan_direction = str(plan.direction).lower()
+        stop_side_valid_at_planned_entry = (
+            (plan_direction == "bullish" and plan_stop_price < plan_entry_price)
+            or (plan_direction == "bearish" and plan_stop_price > plan_entry_price)
+        )
         decision = risk.decide(
-            entry_price=float(plan.entry_price),
-            stop_price=float(plan.stop_price),
+            entry_price=plan_entry_price,
+            stop_price=plan_stop_price,
             direction=plan.direction,
             positions=self._positions(),
         )
@@ -756,6 +763,14 @@ class LiveMT5Runner:
             "risk_decision",
             setup_id=plan.setup_id,
             strategy=plan.strategy,
+            direction=plan.direction,
+            plan_entry_price=plan_entry_price,
+            plan_stop_price=plan_stop_price,
+            stop_side_valid_at_planned_entry=stop_side_valid_at_planned_entry,
+            market_bid=decision.market_bid,
+            market_ask=decision.market_ask,
+            executable_entry=decision.executable_entry,
+            quote_time_msc=decision.quote_time_msc,
             allowed=decision.allowed,
             volume=decision.volume,
             risk_amount=decision.risk_amount,
